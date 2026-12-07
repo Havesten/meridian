@@ -2,6 +2,7 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
@@ -10,18 +11,91 @@ pub(super) type Outcome = (u16, Value);
 const RETAINED: usize = 16;
 const MAX_RUNNING: u32 = 4;
 const RETENTION: Duration = Duration::from_secs(600);
+const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub(super) struct SharedOutcome {
+    pub code: u16,
+    pub body: Arc<[u8]>,
+}
+
+impl From<Outcome> for SharedOutcome {
+    fn from(outcome: Outcome) -> Self {
+        Self::from_outcome(outcome, MAX_RESULT_BYTES)
+    }
+}
+
+impl SharedOutcome {
+    fn small(code: u16, value: Value) -> Self {
+        Self {
+            code,
+            body: serde_json::to_vec(&value).expect("JSON response").into(),
+        }
+    }
+
+    fn from_outcome((code, value): Outcome, limit: usize) -> Self {
+        // Stop serialization at the cap: do not allocate another complete copy
+        // of a potentially huge topology just to learn that it is too large.
+        struct CappedBytes {
+            bytes: Vec<u8>,
+            limit: usize,
+        }
+        impl Write for CappedBytes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.bytes.len().saturating_add(bytes.len()) > self.limit {
+                    return Err(io::Error::other("result exceeds retention budget"));
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = CappedBytes {
+            bytes: Vec::new(),
+            limit,
+        };
+        if serde_json::to_writer(&mut output, &value).is_ok() {
+            return Self {
+                code,
+                body: output.bytes.into(),
+            };
+        }
+        if (200..300).contains(&code) {
+            Self::small(
+                code,
+                json!({"ok":true,"result_omitted":true,"refresh_required":true}),
+            )
+        } else {
+            Self::small(
+                code,
+                json!({"ok":false,"result_omitted":true,"refresh_required":true,"error":"操作未成功，请刷新状态后重试"}),
+            )
+        }
+    }
+
+    fn into_legacy(self) -> Outcome {
+        (
+            self.code,
+            serde_json::from_slice(&self.body).expect("stored JSON response"),
+        )
+    }
+}
 
 pub(super) struct Operation {
     id: String,
     owner: String,
     created: Instant,
-    result: watch::Sender<Option<Outcome>>,
+    completed_at: Mutex<Option<Instant>>,
+    result: watch::Sender<Option<SharedOutcome>>,
 }
 
 impl Operation {
-    fn response(&self) -> Outcome {
+    fn response_shared(&self) -> SharedOutcome {
         self.result.borrow().clone().unwrap_or_else(|| {
-            (
+            SharedOutcome::small(
                 202,
                 json!({"ok":true,"pending":true,"operation_id":self.id}),
             )
@@ -29,32 +103,48 @@ impl Operation {
     }
 
     pub(super) async fn wait(&self, budget: Duration) -> Outcome {
+        self.wait_shared(budget).await.into_legacy()
+    }
+
+    pub(super) async fn wait_shared(&self, budget: Duration) -> SharedOutcome {
         let mut result = self.result.subscribe();
         if result.borrow().is_none() {
             let _ = tokio::time::timeout(budget, result.changed()).await;
         }
-        self.response()
+        self.response_shared()
     }
 }
 
 pub(super) struct Operations {
     slots: Arc<Semaphore>,
-    state: Mutex<RegistryState>,
+    state: Arc<Mutex<RegistryState>>,
+    retention: Duration,
+    result_limit: usize,
+    total_limit: usize,
 }
 
 struct RegistryState {
     closed: bool,
+    reaper_running: bool,
     entries: BTreeMap<String, Arc<Operation>>,
 }
 
 impl Operations {
     pub(super) fn new() -> Self {
+        Self::with_limits(RETENTION, MAX_RESULT_BYTES, MAX_RETAINED_BYTES)
+    }
+
+    fn with_limits(retention: Duration, result_limit: usize, total_limit: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(MAX_RUNNING as usize)),
-            state: Mutex::new(RegistryState {
+            state: Arc::new(Mutex::new(RegistryState {
                 closed: false,
+                reaper_running: false,
                 entries: BTreeMap::new(),
-            }),
+            })),
+            retention,
+            result_limit,
+            total_limit,
         }
     }
 
@@ -84,13 +174,12 @@ impl Operations {
             id: id.clone(),
             owner: owner.into(),
             created: Instant::now(),
+            completed_at: Mutex::new(None),
             result,
         });
         {
             let entries = &mut state.entries;
-            entries.retain(|_, entry| {
-                entry.result.borrow().is_none() || entry.created.elapsed() < RETENTION
-            });
+            entries.retain(|_, entry| !expired(entry, self.retention));
             while entries.len() >= RETAINED {
                 let oldest = entries
                     .iter()
@@ -108,12 +197,45 @@ impl Operations {
         }
         drop(state);
         let running = operation.clone();
+        let registry = Arc::downgrade(&self.state);
+        let retention = self.retention;
+        let result_limit = self.result_limit;
+        let total_limit = self.total_limit;
         tokio::spawn(async move {
             let _permit = permit;
             let outcome = tokio::spawn(work)
                 .await
                 .unwrap_or_else(|_| (500, json!({"ok":false,"error":"操作异常，请检查服务状态"})));
-            running.result.send_replace(Some(outcome));
+            let outcome = tokio::task::spawn_blocking(move || {
+                SharedOutcome::from_outcome(outcome, result_limit)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                SharedOutcome::small(
+                    500,
+                    json!({"ok":false,"error":"无法准备操作结果，请刷新状态"}),
+                )
+            });
+            let mut start_reaper = false;
+            if let Some(registry) = registry.upgrade() {
+                let mut state = registry.lock().unwrap();
+                *running.completed_at.lock().unwrap() = Some(Instant::now());
+                running.result.send_replace(Some(outcome));
+                trim_results(&mut state, retention, total_limit);
+                if !state.reaper_running {
+                    state.reaper_running = true;
+                    start_reaper = true;
+                }
+            } else {
+                running.result.send_replace(Some(outcome));
+            }
+            // A single weak timer reclaims results even when no further HTTP
+            // request arrives. Completed operations do not each retain a task.
+            drop(_permit);
+            drop(running);
+            if start_reaper {
+                reap_results(registry, retention).await;
+            }
         });
         Ok(operation)
     }
@@ -129,15 +251,87 @@ impl Operations {
     }
 
     pub(super) fn poll(&self, owner: &str, id: &str) -> Outcome {
-        let state = self.state.lock().unwrap();
-        match state.entries.get(id).filter(|e| {
-            e.owner == owner && (e.result.borrow().is_none() || e.created.elapsed() < RETENTION)
-        }) {
-            Some(operation) => operation.response(),
-            None => (
+        self.poll_shared(owner, id).into_legacy()
+    }
+
+    pub(super) fn poll_shared(&self, owner: &str, id: &str) -> SharedOutcome {
+        let mut state = self.state.lock().unwrap();
+        state
+            .entries
+            .retain(|_, entry| !expired(entry, self.retention));
+        match state.entries.get(id).filter(|e| e.owner == owner) {
+            Some(operation) => operation.response_shared(),
+            None => SharedOutcome::small(
                 404,
                 json!({"ok":false,"error":"操作不存在或已过期，请刷新状态"}),
             ),
+        }
+    }
+}
+
+fn expired(entry: &Operation, retention: Duration) -> bool {
+    entry
+        .completed_at
+        .lock()
+        .unwrap()
+        .is_some_and(|at| at.elapsed() >= retention)
+}
+
+async fn reap_results(registry: std::sync::Weak<Mutex<RegistryState>>, retention: Duration) {
+    loop {
+        let delay = {
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            let mut state = registry.lock().unwrap();
+            state.entries.retain(|_, entry| !expired(entry, retention));
+            let next = state
+                .entries
+                .values()
+                .filter_map(|entry| *entry.completed_at.lock().unwrap())
+                .map(|at| retention.saturating_sub(at.elapsed()))
+                .min();
+            let Some(delay) = next else {
+                state.reaper_running = false;
+                return;
+            };
+            delay
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+fn trim_results(state: &mut RegistryState, retention: Duration, budget: usize) {
+    state.entries.retain(|_, entry| !expired(entry, retention));
+    let mut bytes: usize = state
+        .entries
+        .values()
+        .map(|entry| {
+            entry
+                .result
+                .borrow()
+                .as_ref()
+                .map_or(0, |result| result.body.len())
+        })
+        .sum();
+    while bytes > budget {
+        let oldest = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.result.borrow().is_some())
+            .min_by_key(|(_, entry)| *entry.completed_at.lock().unwrap())
+            .map(|(id, _)| id.clone());
+        let Some(id) = oldest else {
+            break;
+        };
+        if let Some(entry) = state.entries.remove(&id) {
+            bytes = bytes.saturating_sub(
+                entry
+                    .result
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |result| result.body.len()),
+            );
         }
     }
 }
@@ -151,6 +345,59 @@ pub(super) fn operations() -> &'static Operations {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn result_bytes_are_shared_capped_and_reclaimed_without_polling() {
+        let registry = Operations::with_limits(Duration::from_millis(40), 256, 400);
+        let operation = registry
+            .start("owner", async {
+                (200, json!({"ok":true,"large":"x".repeat(4096)}))
+            })
+            .unwrap();
+        let result = operation.wait_shared(Duration::from_secs(1)).await;
+        let polled = registry.poll_shared("owner", &operation.id);
+        assert_eq!(result.code, 200);
+        assert!(Arc::ptr_eq(&result.body, &polled.body));
+        let value: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(value["refresh_required"], true);
+        assert_eq!(
+            value["ok"], true,
+            "a committed transaction stays successful"
+        );
+        drop(operation);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(registry.state.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retained_result_bytes_evict_oldest_completed_result() {
+        let registry = Operations::with_limits(Duration::from_secs(60), 256, 300);
+        let first = registry
+            .start("owner", async { (200, json!({"v":"a".repeat(180)})) })
+            .unwrap();
+        first.wait_shared(Duration::from_secs(1)).await;
+        let second = registry
+            .start("owner", async { (200, json!({"v":"b".repeat(180)})) })
+            .unwrap();
+        second.wait_shared(Duration::from_secs(1)).await;
+        assert_eq!(registry.poll_shared("owner", &first.id).code, 404);
+        assert_eq!(registry.poll_shared("owner", &second.id).code, 200);
+        let bytes: usize = registry
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .map(|entry| {
+                entry
+                    .result
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |result| result.body.len())
+            })
+            .sum();
+        assert!(bytes <= 300);
+    }
 
     #[tokio::test]
     async fn cancellation_keeps_transaction_alive_and_results_are_session_owned() {

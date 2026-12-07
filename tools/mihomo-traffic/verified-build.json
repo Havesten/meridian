@@ -2,8 +2,33 @@
   "upstream": "https://github.com/MetaCubeX/mihomo.git",
   "tag": "v1.19.34",
   "commit": "0455d0d28c4526937380505153e65a843d8612e8",
-  "version": "v1.19.34-zxtraffic.2",
+  "version": "v1.19.34-meridian.3",
   "compiler": "go version go1.26.11 windows/amd64",
+  "patch_sha256": "20c2000af8e471426d4a96bda56d48334d299626044a119a755157e645ab3c4e",
+  "test_sha256": "35f4199d4d342d10f941acc199ab14ad24c66d443c09b78f99b57b997f31ec9b",
+  "ca_sha256": "6d84ab71cb726c0641b0af84303c316e3fa50db941dc8507d09045eb2fa5d238",
+  "ca_test_sha256": "3961628c57f4de117105fd626fefeced392bc21222dcbed454b711927275c0ec",
+  "tags": [
+    "with_gvisor"
+  ],
+  "cgo_enabled": false,
+  "outputs": {
+    "mihomo-linux-amd64": {
+      "sha256": "ed2d5819697a6cd8a63331d9c1c48f71d90a052be4e108d737623e7fbfa86fa9",
+      "bytes": 62017662
+    },
+    "mihomo-linux-arm64": {
+      "sha256": "a6bb96c421a9658885176ac20475180ae5a348c760a9a47bd587f69372b0282c",
+      "bytes": 57344126
+    }
+  },
+  "management_patch_sha256": "4560b2893a589aaf9786e7b299df72408983f62f35264939a0b5ec6b8fce38af",
+  "management_sources": {
+    "connection_summary.go": "c4a4e20994298a0ad046c3a7e0e6dd5cc3108015bcaf36c6928878f0950eaa83",
+    "connection_summary_test.go": "125f2e38f9367e89ca734225c47c8a7632b8137bd11132327f733befd15d62bb",
+    "meridian_routes.go": "a8e4add8f03fcabf5432830ac9dc56d9a467a77c5fdbaa75ff5876ad8f41a432",
+    "meridian_routes_test.go": "cc462adba86a2998e961ceb3c6bc23ae4e2828fdaa889e948d06285adc2f8d05"
+  },
   "official_toolchain": {
     "index": "https://go.dev/dl/?mode=json&include=all",
     "filename": "go1.26.11.windows-amd64.zip",
@@ -14,34 +39,17 @@
     "size": 75074581,
     "kind": "archive"
   },
-  "patch_sha256": "20c2000af8e471426d4a96bda56d48334d299626044a119a755157e645ab3c4e",
-  "test_sha256": "35f4199d4d342d10f941acc199ab14ad24c66d443c09b78f99b57b997f31ec9b",
-  "tags": [
-    "with_gvisor"
-  ],
-  "cgo_enabled": false,
-  "outputs": {
-    "mihomo-linux-arm64": {
-      "sha256": "ec8e061f797b52f918332c71f7421b358b9d00f117cede0eb8a6edba0561794b",
-      "bytes": 57344126
-    },
-    "mihomo-linux-amd64": {
-      "sha256": "92459fc63b5922354b97834da5042ef893fd543aa24c36298aeb3fed91175782",
-      "bytes": 62001278
-    }
-  },
-  "ca_sha256": "6d84ab71cb726c0641b0af84303c316e3fa50db941dc8507d09045eb2fa5d238",
   "ca_roots": 146,
-  "ca_test_sha256": "3961628c57f4de117105fd626fefeced392bc21222dcbed454b711927275c0ec",
-  "clean_rebuild_verified": true,
   "upstream_toolchain_note": "Official upstream CI uses MetaCubeX Go fork; this local build uses the pinned go.dev Go 1.26.11 distribution.",
   "verification": [
-    "Go statistic and component/ca tests",
-    "Empty embedded bundle regression rejects prior omission",
-    "Real local TLS rejects untrusted CA and wrong hostname; accepts trusted test CA",
-    "Embedded public Google/GTS historical chain validates with OS roots disabled",
-    "Six TCP/UDP/Unix controller loopback groups",
-    "Real Mihomo blocking DNS A/AAAA/fake-IP and routing boundaries",
-    "Fresh upstream clone rebuild produces byte-identical amd64 and ARM64 artifacts"
+    "Both patches apply to a clean archive of the pinned upstream commit in builder order; all six patched files match the build tree after line-ending normalization",
+    "All companion Go sources, tests and embedded CA bytes match the public build inputs",
+    "go test ./tunnel/statistic ./component/ca ./hub/route -count=1 -timeout=90s",
+    "go mod verify: all modules verified",
+    "Rebuilt static Linux amd64 and arm64 with with_gvisor and CGO_ENABLED=0",
+    "CA tests validate the historical Google/GTS chain with OS roots disabled, reject empty roots and wrong hostname, and exercise local trusted/untrusted TLS",
+    "Six real-core loopback groups cover cumulative direct/proxy TCP and UDP, close retention, adapter classification, reject exclusion and Unix controller fields",
+    "Real-core management regression: 60 live connections, 30 retained summaries, exact totals, zero/invalid limits, domain RULE-SET evaluation, unresolved earlier rules and unchanged rule hit statistics",
+    "Go route tests cover 32-match truncation signaling, exact-limit completion and skipped non-domain matchers"
   ]
 }

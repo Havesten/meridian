@@ -1,15 +1,19 @@
 use crate::mihomo::MihomoManager;
 use crate::traffic::{Counters, TelemetrySample, TrafficStore};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct TrafficMonitor {
     state: Arc<Mutex<MonitorState>>,
     path: PathBuf,
+    admission: Arc<tokio::sync::Semaphore>,
+    next_sample: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -18,6 +22,24 @@ struct MonitorState {
     storage: Option<StorageLease>,
     last_error: String,
     proxy_counter_available: bool,
+    generation: u64,
+    summaries: VecDeque<CachedSummary>,
+    last_dispatch: Option<SampleStamp>,
+}
+
+struct CachedSummary {
+    generation: u64,
+    time_window: u64,
+    period: String,
+    month: Option<String>,
+    value: Value,
+}
+
+#[derive(Clone, Copy)]
+struct SampleStamp {
+    sequence: u64,
+    monotonic: Instant,
+    at_unix: u64,
 }
 
 struct StorageLease {
@@ -159,6 +181,11 @@ fn storage_lease(path: &Path) -> Result<StorageLease, String> {
 }
 
 impl MonitorState {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.summaries.clear();
+    }
+
     fn prepare(&mut self, storage: Result<StorageLease, String>) -> Result<(), String> {
         let storage = match storage {
             Ok(storage) => storage,
@@ -168,6 +195,7 @@ impl MonitorState {
                 self.store = None;
                 self.storage = None;
                 self.proxy_counter_available = false;
+                self.invalidate();
                 self.last_error = error.clone();
                 return Err(error);
             }
@@ -176,11 +204,13 @@ impl MonitorState {
             self.store = None;
             self.storage = Some(storage);
             self.proxy_counter_available = false;
+            self.invalidate();
         }
         if self.store.is_none() {
             match TrafficStore::load(&self.storage.as_ref().unwrap().path) {
                 Ok(store) => {
                     self.store = Some(store);
+                    self.invalidate();
                     self.last_error.clear();
                 }
                 Err(error) => {
@@ -201,6 +231,8 @@ impl TrafficMonitor {
             // an empty history that later overwrites the newly mounted disk.
             state: Arc::new(Mutex::new(MonitorState::default())),
             path,
+            admission: Arc::new(tokio::sync::Semaphore::new(2)),
+            next_sample: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -209,13 +241,53 @@ impl TrafficMonitor {
     }
 
     fn record_on_storage(&self, sample: TelemetrySample, storage: Result<StorageLease, String>) {
+        self.record_ordered_on_storage(sample, storage, None);
+    }
+
+    fn sample_stamp(&self) -> SampleStamp {
+        SampleStamp {
+            sequence: self.next_sample.fetch_add(1, Ordering::Relaxed),
+            monotonic: Instant::now(),
+            at_unix: unix_now(),
+        }
+    }
+
+    fn record_ordered_on_storage(
+        &self,
+        sample: TelemetrySample,
+        storage: Result<StorageLease, String>,
+        stamp: Option<SampleStamp>,
+    ) {
         let now = sample.at_unix;
         let mut state = self.state.lock().unwrap();
+        let mut confirmed_clock = false;
+        if let Some(stamp) = stamp {
+            if let Some(previous) = state.last_dispatch {
+                if stamp.sequence <= previous.sequence || stamp.monotonic < previous.monotonic {
+                    // A delayed job is not an NTP correction and must never
+                    // replace either accepted counters or availability.
+                    return;
+                }
+                confirmed_clock = true;
+            }
+            // Keep the first ordered observation even if persisted wall time
+            // is in the future. A second ordered observation can then safely
+            // establish a new baseline after a restart plus clock correction.
+            state.last_dispatch = Some(stamp);
+        }
+        // Order is independent of storage identity. Reject an old job before
+        // it can replace a newer mount lease or clear a newer error state.
         if state.prepare(storage).is_err() {
             return;
         }
+        state.invalidate();
         let proxy_counter_available = sample.proxy.is_some();
-        if let Err(error) = state.store.as_mut().unwrap().record(sample) {
+        if let Err(error) = state
+            .store
+            .as_mut()
+            .unwrap()
+            .record_clock_adjusted(sample, confirmed_clock)
+        {
             // In particular, a delayed older sample must not replace the
             // accepted baseline or its counter-availability state.
             state.last_error = error;
@@ -234,26 +306,55 @@ impl TrafficMonitor {
     pub fn summary(&self, period: &str, month: Option<&str>) -> Result<Value, String> {
         let mut state = self.state.lock().unwrap();
         state.prepare(storage_lease(&self.path))?;
+        let now = unix_now();
+        if let Some(cached) = state.summaries.iter().find(|cached| {
+            cached.generation == state.generation
+                && cached.time_window == now / 30
+                && cached.period == period
+                && cached.month.as_deref() == month
+        }) {
+            return Ok(cached.value.clone());
+        }
         let store = state.store.as_ref().unwrap();
-        let mut view = store.summary(unix_now(), period, month)?;
+        let mut view = store.summary(now, period, month)?;
         view["storage_error"] = Value::String(state.last_error.clone());
         view["storage_path"] = Value::String(self.path.to_string_lossy().into_owned());
         view["storage_policy"] = Value::String("统计文件位置按服务启动时的数据目录固定；更改数据目录后重启服务生效。存储盘断开时暂停读写，恢复后重新读取该盘历史；未持久化且无法由累计计数恢复的区间会缺失。".into());
         view["proxy_scope"] = Value::String("proxy_only".into());
         view["proxy_description"] = Value::String("仅通过代理节点的连接，不含 DIRECT".into());
         view["proxy_counter_available"] = Value::Bool(state.proxy_counter_available);
+        view["summary_generated_at_unix"] = now.into();
         view["wan_scope"] =
             Value::String("默认 WAN 出口网卡累计字节，包含路由器自身通信；不等同运营商账单".into());
+        if state.summaries.len() >= 4 {
+            state.summaries.pop_front();
+        }
+        let generation = state.generation;
+        state.summaries.push_back(CachedSummary {
+            generation,
+            time_window: now / 30,
+            period: period.into(),
+            month: month.map(str::to_owned),
+            value: view.clone(),
+        });
         Ok(view)
     }
 
     pub async fn summary_async(&self, period: &str, month: Option<&str>) -> Result<Value, String> {
+        let permit = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "流量存储正忙，请稍后重试".to_string())?;
         let monitor = self.clone();
         let period = period.to_owned();
         let month = month.map(str::to_owned);
-        tokio::task::spawn_blocking(move || monitor.summary(&period, month.as_deref()))
-            .await
-            .map_err(|_| "流量历史读取任务失败".to_string())?
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            monitor.summary(&period, month.as_deref())
+        })
+        .await
+        .map_err(|_| "流量历史读取任务失败".to_string())?
     }
 
     pub fn flush(&self) {
@@ -261,8 +362,15 @@ impl TrafficMonitor {
     }
 
     pub async fn flush_async(&self) -> Result<(), String> {
+        let permit = self
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "流量存储任务已停止".to_string())?;
         let monitor = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             monitor.flush();
             let error = monitor.state.lock().unwrap().last_error.clone();
             if error.is_empty() {
@@ -280,6 +388,7 @@ impl TrafficMonitor {
         if state.prepare(storage).is_err() {
             return;
         }
+        state.invalidate();
         state.last_error = state
             .store
             .as_mut()
@@ -343,35 +452,55 @@ fn read_wan() -> Option<(String, Counters)> {
 }
 
 pub async fn sample(manager: &MihomoManager) {
+    let stamp = manager.traffic.sample_stamp();
     let core = tokio::time::timeout(Duration::from_secs(5), manager.traffic_counters())
         .await
         .ok()
         .and_then(Result::ok);
-    record_sample_async(&manager.traffic, core).await;
+    record_sample_async(&manager.traffic, core, stamp).await;
 }
 
 pub async fn sample_before_stop(manager: &MihomoManager) {
+    let stamp = manager.traffic.sample_stamp();
     let core = tokio::time::timeout(Duration::from_secs(3), manager.traffic_counters_unlocked())
         .await
         .ok()
         .and_then(Result::ok);
-    record_sample_async(&manager.traffic, core).await;
+    record_sample_async(&manager.traffic, core, stamp).await;
 }
 
-async fn record_sample_async(monitor: &TrafficMonitor, core: Option<(String, Counters)>) {
+async fn record_sample_async(
+    monitor: &TrafficMonitor,
+    core: Option<(String, Counters)>,
+    stamp: SampleStamp,
+) {
+    let Ok(permit) = monitor.admission.clone().acquire_owned().await else {
+        return;
+    };
     let monitor = monitor.clone();
     // Keep the time attached to the counter read, not to whichever time the
     // blocking pool later schedules this job. TrafficStore rejects old times.
-    let at_unix = unix_now();
-    if tokio::task::spawn_blocking(move || record_sample(&monitor, core, at_unix))
-        .await
-        .is_err()
+    if tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        record_sample_with_stamp(&monitor, core, stamp.at_unix, Some(stamp));
+    })
+    .await
+    .is_err()
     {
         eprintln!("[traffic] sampling storage task failed");
     }
 }
 
 fn record_sample(monitor: &TrafficMonitor, core: Option<(String, Counters)>, at_unix: u64) {
+    record_sample_with_stamp(monitor, core, at_unix, None);
+}
+
+fn record_sample_with_stamp(
+    monitor: &TrafficMonitor,
+    core: Option<(String, Counters)>,
+    at_unix: u64,
+    stamp: Option<SampleStamp>,
+) {
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_default()
         .trim()
@@ -380,14 +509,15 @@ fn record_sample(monitor: &TrafficMonitor, core: Option<(String, Counters)>, at_
         return;
     }
     let wan = read_wan();
-    monitor.record(TelemetrySample {
+    let sample = TelemetrySample {
         at_unix,
         boot_id,
         core_session: core.as_ref().map(|value| value.0.clone()),
         proxy: core.map(|value| value.1),
         wan_interface: wan.as_ref().map(|value| value.0.clone()),
         wan: wan.map(|value| value.1),
-    });
+    };
+    monitor.record_ordered_on_storage(sample, storage_lease(&monitor.path), stamp);
 }
 
 pub async fn run_sampler(manager: Arc<MihomoManager>) {
@@ -402,6 +532,199 @@ pub async fn run_sampler(manager: Arc<MihomoManager>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_sample_cannot_switch_back_to_an_older_mount_lease() {
+        let path = temp("ordered-mount");
+        let old_path = temp("ordered-old-mount");
+        let monitor = TrafficMonitor::new(path.clone());
+        let now = 1_800_043_200;
+        let mono = Instant::now();
+        monitor.record_ordered_on_storage(
+            telemetry(now, 100),
+            lease(&path, "new-disk"),
+            Some(SampleStamp {
+                sequence: 2,
+                monotonic: mono + Duration::from_secs(30),
+                at_unix: now,
+            }),
+        );
+        monitor.record_ordered_on_storage(
+            telemetry(now - 30, 50),
+            lease(&old_path, "old-disk"),
+            Some(SampleStamp {
+                sequence: 1,
+                monotonic: mono,
+                at_unix: now - 30,
+            }),
+        );
+        assert_eq!(
+            monitor
+                .state
+                .lock()
+                .unwrap()
+                .storage
+                .as_ref()
+                .unwrap()
+                .identity,
+            "new-disk"
+        );
+        monitor.record_ordered_on_storage(
+            telemetry(now + 30, 200),
+            lease(&path, "new-disk"),
+            Some(SampleStamp {
+                sequence: 3,
+                monotonic: mono + Duration::from_secs(60),
+                at_unix: now + 30,
+            }),
+        );
+        assert_eq!(uploaded(&monitor, now + 30), 100);
+        assert!(!old_path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn monotonic_order_distinguishes_ntp_rollback_from_delayed_jobs() {
+        let path = temp("ntp-order");
+        let monitor = TrafficMonitor::new(path.clone());
+        let now = 1_800_043_200;
+        let monotonic = Instant::now();
+        let stamp = |sequence, seconds, at_unix| {
+            Some(SampleStamp {
+                sequence,
+                monotonic: monotonic + Duration::from_secs(seconds),
+                at_unix,
+            })
+        };
+        monitor.record_ordered_on_storage(
+            telemetry(now, 100),
+            lease(&path, "disk"),
+            stamp(1, 0, now),
+        );
+        monitor.record_ordered_on_storage(
+            telemetry(now + 30, 200),
+            lease(&path, "disk"),
+            stamp(2, 30, now + 30),
+        );
+        monitor.record_ordered_on_storage(
+            telemetry(now - 3600, 300),
+            lease(&path, "disk"),
+            stamp(4, 90, now - 3600),
+        );
+        let mut stale = telemetry(now + 60, 250);
+        stale.proxy = None;
+        monitor.record_ordered_on_storage(stale, lease(&path, "disk"), stamp(3, 60, now + 60));
+        assert!(monitor.state.lock().unwrap().proxy_counter_available);
+        monitor.record_ordered_on_storage(
+            telemetry(now - 3570, 350),
+            lease(&path, "disk"),
+            stamp(5, 120, now - 3570),
+        );
+        let state = monitor.state.lock().unwrap();
+        let view = state
+            .store
+            .as_ref()
+            .unwrap()
+            .summary(now + 60, "7day", None)
+            .unwrap();
+        assert_eq!(view["proxy"]["upload_bytes"], 150);
+        assert_eq!(view["last_sample_unix"], now - 3570);
+        assert_eq!(view["clock_adjustments"], 1);
+        assert_eq!(view["partial"], true);
+        drop(state);
+        monitor.flush_on_storage(lease(&path, "disk"));
+        let loaded = TrafficStore::load(&path)
+            .unwrap()
+            .summary(now + 60, "7day", None)
+            .unwrap();
+        assert_eq!(loaded["clock_adjustments"], 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn persisted_future_clock_rebases_only_after_two_ordered_observations() {
+        let path = temp("persisted-ntp");
+        let now = 1_800_043_200;
+        seed(&path, now + 3600, 100, 200);
+        let monitor = TrafficMonitor::new(path.clone());
+        let mono = Instant::now();
+        monitor.record_ordered_on_storage(
+            telemetry(now, 250),
+            lease(&path, "disk"),
+            Some(SampleStamp {
+                sequence: 1,
+                monotonic: mono,
+                at_unix: now,
+            }),
+        );
+        assert!(monitor
+            .state
+            .lock()
+            .unwrap()
+            .last_error
+            .contains("时间倒退"));
+        monitor.record_ordered_on_storage(
+            telemetry(now + 30, 300),
+            lease(&path, "disk"),
+            Some(SampleStamp {
+                sequence: 2,
+                monotonic: mono + Duration::from_secs(30),
+                at_unix: now + 30,
+            }),
+        );
+        let state = monitor.state.lock().unwrap();
+        assert!(state.last_error.is_empty());
+        assert_eq!(
+            state
+                .store
+                .as_ref()
+                .unwrap()
+                .summary(now + 30, "7day", None)
+                .unwrap()["clock_adjustments"],
+            1
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn read_admission_is_bounded_and_generation_cache_is_invalidated() {
+        let path = temp("bounded-cache");
+        let monitor = TrafficMonitor::new(path.clone());
+        let permits = monitor
+            .admission
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            monitor.summary_async("day", None)
+        )
+        .await
+        .unwrap()
+        .is_err());
+        assert!(monitor.state.lock().unwrap().store.is_none());
+        drop(permits);
+        monitor.record(telemetry(unix_now(), 100));
+        monitor.summary_async("day", None).await.unwrap();
+        monitor.summary_async("day", None).await.unwrap();
+        assert_eq!(monitor.state.lock().unwrap().summaries.len(), 1);
+        monitor.record(telemetry(unix_now() + 30, 200));
+        assert!(monitor.state.lock().unwrap().summaries.is_empty());
+        monitor.summary_async("day", None).await.unwrap();
+        monitor
+            .state
+            .lock()
+            .unwrap()
+            .prepare(Err("detached".into()))
+            .unwrap_err();
+        assert!(
+            monitor.state.lock().unwrap().summaries.is_empty(),
+            "cached history must not bypass mount validation"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn delayed_sample_keeps_dispatch_time_and_cannot_replace_newer_counter_baseline() {

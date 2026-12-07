@@ -254,10 +254,17 @@ watchdog_loop() {
     echo $$ > "$WD_PID"
     rm -f "$STOP_FLAG"
     while [ ! -f "$STOP_FLAG" ]; do
+        # The verified previous executable can recover an interrupted update
+        # before a candidate (which might not execute) opens any state store.
+        update_worker="${BIN%/*}/.meridian-update/worker"
+        if [ -x "$update_worker" ] && [ -f "${BIN%/*}/.meridian-update/transaction.lock" ]; then
+            "$update_worker" --meridian-update-recover "$BIN" || return 1
+        fi
         mkdir -p "$LOG_DIR"
         "$0" _log_cleanup >/dev/null 2>&1 &
         CLEANER_PID=$!
-        "$BIN" --state "$STATE" --lan-if "$LAN_IF" \
+        MERIDIAN_SERVICE_SCRIPT="$0" MERIDIAN_DEPLOYMENT_LOCK=/var/meridian-deployment.lock \
+            "$BIN" --state "$STATE" --lan-if "$LAN_IF" \
             --web-listen 0.0.0.0:9090 \
             2>&1 | "$0" _log_writer
         kill "$CLEANER_PID" 2>/dev/null || :
@@ -298,13 +305,15 @@ case "$1" in
         [ ! -f "$WD_PID" ] || P=$(cat "$WD_PID" 2>/dev/null)
         is_wd_pid_running "$P" || P=
         signal_app TERM
-        # Allow graceful sampling, history flush and log-writer shutdown.
+        # Accepted configuration transactions own their deadlines. Give them
+        # time to finish before flushing history and stopping the core. Never
+        # force-kill a manager while it may still own a live core or SQLite write.
         wait_count=0
         while is_app_running; do
             wait_count=$((wait_count + 1))
-            if [ "$wait_count" -ge 30 ]; then
-                signal_app KILL
-                break
+            if [ "$wait_count" -ge 180 ]; then
+                echo "Meridian is still finishing a transaction; stop is unconfirmed" >&2
+                exit 1
             fi
             sleep 1
         done
@@ -317,6 +326,10 @@ case "$1" in
             fi
             sleep 1
         done
+        if is_app_running; then
+            echo "Meridian exit could not be confirmed" >&2
+            exit 1
+        fi
         cleanup_tproxy
         cleanup_mihomo_redirect
         cleanup_web_access
@@ -324,7 +337,7 @@ case "$1" in
         echo "Meridian stopped and iptables cleaned"
         ;;
     restart)
-        "$0" stop
+        "$0" stop || exit 1
         sleep 1
         "$0" start
         ;;
@@ -363,7 +376,7 @@ case "$1" in
         echo "admin password has been reset to default: admin"
         ;;
     uninstall)
-        "$0" stop
+        "$0" stop || exit 1
         if [ -f "$HOOK_FILE" ]; then
             grep -v "zxproxy-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" && mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE"
         fi

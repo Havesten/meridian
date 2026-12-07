@@ -11,7 +11,7 @@ UPSTREAM = "https://github.com/MetaCubeX/mihomo.git"
 TAG = "v1.19.34"
 COMMIT = "0455d0d28c4526937380505153e65a843d8612e8"
 GO_VERSION = "go1.26.11"
-VERSION = "v1.19.34-zxtraffic.2"
+VERSION = "v1.19.34-meridian.3"
 CA_SHA256 = "6d84ab71cb726c0641b0af84303c316e3fa50db941dc8507d09045eb2fa5d238"
 
 
@@ -45,6 +45,15 @@ def main():
     patch = support / "traffic-totals.patch"
     subprocess.run(["git", "apply", "--check", str(patch)], cwd=source, check=True)
     subprocess.run(["git", "apply", str(patch)], cwd=source, check=True)
+    management_patch = support / "management-routes.patch"
+    subprocess.run(["git", "apply", "--check", str(management_patch)], cwd=source, check=True)
+    subprocess.run(["git", "apply", str(management_patch)], cwd=source, check=True)
+    additions = {"connection_summary.go": "tunnel/statistic/connection_summary.go",
+                 "connection_summary_test.go": "tunnel/statistic/connection_summary_test.go",
+                 "meridian_routes.go": "hub/route/meridian_routes.go",
+                 "meridian_routes_test.go": "hub/route/meridian_routes_test.go"}
+    for name, destination in additions.items():
+        shutil.copyfile(support / name, source / destination)
     shutil.copyfile(support / "traffic_totals_test.go", source / "tunnel" / "statistic" / "traffic_totals_test.go")
     # Upstream CI populates this zero-byte source placeholder before compilation.
     # Pin a public Mozilla bundle so CA-less router firmware can verify TLS peers.
@@ -53,7 +62,7 @@ def main():
         raise SystemExit("Pinned public root CA bundle is missing or has changed")
     shutil.copyfile(bundle, source / "component" / "ca" / "ca-certificates.crt")
     shutil.copyfile(support / "embedded_ca_test.go", source / "component" / "ca" / "embedded_ca_test.go")
-    subprocess.run([arguments.go, "test", "./tunnel/statistic", "./component/ca", "-count=1", "-timeout=45s"], cwd=source, env=environment, check=True)
+    subprocess.run([arguments.go, "test", "./tunnel/statistic", "./component/ca", "./hub/route", "-count=1", "-timeout=90s"], cwd=source, env=environment, check=True)
     outputs = {}
     for architecture in ["amd64", "arm64"]:
         output = work / ("mihomo-linux-" + architecture)
@@ -62,6 +71,8 @@ def main():
         outputs[output.name] = {"sha256": sha256(output), "bytes": output.stat().st_size}
     subprocess.run([arguments.go, "mod", "verify"], cwd=source, env=environment, check=True)
     manifest = {"upstream": UPSTREAM, "tag": TAG, "commit": COMMIT, "version": VERSION, "compiler": compiler, "patch_sha256": sha256(patch), "test_sha256": sha256(support / "traffic_totals_test.go"), "ca_sha256": sha256(bundle), "ca_test_sha256": sha256(support / "embedded_ca_test.go"), "tags": ["with_gvisor"], "cgo_enabled": False, "outputs": outputs}
+    manifest["management_patch_sha256"] = sha256(management_patch)
+    manifest["management_sources"] = {name: sha256(support / name) for name in additions}
     (work / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))
     print("Run test_loopback.py with the Linux amd64 output on Linux/WSL before deployment.")

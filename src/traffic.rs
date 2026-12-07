@@ -71,6 +71,8 @@ struct Stored {
     last_sample_unix: Option<u64>,
     proxy_baseline: Option<Baseline>,
     wan_baseline: Option<Baseline>,
+    #[serde(default)]
+    clock_adjustments: u64,
     days: BTreeMap<u64, Bucket>,
 }
 impl Default for Stored {
@@ -81,6 +83,7 @@ impl Default for Stored {
             last_sample_unix: None,
             proxy_baseline: None,
             wan_baseline: None,
+            clock_adjustments: 0,
             days: BTreeMap::new(),
         }
     }
@@ -195,6 +198,16 @@ impl TrafficStore {
     }
 
     pub fn record(&mut self, sample: TelemetrySample) -> Result<(), String> {
+        self.record_clock_adjusted(sample, false)
+    }
+
+    /// Only the monitor's strictly ordered monotonic dispatch stamps may
+    /// confirm a wall-clock correction. Plain callers still reject old data.
+    pub(crate) fn record_clock_adjusted(
+        &mut self,
+        sample: TelemetrySample,
+        confirmed_clock: bool,
+    ) -> Result<(), String> {
         date_at(sample.at_unix)?;
         if sample.boot_id.is_empty()
             || sample.boot_id.len() > 128
@@ -214,7 +227,21 @@ impl TrafficStore {
             .last_sample_unix
             .is_some_and(|last| sample.at_unix < last)
         {
-            return Err("采样时间倒退，等待系统时间恢复后继续统计".into());
+            if !confirmed_clock {
+                return Err("采样时间倒退，等待系统时间恢复后继续统计".into());
+            }
+            // Counter continuity across a wall-clock jump cannot be assigned
+            // to a trustworthy interval. Keep recorded history, establish new
+            // baselines and explicitly mark the corrected day incomplete.
+            self.stored.proxy_baseline = None;
+            self.stored.wan_baseline = None;
+            self.stored.last_sample_unix = None;
+            self.stored.observed_since_unix = self
+                .stored
+                .observed_since_unix
+                .map(|first| first.min(sample.at_unix));
+            self.stored.clock_adjustments = self.stored.clock_adjustments.saturating_add(1);
+            self.last_flush_unix = Some(sample.at_unix.saturating_sub(FLUSH_SECONDS));
         }
         if self.stored.last_sample_unix == Some(sample.at_unix) {
             return Ok(());
@@ -437,7 +464,7 @@ impl TrafficStore {
             }
         }
         Ok(
-            json!({"period":period,"month":if period=="month" {Some(selected)}else {None},"timezone":"UTC+08:00","start_unix":start,"end_unix":end,"observed_since_unix":self.stored.observed_since_unix,"last_sample_unix":self.stored.last_sample_unix,"proxy":view(&proxy),"wan":view(&wan),"months":months,"partial":!has_observations||proxy.partial||wan.partial||proxy.coverage_seconds<expected||wan.coverage_seconds<expected,"expected_seconds":expected,"sample_interval_seconds":30,"proxy_scope":"proxy_only","wan_scope":"WAN接口计数；含路由器自身流量与传输开销","boundary_attribution":"短采样跨日按时间比例估算；超过90秒的间隔全部归当前日并标记不完整；重启或计数回退重新建立基线"}),
+            json!({"period":period,"month":if period=="month" {Some(selected)}else {None},"timezone":"UTC+08:00","start_unix":start,"end_unix":end,"observed_since_unix":self.stored.observed_since_unix,"last_sample_unix":self.stored.last_sample_unix,"clock_adjustments":self.stored.clock_adjustments,"proxy":view(&proxy),"wan":view(&wan),"months":months,"partial":!has_observations||proxy.partial||wan.partial||proxy.coverage_seconds<expected||wan.coverage_seconds<expected,"expected_seconds":expected,"sample_interval_seconds":30,"proxy_scope":"proxy_only","wan_scope":"WAN接口计数；含路由器自身流量与传输开销","boundary_attribution":"短采样跨日按时间比例估算；超过90秒的间隔全部归当前日并标记不完整；重启或计数回退重新建立基线"}),
         )
     }
 }

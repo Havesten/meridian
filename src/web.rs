@@ -34,6 +34,7 @@ fn cookie_name(secure: bool) -> &'static str {
 
 #[cfg(test)]
 mod security_tests {
+    include!("maintenance_http_tests.rs");
     use super::*;
     use crate::fakeip::{DomainRules, FakeIpPool};
     use std::{net::Ipv4Addr, path::PathBuf};
@@ -332,9 +333,12 @@ mod security_tests {
             .await;
         assert!(script.starts_with("HTTP/1.1 200"));
         assert!(!script.contains("'/api/"));
-        let version = f.request("GET", &f.path("/api/project/version"), "", &header, true).await;
+        let version = f
+            .request("GET", &f.path("/api/project/version"), "", &header, true)
+            .await;
         assert!(version.starts_with("HTTP/1.1 200"));
-        let metadata: serde_json::Value = serde_json::from_str(version.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_str(version.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(metadata["version"], "1.0");
         assert_eq!(metadata["repository_url"], crate::project::REPOSITORY_URL);
         let settings = f
@@ -870,8 +874,10 @@ async fn terminal_json(
 
 async fn operation_json(
     stream: &mut (impl AsyncWrite + Unpin),
-    (code, value): management_operations::Outcome,
+    outcome: impl Into<management_operations::SharedOutcome>,
 ) -> io::Result<()> {
+    let outcome = outcome.into();
+    let code = outcome.code;
     let status = match code {
         200 => "200 OK",
         202 => "202 Accepted",
@@ -885,13 +891,7 @@ async fn operation_json(
         500 => "500 Internal Server Error",
         _ => "503 Service Unavailable",
     };
-    write_response(
-        stream,
-        status,
-        "application/json",
-        value.to_string().as_bytes(),
-    )
-    .await
+    write_response(stream, status, "application/json", outcome.body.as_ref()).await
 }
 
 async fn mihomo_operation(
@@ -948,6 +948,10 @@ async fn mihomo_operation(
             "/api/mihomo/ad-block-records/clear" => {
                 mihomo.clear_ad_block_records().await?;
                 Ok(serde_json::json!({"ok":true}))
+            }
+            "/api/rules/providers/refresh" => {
+                let request: MihomoControlReq = serde_json::from_slice(&body).map_err(|_| "规则源参数无效")?;
+                crate::rule_tools::refresh(&mihomo, &request.name).await
             }
             _ => Err("操作不存在".into()),
         }
@@ -1013,6 +1017,7 @@ pub async fn run_web_server(
         &mut acceptor,
     )
     .await;
+    crate::project_update::mark_ready(&mihomo, acceptor.is_some()).await;
     eprintln!("[web] home console listening on {} (LAN only)", listen_addr);
     loop {
         tokio::select! {
@@ -1302,10 +1307,7 @@ async fn handle_http(
                         "<h1 id=\"entry-title\">家庭控制中心</h1>",
                         "<h1 id=\"entry-title\">Meridian 管理平台</h1>",
                     )
-                    .replace(
-                        "请输入管理密码。",
-                        "请输入管理员密码登录。",
-                    )
+                    .replace("请输入管理密码。", "请输入管理员密码登录。")
                     .replace("</svg>加密连接</p>", "</svg>安全管理平台</p>")
             };
             return terminal_page(&mut stream, &scoped_asset(&page, &entry_path), false, false)
@@ -1573,6 +1575,7 @@ async fn handle_http(
                 | "/api/mihomo/ad-rules/validate"
                 | "/api/mihomo/ad-rules/import"
                 | "/api/mihomo/ad-block-records/clear"
+                | "/api/rules/providers/refresh"
         )
     {
         if path.starts_with("/api/mihomo/ad-rules/") && body.len() > 4096 {
@@ -1589,8 +1592,8 @@ async fn handle_http(
             sid.as_deref().unwrap(),
             mihomo_operation(mihomo.clone(), path.into(), body.into()),
         ) {
-            Ok(operation) => operation.wait(Duration::from_secs(20)).await,
-            Err(response) => response,
+            Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
+            Err(response) => response.into(),
         };
         return operation_json(&mut stream, response).await;
     }
@@ -1600,7 +1603,32 @@ async fn handle_http(
             let id = raw_path.split_once('?').and_then(|(_, query)| query.strip_prefix("id="))
                 .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                 .unwrap_or("");
-            operation_json(&mut stream, management_operations::operations().poll(sid.as_deref().unwrap(), id)).await
+            operation_json(&mut stream, management_operations::operations().poll_shared(sid.as_deref().unwrap(), id)).await
+        }
+        ("GET", "/api/diagnostics") => {
+            terminal_json(&mut stream, crate::diagnostics::snapshot(mihomo.clone(), security.clone()).await).await
+        }
+        ("GET", "/api/rules/providers") => {
+            terminal_json(&mut stream, Ok(crate::rule_tools::providers(&mihomo).await)).await
+        }
+        ("POST", "/api/rules/inspect") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Inspect { domain: String }
+            let result = match serde_json::from_slice::<Inspect>(body) {
+                Ok(request) => crate::rule_tools::inspect(&mihomo, &request.domain).await.map_err(|error| (400, error)),
+                Err(_) => Err((400, "域名查询参数无效".into())),
+            };
+            terminal_json(&mut stream, result).await
+        }
+        ("GET", "/api/project/update" | "/api/project/update/status") => {
+            let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), "status".into(), Vec::new(), mihomo.settings().binary_path).await;
+            terminal_json(&mut stream, result).await
+        }
+        ("POST", "/api/project/update/begin" | "/api/project/update/chunk" | "/api/project/update/validate" | "/api/project/update/install" | "/api/project/update/rollback") => {
+            let action = path.rsplit('/').next().unwrap().to_owned();
+            let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), action, body.to_vec(), mihomo.settings().binary_path).await;
+            terminal_json(&mut stream, result).await
         }
         ("GET", "/api/project/version") => {
             terminal_json(&mut stream, Ok(serde_json::json!({"ok":true,"version":crate::project::version(),"repository_url":crate::project::REPOSITORY_URL}))).await
@@ -1656,8 +1684,8 @@ async fn handle_http(
                     Err((code, error)) => (code, serde_json::json!({"ok":false,"error":error})),
                 }
             }) {
-                Ok(operation) => operation.wait(Duration::from_secs(20)).await,
-                Err(response) => response,
+                Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
+                Err(response) => response.into(),
             };
             operation_json(&mut stream, response).await
         }
@@ -1852,7 +1880,8 @@ async fn handle_http(
             let result = if path.ends_with("/overview") {
                 mihomo.runtime_overview().await.map(|value| serde_json::to_value(value).unwrap())
             } else {
-                mihomo.runtime().await.map(|value| serde_json::to_value(value).unwrap())
+                let version = reqwest::Url::parse(&format!("https://localhost{raw_path}")).ok().and_then(|url| url.query_pairs().find(|(key, _)| key == "topology_version").map(|(_, value)| value.into_owned())).filter(|version| version.len() <= 128);
+                mihomo.runtime_conditional(version.as_deref()).await.map(|value| serde_json::to_value(value).unwrap())
             };
             let (status, response) = match result {
                 Ok(runtime) => ("200 OK", serde_json::json!({"ok":true, "runtime":runtime})),

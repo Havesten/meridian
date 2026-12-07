@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Unlock CPU affinity so the process can utilize all online cores (0..num_cpus),
 /// overcoming SR7410's default single-core (CPU 0) lock inherited from dlspeed/dropbear.
@@ -78,12 +81,157 @@ pub fn is_lan_ipv4(ip: IpAddr) -> bool {
     }
 }
 
-fn run_iptables(args: &[&str]) -> bool {
-    Command::new("iptables")
+const IPTABLES_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTURE_OPERATION_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_IPTABLES_OUTPUT: usize = 2 * 1024 * 1024;
+
+struct FirewallOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+}
+
+fn terminate_firewall_command(mut child: Child) {
+    // Isolate command descendants as well: a timed-out helper must not retain
+    // pipe descriptors or continue changing rules after we report failure.
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => break,
+        }
+    }
+    // A kernel-stuck process must not make the caller wait without a bound.
+    // Reaping remains independent of the async runtime's worker threads.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+fn firewall_command(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<FirewallOutput, String> {
+    let mut command = Command::new(program);
+    command
         .args(args)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|_| "无法执行防火墙命令".to_string())?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        terminate_firewall_command(child);
+        return Err("无法读取防火墙命令输出".into());
+    };
+    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+        {
+            terminate_firewall_command(child);
+            return Err("无法设置防火墙命令读取期限".into());
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut output = Vec::new();
+    let mut total = 0usize;
+    let mut stdout_closed = false;
+    let mut stderr_closed = false;
+    let mut status = None;
+    loop {
+        // Read only a bounded batch before checking the process deadline.
+        for (reader, closed, retain) in [
+            (&mut stdout as &mut dyn Read, &mut stdout_closed, true),
+            (&mut stderr as &mut dyn Read, &mut stderr_closed, false),
+        ] {
+            let mut buffer = [0u8; 8192];
+            for _ in 0..8 {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        *closed = true;
+                        break;
+                    }
+                    Ok(count) => {
+                        total = total.saturating_add(count);
+                        if total > output_limit {
+                            terminate_firewall_command(child);
+                            return Err("防火墙命令输出超过安全上限".into());
+                        }
+                        if retain {
+                            output.extend_from_slice(&buffer[..count]);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        terminate_firewall_command(child);
+                        return Err("读取防火墙命令输出失败".into());
+                    }
+                }
+            }
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(_) => {
+                    terminate_firewall_command(child);
+                    return Err("检查防火墙命令状态失败".into());
+                }
+            }
+        }
+        if stdout_closed && stderr_closed {
+            if let Some(status) = status {
+                return Ok(FirewallOutput {
+                    status,
+                    stdout: output,
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            terminate_firewall_command(child);
+            return Err("防火墙命令执行超时，已请求终止命令".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn iptables_output(args: &[&str], deadline: Instant) -> Result<FirewallOutput, String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or("防火墙操作超时")?;
+    firewall_command(
+        std::ffi::OsStr::new("iptables"),
+        args,
+        remaining.min(IPTABLES_COMMAND_TIMEOUT),
+        MAX_IPTABLES_OUTPUT,
+    )
+}
+
+fn require_iptables(args: &[&str], deadline: Instant) -> Result<(), String> {
+    let output = iptables_output(args, deadline)?;
+    if !output.status.success() {
+        return Err(format!("防火墙命令失败（{}）", output.status));
+    }
+    Ok(())
+}
+
+fn run_iptables(args: &[&str]) -> bool {
+    require_iptables(args, Instant::now() + IPTABLES_COMMAND_TIMEOUT).is_ok()
 }
 
 pub fn clear_web_firewall() {
@@ -159,6 +307,43 @@ const MIHOMO_CHAIN: &str = "ZXMIHOMO";
 const MIHOMO_QUIC_CHAIN: &str = "ZXMIHOMO_QUIC";
 const MAX_CAPTURE_RULES: usize = 4096;
 
+fn capture_mutation_lock() -> Arc<tokio::sync::Mutex<()>> {
+    static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    Arc::clone(LOCK.get_or_init(|| Arc::new(tokio::sync::Mutex::new(()))))
+}
+
+fn capture_mutation_with<T>(
+    lock: Arc<tokio::sync::Mutex<()>>,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    // Synchronous startup callers must not block an async worker or race a
+    // mutation that outlived its async caller. They can safely retry if busy.
+    let _guard = lock
+        .try_lock_owned()
+        .map_err(|_| "接管防火墙正在更新，请稍后重试".to_string())?;
+    operation()
+}
+
+async fn capture_mutation_async_with<T, F>(
+    lock: Arc<tokio::sync::Mutex<()>>,
+    operation: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    // Wait before spawning so queued mutations do not occupy blocking-pool
+    // workers. Once acquired, move ownership directly into the closure: task
+    // cancellation must not unlock while that closure still changes rules.
+    let guard = lock.lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation()
+    })
+    .await
+    .map_err(|_| "接管防火墙任务失败".to_string())?
+}
+
 /// Validate a concrete Linux interface name, never an iptables interface pattern.
 pub fn validate_lan_interface_name(name: &str) -> Result<(), String> {
     let bytes = name.as_bytes();
@@ -187,7 +372,7 @@ pub fn available_lan_interfaces() -> Vec<String> {
     names
 }
 
-fn validate_existing_lan_interface(name: &str) -> Result<(), String> {
+pub fn validate_existing_lan_interface(name: &str) -> Result<(), String> {
     validate_lan_interface_name(name)?;
     if !std::path::Path::new("/sys/class/net").join(name).is_dir() {
         return Err(format!("LAN 接口不存在：{name}"));
@@ -263,7 +448,7 @@ fn legacy_quic_interface(rule: &[String], native: bool) -> Option<String> {
     parts.is_empty().then(|| interface.to_owned())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CaptureCleanup {
     nat: Vec<Vec<String>>,
     filter: Vec<Vec<String>>,
@@ -309,73 +494,213 @@ fn capture_cleanup_plan(nat: &str, filter: &str, native: bool) -> CaptureCleanup
     plan
 }
 
-fn capture_rule_snapshot(table: &str) -> String {
-    Command::new("iptables")
-        .args(["-t", table, "-S"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
+fn capture_rule_snapshot_with(
+    table: &str,
+    deadline: Instant,
+    run: &mut impl FnMut(&[&str], Instant) -> Result<FirewallOutput, String>,
+) -> Result<String, String> {
+    let output = run(&["-t", table, "-S"], deadline)
+        .map_err(|error| format!("读取 {table} 防火墙规则失败：{error}"))?;
+    if !output.status.success() {
+        return Err(format!("读取 {table} 防火墙规则失败（{}）", output.status));
+    }
+    let snapshot =
+        String::from_utf8(output.stdout).map_err(|_| format!("{table} 防火墙规则包含无效文本"))?;
+    if snapshot.lines().count() > MAX_CAPTURE_RULES {
+        return Err(format!(
+            "{table} 防火墙规则超过 {MAX_CAPTURE_RULES} 行，未执行清理"
+        ));
+    }
+    Ok(snapshot)
 }
 
-fn clear_capture_rules(native: bool) {
-    let plan = capture_cleanup_plan(
-        &capture_rule_snapshot("nat"),
-        &capture_rule_snapshot("filter"),
-        native,
-    );
+fn capture_rule_snapshot(table: &str) -> Result<String, String> {
+    capture_rule_snapshot_with(
+        table,
+        Instant::now() + IPTABLES_COMMAND_TIMEOUT,
+        &mut iptables_output,
+    )
+}
+
+fn snapshot_has_chain(snapshot: &str, chain: &str) -> bool {
+    snapshot.lines().any(|line| {
+        let mut tokens = line.split_ascii_whitespace();
+        matches!(tokens.next(), Some("-N" | "-P")) && tokens.next() == Some(chain)
+    })
+}
+
+fn record_cleanup_error(errors: &mut Vec<String>, error: String) {
+    if errors.len() < 8 && !errors.contains(&error) {
+        errors.push(error);
+    }
+}
+
+fn clear_capture_rules_with(
+    native: bool,
+    run: &mut impl FnMut(&[&str], Instant) -> Result<FirewallOutput, String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + CAPTURE_OPERATION_TIMEOUT;
+    // Both successful snapshots are required before any mutation. A failed
+    // read is unknown state, never an empty or already-clean firewall.
+    let nat = capture_rule_snapshot_with("nat", deadline, run)?;
+    let filter = capture_rule_snapshot_with("filter", deadline, run)?;
+    let plan = capture_cleanup_plan(&nat, &filter, native);
+    let mut errors = Vec::new();
     // Remove legacy REJECTs while the NAT snapshot still proves ownership.
     // Each deletion uses an exact snapshot rule, never a moving rule number.
-    for (table, rules) in [("filter", plan.filter), ("nat", plan.nat)] {
-        for mut rule in rules {
+    for (table, rules) in [("filter", &plan.filter), ("nat", &plan.nat)] {
+        for original in rules {
+            let mut rule = original.clone();
             rule[0] = "-D".into();
             let args: Vec<&str> = ["-t", table]
                 .into_iter()
                 .chain(rule.iter().map(String::as_str))
                 .collect();
-            let _ = run_iptables(&args);
+            match run(&args, deadline) {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => record_cleanup_error(
+                    &mut errors,
+                    format!("删除 {table} 接管规则失败（{}）", output.status),
+                ),
+                Err(error) => record_cleanup_error(&mut errors, error),
+            }
+            if Instant::now() >= deadline {
+                record_cleanup_error(&mut errors, "防火墙清理超时".into());
+                break;
+            }
+        }
+        if table == "filter" && !rules.is_empty() {
+            match capture_rule_snapshot_with("filter", deadline, run) {
+                Ok(snapshot) => {
+                    let remaining: BTreeSet<_> =
+                        snapshot.lines().filter_map(capture_rule_tokens).collect();
+                    if rules.iter().any(|rule| remaining.contains(rule)) {
+                        record_cleanup_error(&mut errors, "filter 接管规则清理后仍存在".into());
+                    }
+                }
+                Err(error) => record_cleanup_error(&mut errors, error),
+            }
+            // Keep the NAT ownership evidence if a legacy untagged REJECT
+            // could remain. Removing NAT first would make a later retry
+            // unable to distinguish that rule from another application's.
+            if !errors.is_empty() {
+                return Err(errors.join("；"));
+            }
         }
     }
-    if !native {
-        let _ = run_iptables(&["-t", "filter", "-F", MIHOMO_QUIC_CHAIN]);
-        let _ = run_iptables(&["-t", "filter", "-X", MIHOMO_QUIC_CHAIN]);
-    }
     let chain = if native { "ZXPROXY" } else { MIHOMO_CHAIN };
-    let _ = run_iptables(&["-t", "nat", "-F", chain]);
-    let _ = run_iptables(&["-t", "nat", "-X", chain]);
+    for (table, target, snapshot) in [("filter", MIHOMO_QUIC_CHAIN, &filter), ("nat", chain, &nat)]
+    {
+        if (native && table == "filter") || !snapshot_has_chain(snapshot, target) {
+            continue;
+        }
+        for action in ["-F", "-X"] {
+            match run(&["-t", table, action, target], deadline) {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => record_cleanup_error(
+                    &mut errors,
+                    format!("清理专用链 {target} 失败（{}）", output.status),
+                ),
+                Err(error) => record_cleanup_error(&mut errors, error),
+            }
+        }
+    }
+    // Verify both the owned chains and every previously proven owned rule.
+    // A legacy QUIC rule loses its ownership evidence once NAT is removed.
+    for (table, rules) in [("filter", &plan.filter), ("nat", &plan.nat)] {
+        match capture_rule_snapshot_with(table, deadline, run) {
+            Ok(snapshot) => {
+                let remaining: BTreeSet<_> =
+                    snapshot.lines().filter_map(capture_rule_tokens).collect();
+                if rules.iter().any(|rule| remaining.contains(rule)) {
+                    record_cleanup_error(&mut errors, format!("{table} 接管规则清理后仍存在"));
+                }
+                let target = if table == "nat" {
+                    chain
+                } else {
+                    MIHOMO_QUIC_CHAIN
+                };
+                if (table == "nat" || !native) && snapshot_has_chain(&snapshot, target) {
+                    record_cleanup_error(&mut errors, format!("专用链 {target} 清理后仍存在"));
+                }
+            }
+            Err(error) => record_cleanup_error(&mut errors, error),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+fn clear_capture_rules(native: bool) -> Result<(), String> {
+    clear_capture_rules_with(native, &mut iptables_output)
 }
 
 /// Remove only this program's redirect chains, on every previously used interface.
-pub fn disable_all_mihomo_redirects() {
-    clear_capture_rules(false);
+pub fn disable_all_mihomo_redirects() -> Result<(), String> {
+    capture_mutation_with(capture_mutation_lock(), || clear_capture_rules(false))
 }
 
 pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
-    if validate_lan_interface_name(lan_if).is_err() {
-        return false;
-    }
-    run_iptables(&[
-        "-t",
-        "nat",
-        "-C",
-        "PREROUTING",
-        "-i",
-        lan_if,
-        "-j",
-        MIHOMO_CHAIN,
-    ])
+    is_mihomo_redirect_enabled_checked(lan_if).unwrap_or(false)
 }
 
-pub fn disable_mihomo_redirect(_lan_if: &str) {
-    disable_all_mihomo_redirects();
+pub fn is_mihomo_redirect_enabled_checked(lan_if: &str) -> Result<bool, String> {
+    validate_lan_interface_name(lan_if)?;
+    Ok(capture_rule_snapshot("nat")?
+        .lines()
+        .filter_map(capture_rule_tokens)
+        .any(|rule| {
+            rule[1] == "PREROUTING"
+                && targets_capture_chain(&rule, MIHOMO_CHAIN)
+                && rule
+                    .windows(2)
+                    .any(|pair| pair[0] == "-i" && pair[1] == lan_if)
+        }))
+}
+
+pub fn disable_mihomo_redirect(_lan_if: &str) -> Result<(), String> {
+    disable_all_mihomo_redirects()
+}
+
+pub async fn disable_all_mihomo_redirects_async() -> Result<(), String> {
+    capture_mutation_async_with(capture_mutation_lock(), || clear_capture_rules(false)).await
+}
+
+pub async fn enable_mihomo_redirect_async(
+    lan_if: String,
+    dns_port: u16,
+    redir_port: u16,
+) -> Result<(), String> {
+    capture_mutation_async_with(capture_mutation_lock(), move || {
+        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port)
+    })
+    .await
+}
+
+pub async fn is_mihomo_redirect_enabled_async(lan_if: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || is_mihomo_redirect_enabled_checked(&lan_if))
+        .await
+        .map_err(|_| "防火墙状态任务失败".to_string())?
 }
 
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
+    capture_mutation_with(capture_mutation_lock(), || {
+        enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port)
+    })
+}
+
+fn enable_mihomo_redirect_unlocked(
+    lan_if: &str,
+    dns_port: u16,
+    redir_port: u16,
+) -> Result<(), String> {
     // Reject stale/missing interfaces before even reading or changing iptables.
     validate_existing_lan_interface(lan_if)?;
-    disable_tproxy(lan_if);
-    disable_mihomo_redirect(lan_if);
+    clear_capture_rules(true)?;
+    clear_capture_rules(false)?;
     if !run_iptables(&["-t", "nat", "-N", MIHOMO_CHAIN]) {
         return Err("创建 Mihomo iptables 链失败（需要 root 权限和 NAT 支持）".into());
     }
@@ -461,8 +786,10 @@ pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> R
     ]);
 
     if !ok {
-        disable_mihomo_redirect(lan_if);
-        return Err("写入 Mihomo 防火墙规则失败，已回滚".into());
+        return Err(match clear_capture_rules(false) {
+            Ok(()) => "写入 Mihomo 防火墙规则失败，变更已清理".into(),
+            Err(error) => format!("写入 Mihomo 防火墙规则失败；清理失败：{error}"),
+        });
     }
     Ok(())
 }
@@ -470,6 +797,7 @@ pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> R
 /// Query kernel iptables to check if the `ZXPROXY` chain is currently active.
 pub fn is_tproxy_enabled() -> bool {
     capture_rule_snapshot("nat")
+        .unwrap_or_default()
         .lines()
         .take(MAX_CAPTURE_RULES)
         .filter_map(capture_rule_tokens)
@@ -477,8 +805,12 @@ pub fn is_tproxy_enabled() -> bool {
 }
 
 /// Cleanly remove all ZXPROXY transparent proxy iptables rules (idempotent, safe to call anytime).
-pub fn disable_tproxy(_lan_if: &str) {
-    clear_capture_rules(true);
+pub fn disable_tproxy(_lan_if: &str) -> Result<(), String> {
+    capture_mutation_with(capture_mutation_lock(), || clear_capture_rules(true))
+}
+
+pub async fn disable_tproxy_async(_lan_if: String) -> Result<(), String> {
+    capture_mutation_async_with(capture_mutation_lock(), || clear_capture_rules(true)).await
 }
 
 /// Install incremental, LAN-only transparent proxy rules:
@@ -487,8 +819,14 @@ pub fn disable_tproxy(_lan_if: &str) {
 /// - Rejects UDP/443 (QUIC) to `198.19.240.0/20` so browsers fall back to TCP/443
 ///   Unmatched domains receive real IPs from DNS and flow 100% through stock FFE hardware offload.
 pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
+    capture_mutation_with(capture_mutation_lock(), || {
+        enable_tproxy_unlocked(lan_if, dns_port, tcp_port)
+    })
+}
+
+fn enable_tproxy_unlocked(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
     validate_existing_lan_interface(lan_if)?;
-    disable_tproxy(lan_if);
+    clear_capture_rules(true)?;
 
     let dns_p = dns_port.to_string();
     let tcp_p = tcp_port.to_string();
@@ -535,8 +873,10 @@ pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), S
     ]);
 
     if !ok {
-        disable_tproxy(lan_if);
-        return Err("写入 iptables 透明代理规则失败，已自动回滚".to_string());
+        return Err(match clear_capture_rules(true) {
+            Ok(()) => "写入 iptables 透明代理规则失败，变更已清理".into(),
+            Err(error) => format!("写入 iptables 透明代理规则失败；清理失败：{error}"),
+        });
     }
 
     // Best-effort QUIC fallback for Fake-IP range only
@@ -557,6 +897,10 @@ pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), S
     ]);
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "sys_firewall_tests.rs"]
+mod firewall_tests;
 
 #[cfg(test)]
 mod tests {

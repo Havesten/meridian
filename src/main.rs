@@ -1,15 +1,18 @@
 mod access;
 mod blocking;
 mod config;
+mod diagnostics;
 mod dns;
 mod fakeip;
 mod hy2;
 mod mihomo;
 mod outbound;
 mod project;
+mod project_update;
 mod proxy;
 mod quanx;
 mod reality;
+mod rule_tools;
 mod storage;
 mod sys;
 mod terminal;
@@ -36,6 +39,14 @@ fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = project_update::maybe_worker(&args) {
+        return result.map_err(|error| std::io::Error::other(error).into());
+    }
+    if args.iter().any(|arg| arg == "--version") {
+        println!("{}", project_update::RELEASE_MARKER);
+        return Ok(());
+    }
+    project_update::recover_after_reboot(&args).map_err(std::io::Error::other)?;
 
     // 1. Unlock dual-core CPU affinity (critical on SR7410 where dlspeed/dropbear pins CPU 0)
     match sys::unlock_cpu_affinity() {
@@ -100,8 +111,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let lan_if = parse_arg(&args, "--lan-if", "br0");
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
-    sys::disable_tproxy(&lan_if);
-    sys::disable_all_mihomo_redirects();
+    if let Err(error) = sys::disable_tproxy(&lan_if) {
+        eprintln!("[sys] startup capture cleanup failed: {error}");
+    }
+    if let Err(error) = sys::disable_all_mihomo_redirects() {
+        eprintln!("[sys] startup core capture cleanup failed: {error}");
+    }
 
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
@@ -192,7 +207,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // finish before removing the firewall or stopping its managed core.
         // In-flight HTTP handlers that reach admission later are rejected.
         web::shutdown_management_operations().await;
-        sys::disable_tproxy(&lan_if);
+        if let Err(error) = sys::disable_tproxy_async(lan_if.clone()).await {
+            eprintln!("[sys] shutdown capture cleanup failed: {error}");
+        }
         sys::clear_web_firewall();
         mihomo.shutdown().await;
         if let Err(error) = mihomo.ad_block_writer.shutdown().await {

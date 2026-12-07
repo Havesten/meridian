@@ -1,0 +1,22 @@
+diff --git a/hub/route/connections.go b/hub/route/connections.go
+--- a/hub/route/connections.go
++++ b/hub/route/connections.go
+@@ -17,6 +17,7 @@
+ func connectionRouter() http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Get("/", getConnections)
++	r.Get("/summary", getConnectionSummary)
+ 	r.Delete("/", closeAllConnections)
+ 	r.Delete("/{id}", closeConnection)
+ 	return r
+diff --git a/hub/route/rules.go b/hub/route/rules.go
+--- a/hub/route/rules.go
++++ b/hub/route/rules.go
+@@ -15,6 +15,7 @@
+ func ruleRouter() http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Get("/", getRules)
++	r.Get("/inspect", inspectDomainRules)
+ 	if !embedMode { // disallow update/patch rules in embed mode
+ 		r.Patch("/disable", disableRules)
+ 	}

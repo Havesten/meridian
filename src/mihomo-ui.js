@@ -102,6 +102,7 @@ async function runAdRules(operation){
     const r=await apiFetch(endpoint,{method:'POST',body:JSON.stringify({url})});
     const d=await r.json();
     if(!r.ok||d.ok===false)throw new Error(d.error||'策略校验失败');
+    if(d.result_omitted){if(d.ad_rules)renderAdRulesState(d.ad_rules);preview.textContent=operation==='import'?'导入操作已完成，策略状态已刷新。':'校验操作已完成。详细结果未保留，请按需重新验证。';return;}
     const count=Number(d.rule_count)||0;
     const sample=Array.isArray(d.preview)?d.preview.slice(0,8):[];
     preview.textContent='校验通过：'+count.toLocaleString()+' 条规则'+(sample.length?'。示例：'+sample.join('、'):'。');
@@ -194,7 +195,7 @@ function updateMihomoOverview(status) {
     : 'LAN 接管已关闭，仍可使用已配置的手动代理入口。';
   document.getElementById('overview-core-state').textContent=status.running?'核心运行中':'核心未运行';
   document.getElementById('core-dot').classList.toggle('running',!!status.running);
-  document.getElementById('overview-rule-state').textContent=status.quanx_last_error?'最近更新未完成':status.quanx_last_update_unix?'分流规则已加载':'尚无更新记录';
+  document.getElementById('overview-rule-state').textContent=status.quanx_enabled===false?'QX 分流已关闭':status.quanx_last_error?'最近更新未完成':status.quanx_last_update_unix?'分流规则已加载':'尚无更新记录';
   document.getElementById('overview-rule-count').textContent=status.quanx_imported_rule_count ?? '—';
   document.getElementById('overview-rule-skipped').textContent=status.quanx_skipped_rule_count ?? '—';
   document.getElementById('overview-rule-updated').textContent=status.quanx_last_update_unix?new Date(status.quanx_last_update_unix*1000).toLocaleString():'—';
@@ -228,17 +229,21 @@ async function loadMihomoRuntime(showError=false, forceFull=false) {
   const tab = mhCurrentTab;
   const full = forceFull || tab === 'policies' || tab === 'subscriptions';
   if (!full && tab !== 'overview') return;
+  const version=full&&!forceFull&&typeof mhRuntime.topology_version==='string'?mhRuntime.topology_version:'';
+  const url=full?'/api/mihomo/runtime'+(version?'?topology_version='+encodeURIComponent(version):''):'/api/mihomo/overview';
+  if(!showError&&!forceFull&&!readRetryReady(url))return;
   mhRuntimeLoading = true;
   let refreshTopology = false;
   try {
-    const r = await apiFetch(full ? '/api/mihomo/runtime' : '/api/mihomo/overview');
+    const r = await apiFetch(url);
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.error || '节点状态加载失败');
+    if(full&&d.runtime.topology_unchanged&&(!version||d.runtime.topology_version!==version)){refreshTopology=true;return;}
     acceptMihomoRuntime(d.runtime, !full);
     refreshTopology = !full && d.runtime.running && (d.runtime.node_count == null || d.runtime.group_count == null);
     document.getElementById('mh-runtime-error').textContent = d.runtime.running ? '' : '核心已停止。请到运行设置启动核心。';
   } catch (error) {
-    document.getElementById('mh-runtime-error').textContent = error.message;
+    document.getElementById('mh-runtime-error').textContent = error.message+'。'+staleReadMessage(url);
     if (showError) toast(error.message);
   } finally {
     mhRuntimeLoading = false;
@@ -248,12 +253,12 @@ async function loadMihomoRuntime(showError=false, forceFull=false) {
 }
 
 function acceptMihomoRuntime(runtime, overview=false) {
-  if (overview) {
+  if (overview || runtime.topology_unchanged) {
     mhRuntime = {...mhRuntime, ...runtime};
     if (!runtime.running) mhRuntime = {...mhRuntime,nodes:[],providers:[],groups:[]};
   } else mhRuntime = runtime;
-  const nodes = !runtime.running ? 0 : overview ? runtime.node_count : runtime.nodes.length;
-  const groups = !runtime.running ? 0 : overview ? runtime.group_count : runtime.groups.length;
+  const nodes = !runtime.running ? 0 : overview||runtime.topology_unchanged ? runtime.node_count : runtime.nodes.length;
+  const groups = !runtime.running ? 0 : overview||runtime.topology_unchanged ? runtime.group_count : runtime.groups.length;
   if (nodes != null) {
     document.getElementById('mh-node-count').textContent = '订阅节点 · ' + nodes;
     document.getElementById('sys-badge').textContent = 'Mihomo · ' + nodes + ' 节点';
@@ -377,6 +382,7 @@ async function testMihomoNode(button) {
   button.textContent = '测试中…';
   try {
     const d = await mihomoControl('/api/mihomo/delay', {name:button.dataset.name});
+    if(d.result_omitted){if(d.runtime)acceptMihomoRuntime(d.runtime);toast('测试已完成，详细结果未保留。节点状态已刷新');return;}
     toast(button.dataset.name + ' · HTTPS 连通 ' + d.delay_ms + ' ms');
     const node = mhRuntime.nodes.find(n => n.name === button.dataset.name);
     if (node) { node.delay_ms = d.delay_ms; node.alive = true; }
@@ -610,6 +616,7 @@ function renderTrafficSummary(data) {
 async function loadTrafficStats(force=false) {
   if(document.hidden||window.securityNavigationPending)return;
   if(!force&&(mhTrafficLoading||Date.now()-mhTrafficLastRequest<15000))return;
+  if(!force&&!readRetryReady('/api/traffic'))return;
   const request=++mhTrafficRequest;mhTrafficLoading=true;mhTrafficLastRequest=Date.now();
   const pane=document.querySelector('[data-mh-pane=traffic]');pane.setAttribute('aria-busy','true');
   const period=document.getElementById('traffic-period').value;

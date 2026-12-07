@@ -26,6 +26,7 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   focus() {}
+  select() { this.selected=true; }
   querySelectorAll() { return []; }
   querySelector() { return null; }
 }
@@ -63,11 +64,13 @@ const pollPath = '/api/mihomo/operations?id=' + operation;
 let asyncMode = '';
 let polls = 0;
 let lanSettingsResponse = null;
+let saveWait = null;
+let fetchHook = null;
 let releaseData = {ok:true,current_version:'1.0',latest_version:'1.1',update_available:true,release_url:'https://github.com/Havesten/meridian/releases/tag/v1.1',published_at:'2026-12-07T00:00:00Z',checked_at:1796601600};
 let releaseStatus = 200;
 let releaseWait = null;
 function response(data, status = 200) {
-  return {status,ok:status>=200&&status<300,json:async()=>structuredClone(data),clone:()=>response(data,status)};
+  return {status,ok:status>=200&&status<300,json:async()=>structuredClone(data),text:async()=>JSON.stringify(data),clone:()=>response(data,status)};
 }
 // serde_json::Value objects use sorted keys, including nested settings.
 function serdeOrdered(value) {
@@ -77,6 +80,7 @@ function serdeOrdered(value) {
 }
 async function fetch(url, options = {}) {
   requests.push({url,options});
+  if(fetchHook){const intercepted=await fetchHook(url,options);if(intercepted!==undefined)return intercepted;}
   if (url === '/api/auth/status') return response({authenticated:false});
   if (url === '/api/session') return response({csrf});
   if (url === '/api/project/version') return response({ok:true,version:'1.0',repository_url:'https://github.com/Havesten/meridian'});
@@ -85,8 +89,10 @@ async function fetch(url, options = {}) {
   if (url === '/api/mihomo/runtime') return response({ok:true,runtime});
   if (url === '/api/mihomo/settings/patch' && asyncMode) return response({pending:true,operation_id:operation},202);
   if (url === '/api/mihomo/settings/patch' && lanSettingsResponse) {
+    if(saveWait)await saveWait;
     Object.assign(lanSettingsResponse.settings, JSON.parse(options.body));
     lanSettingsResponse.status.lan_interface = lanSettingsResponse.settings.lan_interface;
+    lanSettingsResponse.status.quanx_enabled = lanSettingsResponse.settings.quanx_enabled;
     return response(serdeOrdered(lanSettingsResponse));
   }
   if (url === pollPath) {
@@ -96,12 +102,15 @@ async function fetch(url, options = {}) {
   }
   throw new Error('Unexpected request: ' + url);
 }
+let timerSerial=0;const pendingTimeouts=new Map(),sessionValues=new Map();
 const context = vm.createContext({
-  document, fetch, structuredClone, URL, console, Date,
+  document, fetch, structuredClone, URL, console, Date, AbortController, Response, crypto:require('node:crypto').webcrypto, btoa, Uint8Array,
+  navigator:{clipboard:{writeText:async text=>{context.copiedText=text;}}},
   location: {replace() {},hostname:'unit.invalid',port:'9443'},
   window: {addEventListener() {},location:{origin:'https://unit.invalid:9443'}},
   localStorage: {getItem:()=>null,setItem() {}},
-  setTimeout: callback => {queueMicrotask(callback); return 1;}, clearTimeout() {},
+  sessionStorage:{getItem:key=>sessionValues.get(key)||null,setItem:(key,value)=>sessionValues.set(key,value),removeItem:key=>sessionValues.delete(key)},
+  setTimeout: (callback,delay) => {const id=++timerSerial;if(delay>=10000)pendingTimeouts.set(id,callback);else queueMicrotask(callback);return id;}, clearTimeout:id=>pendingTimeouts.delete(id),
   setInterval:()=>1,clearInterval() {},
   openSecuritySettings() {},closeSecuritySettings() {},randomSecurityPath() {},saveSecuritySettings() {},
 });
@@ -247,7 +256,7 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   const settingsFixture = serdeOrdered({
     binary_path:'/unit/mihomo',data_dir:'/unit/data',enabled:true,redirect_enabled:false,lan_interface:'br-lan',
     mixed_port:2335,redir_port:12346,dns_port:15354,proxy_groups:[],imported_proxy_groups:[],proxy_providers:[],rule_providers:[],
-    default_policy:'PROXY',quanx_config_url:'',quanx_auto_update:false,quanx_update_interval_hours:24,download_proxy:'',
+    default_policy:'PROXY',quanx_enabled:true,quanx_config_url:'',quanx_auto_update:false,quanx_update_interval_hours:24,download_proxy:'',
     daily_restart_enabled:true,daily_restart_time:'04:00',geo_auto_update:true,geo_update_interval_hours:24,route_cn_direct:true,
     dns:{enhanced_mode:'redir-host',respect_rules:false,nameserver:['1.1.1.1'],default_nameserver:['1.1.1.1'],proxy_server_nameserver:['1.1.1.1'],fallback:[]},
     blocking:{enabled:false,entries:[]}
@@ -285,6 +294,27 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
     assert.equal(await run('saveMihomoSettings(true)'),false,'invalid interface must not save: '+invalid);
     assert.equal(requests.length,0,'invalid interface must not send HTTP requests');
   }
+  element('mh-lan-interface').value='eth1';requests.length=0;
+  let finishSave;saveWait=new Promise(resolve=>{finishSave=resolve;});
+  const saving=run('saveMihomoSettings(true)');await settle();
+  const concurrent=run('saveMihomoSettings(true)');
+  assert.equal(requests.filter(request=>request.url==='/api/mihomo/settings/patch').length,1,'concurrent saves share one mutation');
+  element('mh-lan-interface').value='br-lan';
+  finishSave();await saving;await concurrent;saveWait=null;
+  assert.equal(run('mhSavedSettings.lan_interface'),'eth1','saved baseline follows the submitted value');
+  assert.equal(element('mh-lan-interface').value,'br-lan','edits made while saving remain in the draft');
+  assert.match(element('settings-save-state').textContent,/仍待保存/);
+  requests.length=0;await run('saveMihomoSettings(true)');
+  assert.deepEqual(JSON.parse(requests.find(request=>request.url==='/api/mihomo/settings/patch').options.body),{lan_interface:'br-lan'});
+  element('mh-quanx-active').checked=false;run('updateQuanxControls()');requests.length=0;
+  assert.equal(await run('saveMihomoSettings(true)'),true);
+  assert.deepEqual(JSON.parse(requests.find(request=>request.url==='/api/mihomo/settings/patch').options.body),{quanx_enabled:false});
+  assert.equal(element('mh-quanx-update').disabled,true);assert.equal(element('mh-quanx-enabled').disabled,true);
+  requests.length=0;await run('updateQuanxRules()');assert.equal(requests.length,0,'disabled QX must not save or import');
+  assert.match(element('mh-quanx-status').textContent,/已关闭/);
+  element('mh-quanx-active').checked=true;run('updateQuanxControls()');await run('saveMihomoSettings(true)');
+  assert.equal(element('mh-quanx-enabled').disabled,false);
+  console.log('PASS saving and QX: duplicate saves prevented, newer drafts retained, independent switch preserves configuration and disables import');
   lanSettingsResponse=null;
   assert.match(html,/<input id="mh-lan-interface"[^>]*list="mh-lan-interfaces"[^>]*maxlength="15"/);
   assert(html.includes('<datalist id="mh-lan-interfaces"></datalist>'));
@@ -292,6 +322,8 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
 
   run("renderMihomoSettings({binary_path:'/unit/mihomo',data_dir:'/unit/data',enabled:true,mixed_port:2335,redir_port:12346,dns_port:15354,proxy_groups:[],proxy_providers:[],rule_providers:[],dns:{},blocking:{enabled:false,entries:[]}}); mhSavedSettings=structuredClone(readMihomoSettings())");
   assert.equal(element('mh-lan-interface').value,'');
+  assert.equal(element('mh-quanx-active').checked,true,'legacy QX settings default to enabled');
+  assert.equal(run("Object.hasOwn(readMihomoSettings(),'quanx_enabled')"),false,'legacy QX responses do not create an unchanged patch');
   assert.equal(run("Object.hasOwn(readMihomoSettings(),'lan_interface')"),false,'legacy responses omit an unknown interface instead of inventing a default');
   run('renderMihomoStatus({running:false})');
   assert.equal(element('mh-lan-interface').value,'','legacy status must not assign an interface');
@@ -321,4 +353,79 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   assert.deepEqual(await failed.json(),{ok:false,error:'rolled back'});
   assert.equal(requests.filter(r=>r.options.method==='POST').length,1);
   console.log('PASS async operations: authenticated initial POST, same-origin GET polling, final success/failure preserved, no duplicate mutation');
+
+  asyncMode='success';polls=0;requests.length=0;
+  fetchHook=async url=>{if(url===pollPath)throw new Error('synthetic disconnect');};
+  await assert.rejects(run("apiFetch('/api/mihomo/settings/patch',{method:'POST',body:JSON.stringify({enabled:true})})"),/连接中断/);
+  const remembered=JSON.parse(sessionValues.get('meridian.operations.v1'));
+  assert.equal(remembered.length,1);assert.deepEqual(Object.keys(remembered[0]).sort(),['createdAt','id','kind']);
+  assert.equal(remembered[0].id,operation);assert.equal(remembered[0].kind,'settings');
+  run('pendingOperations.clear();restoreOperationRecords()');
+  fetchHook=null;requests.length=0;await run('resumeManagementOperations()');
+  assert.equal(requests.filter(request=>request.options.method==='POST').length,0,'restoring an operation never resends the original mutation');
+  assert.equal(run('pendingOperations.size'),0);assert.deepEqual(JSON.parse(sessionValues.get('meridian.operations.v1')),[]);
+  assert.match(element('operation-status').textContent,/已完成/);
+  assert.equal(pendingTimeouts.size,0,'GET timeout timers are released after responses');
+  console.log('PASS operation recovery: session-only identifiers, transport failure retains accepted job, reload restoration polls without duplicate POST');
+
+  fetchHook=async(url,options)=>{if(url==='/api/unit-hang')return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));};
+  const hanging=run("apiFetch('/api/unit-hang')");await settle();
+  assert.equal(pendingTimeouts.size,1);[...pendingTimeouts.values()][0]();
+  await assert.rejects(hanging,/读取超时/);
+  assert.equal(run("readRetryReady('/api/unit-hang')"),false);
+  assert.equal(run("readHealth.get('/api/unit-hang').failures"),1);
+  assert.equal(pendingTimeouts.size,0);
+  fetchHook=async url=>url==='/api/unit-hang'?response({ok:true}):undefined;
+  await run("apiFetch('/api/unit-hang')");assert.equal(run("readRetryReady('/api/unit-hang')"),true);
+  assert.equal(run("readHealth.get('/api/unit-hang').failures"),0);
+  assert.match(run("staleReadMessage('/api/unit-hang')"),/当前显示/);
+  fetchHook=null;
+  console.log('PASS GET reliability: bounded reads abort on timeout, backoff resets after recovery, old-data message and timer cleanup');
+
+  fetchHook=async(url,options)=>url==='/api/unit-body-hang'?{...response({}),text:()=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}))}:undefined;
+  const bodyHang=run("apiFetch('/api/unit-body-hang')");await settle();[...pendingTimeouts.values()][0]();await assert.rejects(bodyHang,/读取超时/);assert.equal(pendingTimeouts.size,0);
+  let finishPost;fetchHook=async url=>url==='/api/unit-post'?new Promise(resolve=>{finishPost=()=>resolve(response({ok:true}));}):undefined;
+  const slowPost=run("apiFetch('/api/unit-post',{method:'POST'})");await settle();assert.equal(pendingTimeouts.size,0,'write operations have no browser cancellation timer');finishPost();await slowPost;
+  fetchHook=null;console.log('PASS request boundaries: GET body reads remain timed, POST is neither timed out nor retried');
+
+  context.fullTopology={...structuredClone(runtime),topology_version:'core-a:topology-1',topology_unchanged:false,node_count:1,group_count:1};
+  run("mhCurrentTab='subscriptions';acceptMihomoRuntime(fullTopology)");requests.length=0;
+  fetchHook=async url=>url==='/api/mihomo/runtime?topology_version=core-a%3Atopology-1'?response({ok:true,runtime:{running:true,topology_version:'core-a:topology-1',topology_unchanged:true,node_count:1,group_count:1,connection_count:99,connections:[],traffic:{upload:3,download:4}}}):undefined;
+  const oldTopologyWrites=element('mh-nodes').htmlWrites;await run('loadMihomoRuntime(true)');
+  assert.equal(requests[0].url,'/api/mihomo/runtime?topology_version=core-a%3Atopology-1');assert.equal(run('mhRuntime.nodes[0].name'),'HK example');assert.equal(run('mhRuntime.connection_count'),99);assert.equal(element('mh-nodes').htmlWrites,oldTopologyWrites,'conditional updates do not rebuild the node list');
+  fetchHook=async url=>url.startsWith('/api/mihomo/runtime?')?response({ok:true,runtime:{...structuredClone(runtime),running:false,nodes:[],providers:[],groups:[],topology_version:'stopped',topology_unchanged:false,node_count:0,group_count:0}}):undefined;
+  await run('loadMihomoRuntime(true)');assert.equal(run('mhRuntime.nodes.length'),0);assert.equal(run('mhRuntime.groups.length'),0);fetchHook=null;
+  console.log('PASS conditional topology: version sent, arrays retained with dynamic counters, stopped core clears cached topology');
+
+  run("renderMihomoStatus({running:true,last_error:'core failure'});renderMihomoStatus({running:true,last_error:''})");assert.equal(element('mihomo-error').textContent,'');
+  run("renderMihomoStatus({running:true,last_error:'core failure'});element('mihomo-error').textContent='local save failure';renderMihomoStatus({running:true,last_error:''})");assert.equal(element('mihomo-error').textContent,'local save failure');
+  fetchHook=async url=>url==='/api/mihomo/settings/patch'?response({ok:true,result_omitted:true,refresh_required:true}):url==='/api/mihomo'?response({ok:true,settings:settingsFixture,status:{running:true}}):undefined;requests.length=0;
+  const recovered=await run("apiFetch('/api/mihomo/settings/patch',{method:'POST',body:JSON.stringify({enabled:true})})");const hydrated=await recovered.json();assert.equal(hydrated.settings.lan_interface,'br-lan');assert.equal(hydrated.result_omitted,true);assert.deepEqual(requests.map(r=>r.url),['/api/mihomo/settings/patch','/api/mihomo']);
+  run("pendingOperations.set('cccccccccccccccccccccccccccccccc',{id:'cccccccccccccccccccccccccccccccc',kind:'settings',createdAt:Date.now()})");
+  fetchHook=async url=>url.includes('operations?id=cccc')?response({ok:false,error:'temporary'},503):undefined;await assert.rejects(run("waitManagementOperation('cccccccccccccccccccccccccccccccc')"),/暂不可用/);assert.equal(run('pendingOperations.size'),1,'server read failure preserves the accepted operation ID');run('clearPendingOperations()');fetchHook=null;
+  console.log('PASS operation results: omitted output triggers GET refresh, transient polling failures retain IDs, core recovery preserves local errors');
+
+  const providers=[{name:"Rules ' one",kind:'extra',enabled:true,rule_count:42,updated_at:'2026-12-01T00:00:00Z',error:'',refreshable:true},{name:'disabled',kind:'ad',enabled:false,rule_count:7,error:'',refreshable:false}];
+  fetchHook=async(url,options)=>url==='/api/rules/providers'?response({ok:true,providers,error:''}):url==='/api/rules/providers/refresh'?response({ok:true,providers:[{...providers[0],rule_count:43}],error:''}):url==='/api/rules/inspect'?response({ok:true,mode:'configuration',domain:JSON.parse(options.body).domain,matches:[{rule:'DOMAIN-SUFFIX,example.com',policy:'<script>safe text</script>',source:'extra',index:4,unresolved_before:true}],skipped_count:2,complete:false,note:'未执行 DNS 查询'}):undefined;
+  requests.length=0;await run('loadRuleProviders()');assert.equal(element('rule-source-list').children.length,2);const refreshButton=element('rule-source-list').children[0].children[1];assert.equal(refreshButton.dataset.command,'refreshRuleSource(this.dataset.name)');assert.equal(refreshButton.dataset.name,providers[0].name);assert.equal(element('rule-source-list').children[1].children[1].disabled,true);
+  context.sourceName=providers[0].name;await run('refreshRuleSource(sourceName)');assert.deepEqual(JSON.parse(requests.find(r=>r.url==='/api/rules/providers/refresh').options.body),{name:providers[0].name});
+  element('rule-inspect-domain').value='https://example.com/path';const beforeInspect=requests.length;await run('inspectDomainRules()');assert.equal(requests.length,beforeInspect);
+  element('rule-inspect-domain').value='example.com';await run('inspectDomainRules()');assert.equal(element('rule-inspect-results').children[0].children[0].textContent,'<script>safe text</script>');assert.equal(element('rule-inspect-results').children[0].children[0].htmlWrites,0);assert.match(element('rule-inspect-status').textContent,/未确定/);assert.match(element('rule-inspect-status').textContent,/未执行 DNS/);fetchHook=null;
+  console.log('PASS rule tools: independent source state and authenticated refresh, safe names, domain-only configuration inference with limits');
+
+  const diagnosticText='Meridian 1.0\nLAN capture active\nNo identifiers';
+  fetchHook=async url=>url==='/api/diagnostics'?response({ok:true,report:{version:'1.0',architecture:'aarch64',uptime_secs:120,processes:{manager:{rss_kb:2048,cpu_percent:1.2},core:null},core:{version:'unit',compact_summary:true,rule_inspection:true},lan:{interface:'br-lan',state:'up',ipv4_configured:true},capture:{configured:true,active:true,scope:'IPv4 TCP、DNS；UDP/443 拒绝'},memory:{available_kb:100000},tls:{configured:true,days_remaining:30},checks:[{name:'core',ok:true,detail:'ready'}]},text:diagnosticText}):undefined;
+  requests.length=0;await run('loadDiagnostics()');assert.deepEqual(requests.map(r=>r.url),['/api/diagnostics']);assert.equal(element('diagnostics-report').value,diagnosticText);assert.equal(element('diagnostics-result').hidden,false);await run('copyDiagnostics()');assert.equal(context.copiedText,diagnosticText);fetchHook=null;
+  console.log('PASS diagnostics: explicit authenticated read, allowlisted response display and plain-text copying');
+
+  const updateBytes=new Uint8Array(400000);updateBytes.set([0x7f,69,76,70]);const updateHash=require('node:crypto').createHash('sha256').update(updateBytes).digest('hex');
+  const updateId='d'.repeat(32),candidate={id:updateId,name:'meridian-aarch64',size:updateBytes.length,sha256:updateHash,architecture:'aarch64',version:'1.0',validated:true};let updateOffset=0;
+  fetchHook=async(url,options)=>{if(url==='/api/project/update/status')return response({ok:true,supported:true,phase:'idle',can_rollback:true});if(url==='/api/project/update/begin'){const body=JSON.parse(options.body);assert.equal(body.sha256,updateHash);assert.equal(body.size,400000);updateOffset=0;return response({ok:true,id:updateId,offset:0,chunk_size:196608});}if(url==='/api/project/update/chunk'){const body=JSON.parse(options.body),bytes=Buffer.from(body.data_base64,'base64');assert.equal(body.offset,updateOffset);assert(bytes.length<=196608);updateOffset+=bytes.length;return response({ok:true,offset:updateOffset});}if(url==='/api/project/update/validate')return response({ok:true,candidate});if(url==='/api/project/update/install'||url==='/api/project/update/rollback')return response({ok:true,phase:'scheduled'});};
+  await run('loadPackageUpdate()');assert.equal(element('package-update-file').disabled,false);element('package-update-file').files=[{name:candidate.name,size:updateBytes.length,arrayBuffer:async()=>updateBytes.buffer}];element('package-update-sha256').value='0'.repeat(64);requests.length=0;await run('uploadPackageUpdate()');assert.equal(requests.length,0,'hash mismatch must stop before any upload');assert.match(element('package-update-status').textContent,/不一致/);
+  element('package-update-sha256').value=updateHash;await run('uploadPackageUpdate()');assert.equal(updateOffset,400000);assert.equal(requests.filter(r=>r.url==='/api/project/update/chunk').length,3);assert.equal(element('package-update-install').disabled,false);assert.equal(element('package-update-candidate').children.length,5);
+  context.window.confirm=()=>false;await run('installPackageUpdate()');assert.equal(requests.filter(r=>r.url==='/api/project/update/install').length,0);context.window.confirm=()=>true;await run('installPackageUpdate()');assert.match(element('package-update-status').textContent,/已安排/);assert.match(element('package-update-status').textContent,/确认结果/);assert.equal(element('package-update-install').disabled,true);assert.equal(element('package-update-file').disabled,true);
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true,candidate:{id:'dddddddddddddddddddddddddddddddd',validated:true}})");assert.equal(element('package-update-install').disabled,false,'validated candidate survives a status refresh');await run('rollbackPackageUpdate()');assert.equal(requests.filter(r=>r.url==='/api/project/update/rollback').length,1);
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true,candidate:{id:'dddddddddddddddddddddddddddddddd',validated:true}})");fetchHook=async url=>{if(url==='/api/project/update/install')throw new Error('synthetic disconnect');};requests.length=0;await run('installPackageUpdate()');assert.match(element('package-update-status').textContent,/勿重复提交/);assert.equal(element('package-update-install').disabled,true);assert.equal(element('package-update-upload').disabled,true);await run('installPackageUpdate()');assert.equal(requests.length,1,'uncertain install cannot be submitted again before a status read');
+  run("renderPackageUpdate({ok:true,supported:false,reason:'not integrated',phase:'unavailable',can_rollback:false})");requests.length=0;await run('uploadPackageUpdate()');await run('installPackageUpdate()');assert.equal(requests.length,0);assert.equal(element('package-update-file').disabled,true);fetchHook=null;
+  console.log('PASS package update: support gating, local SHA-256 mismatch blocks writes, 192 KiB sequential chunks, validation, explicit scheduled install/rollback');
 })().catch(error => {console.error(error);process.exitCode=1;});

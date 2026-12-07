@@ -28,6 +28,8 @@ const AD_RULE_PROVIDER_NAME: &str = "__zxproxy_ads";
 const AD_RULE_FILE_NAME: &str = "zxproxy_ads.yaml";
 const AD_RULE_CANDIDATE_FILE_NAME: &str = "zxproxy_ads_candidate.yaml";
 const CORE_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const CORE_STOP_GRACE: Duration = Duration::from_secs(3);
+const CORE_STOP_KILL_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdRulesReport {
@@ -54,10 +56,25 @@ impl Drop for AdRulesRollback {
         if self.committed {
             return;
         }
-        let _ = fs::remove_file(&self.active);
-        if self.had_previous {
-            let _ = fs::rename(&self.backup, &self.active);
+        if let Err(error) = self.restore() {
+            eprintln!("[mihomo] 广告策略文件恢复未完成：{error}");
         }
+    }
+}
+
+impl AdRulesRollback {
+    fn restore(&mut self) -> Result<(), String> {
+        if self.committed {
+            return Ok(());
+        }
+        if self.had_previous {
+            fs::rename(&self.backup, &self.active)
+                .map_err(|error| format!("恢复原广告策略失败：{error}"))?;
+        } else {
+            restore_file(&self.active, None)?;
+        }
+        self.committed = true;
+        Ok(())
     }
 }
 
@@ -93,6 +110,7 @@ pub struct MihomoSettings {
     pub default_policy: String,
     pub proxy_groups: Vec<ProxyGroup>,
     pub imported_proxy_groups: Vec<ProxyGroup>,
+    pub quanx_enabled: bool,
     pub quanx_config_url: String,
     pub quanx_auto_update: bool,
     pub quanx_update_interval_hours: u32,
@@ -125,6 +143,7 @@ impl Default for MihomoSettings {
             default_policy: "PROXY".into(),
             proxy_groups: Vec::new(),
             imported_proxy_groups: Vec::new(),
+            quanx_enabled: true,
             quanx_config_url: String::new(),
             quanx_auto_update: false,
             quanx_update_interval_hours: 24,
@@ -213,6 +232,7 @@ pub struct MihomoStatus {
     pub data_dir: String,
     pub config_path: String,
     pub last_error: String,
+    pub quanx_enabled: bool,
     pub quanx_last_update_unix: Option<u64>,
     pub quanx_imported_rule_count: usize,
     pub quanx_skipped_rule_count: usize,
@@ -361,7 +381,7 @@ impl MihomoManager {
         ad_path: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let cache = self.quanx_cache.read().unwrap();
-        let rules = if settings.quanx_config_url.trim().is_empty() {
+        let rules = if !settings.quanx_enabled || settings.quanx_config_url.trim().is_empty() {
             &[][..]
         } else {
             &cache.rules
@@ -460,10 +480,16 @@ impl MihomoManager {
                 .map_err(|_| "无法安全备份现有广告策略，未应用新内容".to_string())?;
         }
         if let Err(error) = fs::rename(&staged_payload, &active_payload) {
-            if had_previous {
-                let _ = fs::rename(&backup_payload, &active_payload);
-            }
-            return Err(format!("无法暂存新广告策略：{error}"));
+            let restored = if had_previous {
+                fs::rename(&backup_payload, &active_payload)
+                    .map_err(|e| format!("恢复原广告策略失败：{e}"))
+            } else {
+                Ok(())
+            };
+            return Err(operation_recovery_error(
+                format!("无法暂存新广告策略：{error}"),
+                restored,
+            ));
         }
         let mut rollback = AdRulesRollback {
             active: active_payload.clone(),
@@ -475,26 +501,36 @@ impl MihomoManager {
             .apply_settings_unlocked_with_timeout(settings.clone(), true, Duration::from_secs(8))
             .await;
         if let Err(error) = result {
-            drop(rollback);
+            if let Err(restore_error) = rollback.restore() {
+                let error = operation_recovery_error(error, Err(restore_error));
+                self.set_error(error.clone());
+                return Err(error);
+            }
             // The ordinary settings rollback may have restarted Mihomo while
             // the candidate payload was installed. Reload once more after
             // restoring the previous file so the running process also returns
             // to the prior rule set.
             if previous_pid.is_some() && self.status().await.pid != previous_pid {
-                crate::sys::disable_all_mihomo_redirects();
-                self.stop_process().await;
-                if let Err(restart_error) = self.start_process().await {
-                    return Err(format!(
-                        "{error}；已恢复原广告策略，但 Mihomo 重启失败：{restart_error}"
-                    ));
+                let reloaded = async {
+                    if settings.redirect_enabled {
+                        crate::sys::disable_all_mihomo_redirects_async().await?;
+                    }
+                    self.stop_process().await?;
+                    self.start_process().await?;
+                    if settings.redirect_enabled && self.is_running().await {
+                        crate::sys::enable_mihomo_redirect_async(
+                            settings.lan_interface.clone(),
+                            settings.dns_port,
+                            settings.redir_port,
+                        )
+                        .await?;
+                    }
+                    Ok::<(), String>(())
                 }
-                if settings.redirect_enabled && self.is_running().await {
-                    crate::sys::enable_mihomo_redirect(
-                        &settings.lan_interface,
-                        settings.dns_port,
-                        settings.redir_port,
-                    )?;
-                }
+                .await;
+                let error = operation_recovery_error(error, reloaded);
+                self.set_error(error.clone());
+                return Err(error);
             }
             return Err(error);
         }
@@ -547,35 +583,49 @@ impl MihomoManager {
 
     pub async fn status(&self) -> MihomoStatus {
         let settings = self.settings();
-        let mut child = self.child.lock().await;
-        let mut pid = None;
-        let running = match child.as_mut() {
-            Some(process) => match process.try_wait() {
-                Ok(None) => {
-                    pid = process.id();
-                    true
-                }
-                Ok(Some(status)) => {
-                    *child = None;
-                    if !status.success() {
-                        self.set_error(format!("Mihomo exited with status {}", status));
+        let (running, pid) = {
+            let mut child = self.child.lock().await;
+            let mut pid = None;
+            let running = match child.as_mut() {
+                Some(process) => match process.try_wait() {
+                    Ok(None) => {
+                        pid = process.id();
+                        true
                     }
-                    false
-                }
+                    Ok(Some(status)) => {
+                        *child = None;
+                        if !status.success() {
+                            self.set_error(format!("Mihomo exited with status {}", status));
+                        }
+                        false
+                    }
+                    Err(error) => {
+                        self.set_error(format!("Mihomo status check failed: {}", error));
+                        false
+                    }
+                },
+                None => false,
+            };
+            (running, pid)
+        };
+        let redirect_enabled = if settings.redirect_enabled {
+            match crate::sys::is_mihomo_redirect_enabled_async(settings.lan_interface.clone()).await
+            {
+                Ok(enabled) => enabled,
                 Err(error) => {
-                    self.set_error(format!("Mihomo status check failed: {}", error));
+                    self.set_error(error);
                     false
                 }
-            },
-            None => false,
+            }
+        } else {
+            false
         };
         let cache = self.quanx_cache.read().unwrap();
         MihomoStatus {
             enabled: settings.enabled,
             running,
             binary_found: Path::new(&settings.binary_path).is_file(),
-            redirect_enabled: settings.redirect_enabled
-                && crate::sys::is_mihomo_redirect_enabled(&settings.lan_interface),
+            redirect_enabled,
             lan_interface: settings.lan_interface.clone(),
             available_lan_interfaces: crate::sys::available_lan_interfaces(),
             pid,
@@ -583,6 +633,7 @@ impl MihomoManager {
             data_dir: settings.data_dir,
             config_path: self.config_path.to_string_lossy().into_owned(),
             last_error: self.last_error.read().unwrap().clone(),
+            quanx_enabled: settings.quanx_enabled,
             quanx_last_update_unix: cache.last_updated_unix,
             quanx_imported_rule_count: cache.imported_rule_count,
             quanx_skipped_rule_count: cache.skipped_rule_count,
@@ -735,7 +786,11 @@ impl MihomoManager {
             )
             .await;
         let access = self.reconcile_proxy_access().await;
-        result.and(access)
+        let result = merge_operation_result(result, access);
+        if let Err(error) = &result {
+            self.set_error(error.clone());
+        }
+        result
     }
 
     fn normalize_settings_candidate(
@@ -799,22 +854,39 @@ impl MihomoManager {
         core_changed: bool,
         force_restart: bool,
     ) -> Result<(), String> {
-        if old.redirect_enabled {
-            crate::sys::disable_all_mihomo_redirects();
+        let prepare = async {
+            if old.redirect_enabled {
+                crate::sys::disable_all_mihomo_redirects_async().await?;
+            }
+            let should_stop = was_running && (!next.enabled || core_changed || force_restart);
+            if should_stop {
+                self.stop_process().await?;
+            }
+            Ok::<(), String>(())
         }
-        let should_stop = was_running && (!next.enabled || core_changed || force_restart);
-        if should_stop {
-            self.stop_process().await;
+        .await;
+        if let Err(error) = prepare {
+            let _ = fs::remove_file(candidate_path);
+            return Err(self
+                .restore_after_error(error, old, old_config, was_running)
+                .await);
         }
         if let Err(error) = fs::rename(&candidate_path, &self.config_path) {
-            self.restore_previous(old, old_config, was_running).await;
-            return Err(format!("activate Mihomo config: {}", error));
+            return Err(self
+                .restore_after_error(
+                    format!("activate Mihomo config: {}", error),
+                    old,
+                    old_config,
+                    was_running,
+                )
+                .await);
         }
         if let Err(error) =
             storage::save_json_async(&self.database_path, "mihomo_settings", next).await
         {
-            self.restore_previous(old, old_config, was_running).await;
-            return Err(error);
+            return Err(self
+                .restore_after_error(error, old, old_config, was_running)
+                .await);
         }
         *self.settings.write().unwrap() = next.clone();
 
@@ -826,19 +898,21 @@ impl MihomoManager {
                 if !next.enabled || !self.is_running().await {
                     return Err("请先启动 Mihomo，再开启透明接管".into());
                 }
-                crate::sys::enable_mihomo_redirect(
-                    &next.lan_interface,
+                crate::sys::enable_mihomo_redirect_async(
+                    next.lan_interface.clone(),
                     next.dns_port,
                     next.redir_port,
-                )?;
+                )
+                .await?;
             }
             Ok::<(), String>(())
         }
         .await;
 
         if let Err(error) = apply_result {
-            self.restore_previous(old, old_config, was_running).await;
-            return Err(error);
+            return Err(self
+                .restore_after_error(error, old, old_config, was_running)
+                .await);
         }
         self.set_error(String::new());
         self.finish_settings_update(old, next);
@@ -854,6 +928,7 @@ impl MihomoManager {
         }
         if old.quanx_config_url != next.quanx_config_url
             || old.download_proxy != next.download_proxy
+            || old.quanx_enabled != next.quanx_enabled
         {
             *self.quanx_last_attempt.lock().unwrap() = None;
         }
@@ -869,9 +944,10 @@ impl MihomoManager {
         let mut settings = self.settings();
         settings.enabled = false;
         settings.redirect_enabled = false;
-        self.apply_settings(settings).await?;
-        crate::sys::disable_all_mihomo_redirects();
-        Ok(())
+        // Applying the transition already performs checked global cleanup
+        // when transparent capture was enabled. Core-only installations do
+        // not need an unrelated iptables command to stop their process.
+        self.apply_settings(settings).await
     }
 
     pub async fn restart(&self) -> Result<(), String> {
@@ -883,7 +959,11 @@ impl MihomoManager {
         crate::access::pause_proxy_for_home(&self.home).await?;
         let result = self.restart_inner().await;
         let access = self.reconcile_proxy_access().await;
-        result.and(access)
+        let result = merge_operation_result(result, access);
+        if let Err(error) = &result {
+            self.set_error(error.clone());
+        }
+        result
     }
 
     async fn restart_inner(&self) -> Result<(), String> {
@@ -893,16 +973,17 @@ impl MihomoManager {
         }
         let redirect = settings.redirect_enabled;
         if redirect {
-            crate::sys::disable_all_mihomo_redirects();
+            crate::sys::disable_all_mihomo_redirects_async().await?;
         }
-        self.stop_process().await;
+        self.stop_process().await?;
         let result = self.start_process().await;
         if result.is_ok() && redirect {
-            crate::sys::enable_mihomo_redirect(
-                &settings.lan_interface,
+            crate::sys::enable_mihomo_redirect_async(
+                settings.lan_interface.clone(),
                 settings.dns_port,
                 settings.redir_port,
-            )?;
+            )
+            .await?;
         }
         result
     }
@@ -916,7 +997,11 @@ impl MihomoManager {
         crate::access::pause_proxy_for_home(&self.home).await?;
         let result = self.start_if_enabled_inner().await;
         let access = self.reconcile_proxy_access().await;
-        result.and(access)
+        let result = merge_operation_result(result, access);
+        if let Err(error) = &result {
+            self.set_error(error.clone());
+        }
+        result
     }
 
     async fn start_if_enabled_inner(&self) -> Result<(), String> {
@@ -926,11 +1011,12 @@ impl MihomoManager {
         }
         self.start_process().await?;
         if settings.redirect_enabled {
-            crate::sys::enable_mihomo_redirect(
-                &settings.lan_interface,
+            crate::sys::enable_mihomo_redirect_async(
+                settings.lan_interface.clone(),
                 settings.dns_port,
                 settings.redir_port,
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
@@ -940,8 +1026,14 @@ impl MihomoManager {
         if let Err(error) = crate::access::pause_proxy_for_home(&self.home).await {
             self.set_error(error);
         }
-        crate::sys::disable_all_mihomo_redirects();
-        self.stop_process().await;
+        let cleanup = crate::sys::disable_all_mihomo_redirects_async().await;
+        let stopped = self.stop_process().await;
+        let mut errors = Vec::new();
+        collect_recovery_error(&mut errors, "清理接管规则", cleanup);
+        collect_recovery_error(&mut errors, "停止核心", stopped);
+        if let Err(error) = recovery_result(errors) {
+            self.set_error(error);
+        }
     }
 
     pub async fn supervise_tick(&self, now_unix: u64) {
@@ -951,8 +1043,11 @@ impl MihomoManager {
             return;
         }
         if settings.binary_path.trim().is_empty() {
-            crate::sys::disable_all_mihomo_redirects();
-            self.set_error("尚未设置 Mihomo 程序路径，请下载 Mihomo 并填写程序路径".into());
+            let cleanup = crate::sys::disable_all_mihomo_redirects_async().await;
+            self.set_error(operation_recovery_error(
+                "尚未设置 Mihomo 程序路径，请下载 Mihomo 并填写程序路径".into(),
+                cleanup,
+            ));
             return;
         }
         let day = beijing_day_minute(now_unix).0;
@@ -983,7 +1078,10 @@ impl MihomoManager {
             return;
         }
         if settings.redirect_enabled {
-            crate::sys::disable_all_mihomo_redirects();
+            if let Err(error) = crate::sys::disable_all_mihomo_redirects_async().await {
+                self.set_error(error);
+                return;
+            }
         }
         let can_retry = {
             let mut last = self.last_start_attempt.lock().unwrap();
@@ -1027,6 +1125,9 @@ impl MihomoManager {
         if self.is_running().await {
             return Ok(());
         }
+        if self.child.lock().await.is_some() {
+            return Err("旧核心进程尚未确认退出，未启动新的核心".into());
+        }
         let settings = self.settings();
         let binary = Path::new(&settings.binary_path);
         if settings.binary_path.trim().is_empty() {
@@ -1067,9 +1168,12 @@ impl MihomoManager {
         if let Some(stderr) = child.stderr.take() {
             capture_core_diagnostics(stderr, Arc::clone(&diagnostics));
         }
+        // Keep ownership before any readiness await. If the supervisor is
+        // cancelled during startup, shutdown can still stop and reap it.
+        *self.child.lock().await = Some(child);
         self.invalidate_runtime_cache();
-        if let Err(error) = wait_core_ready(
-            &mut child,
+        if let Err(error) = wait_core_ready_for(
+            CoreReadyChild::Managed(&self.child),
             &settings,
             &self.controller_socket(),
             &diagnostics,
@@ -1077,11 +1181,18 @@ impl MihomoManager {
         )
         .await
         {
-            let _ = child.kill().await;
+            let mut child = self.child.lock().await;
+            let stopped = match child.as_mut() {
+                Some(child) => terminate_core(child, CORE_STOP_GRACE, CORE_STOP_KILL_WAIT).await,
+                None => Ok(()),
+            };
+            if stopped.is_ok() {
+                *child = None;
+            }
+            let error = operation_recovery_error(error, stopped);
             self.set_error(error.clone());
             return Err(error);
         }
-        *self.child.lock().await = Some(child);
         self.invalidate_runtime_cache();
         self.set_error(String::new());
         Ok(())
@@ -1098,6 +1209,13 @@ impl MihomoManager {
 
     async fn update_quanx_unlocked(&self, force: bool) -> Result<(), String> {
         let settings = self.settings();
+        if !settings.quanx_enabled {
+            return if force {
+                Err("Quantumult X 已关闭，请先开启后再更新".into())
+            } else {
+                Ok(())
+            };
+        }
         if !force && !settings.quanx_auto_update {
             return Ok(());
         }
@@ -1141,7 +1259,10 @@ impl MihomoManager {
         };
         let _transition = self.transition.lock().await;
         let old = self.settings();
-        if old.quanx_config_url != settings.quanx_config_url || (!force && !old.quanx_auto_update) {
+        if !old.quanx_enabled
+            || old.quanx_config_url != settings.quanx_config_url
+            || (!force && !old.quanx_auto_update)
+        {
             return Err("Quantumult X 设置在下载期间发生变化，请重新更新".into());
         }
 
@@ -1236,12 +1357,35 @@ impl MihomoManager {
         }
 
         let config_changed = old_config.as_deref() != Some(candidate.as_slice());
-        crate::access::pause_proxy_for_home(&self.home).await?;
-        if old.redirect_enabled {
-            crate::sys::disable_all_mihomo_redirects();
+        if let Err(error) = crate::access::pause_proxy_for_home(&self.home).await {
+            let _ = fs::remove_file(&candidate_path);
+            return Err(error);
         }
-        if was_running && config_changed {
-            self.stop_process().await;
+        let prepare = async {
+            if old.redirect_enabled {
+                crate::sys::disable_all_mihomo_redirects_async().await?;
+            }
+            if was_running && config_changed {
+                self.stop_process().await?;
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(error) = prepare {
+            let _ = fs::remove_file(&candidate_path);
+            let restored = self
+                .restore_quanx_update(
+                    &old,
+                    &old_cache,
+                    old_cache_file.as_deref(),
+                    old_config.as_deref(),
+                    was_running,
+                )
+                .await;
+            let access = self.reconcile_proxy_access().await;
+            let error = operation_recovery_error(operation_recovery_error(error, restored), access);
+            self.set_error(error.clone());
+            return Err(error);
         }
         let write_result = async {
             fs::rename(&candidate_path, &self.config_path)
@@ -1252,16 +1396,19 @@ impl MihomoManager {
         }
         .await;
         if let Err(error) = write_result {
-            self.restore_quanx_update(
-                &old,
-                &old_cache,
-                old_cache_file.as_deref(),
-                old_config.as_deref(),
-                was_running,
-            )
-            .await;
+            let restored = self
+                .restore_quanx_update(
+                    &old,
+                    &old_cache,
+                    old_cache_file.as_deref(),
+                    old_config.as_deref(),
+                    was_running,
+                )
+                .await;
+            let access = self.reconcile_proxy_access().await;
+            let error = operation_recovery_error(operation_recovery_error(error, restored), access);
             *self.quanx_last_error.write().unwrap() = error.clone();
-            let _ = self.reconcile_proxy_access().await;
+            self.set_error(error.clone());
             return Err(error);
         }
 
@@ -1272,26 +1419,30 @@ impl MihomoManager {
                 self.start_process().await?;
             }
             if next.redirect_enabled && self.is_running().await {
-                crate::sys::enable_mihomo_redirect(
-                    &next.lan_interface,
+                crate::sys::enable_mihomo_redirect_async(
+                    next.lan_interface.clone(),
                     next.dns_port,
                     next.redir_port,
-                )?;
+                )
+                .await?;
             }
             Ok::<(), String>(())
         }
         .await;
         if let Err(error) = apply_result {
-            self.restore_quanx_update(
-                &old,
-                &old_cache,
-                old_cache_file.as_deref(),
-                old_config.as_deref(),
-                was_running,
-            )
-            .await;
+            let restored = self
+                .restore_quanx_update(
+                    &old,
+                    &old_cache,
+                    old_cache_file.as_deref(),
+                    old_config.as_deref(),
+                    was_running,
+                )
+                .await;
+            let access = self.reconcile_proxy_access().await;
+            let error = operation_recovery_error(operation_recovery_error(error, restored), access);
             *self.quanx_last_error.write().unwrap() = error.clone();
-            let _ = self.reconcile_proxy_access().await;
+            self.set_error(error.clone());
             return Err(error);
         }
         *self.quanx_last_error.write().unwrap() = String::new();
@@ -1403,25 +1554,47 @@ impl MihomoManager {
         cache_file: Option<&[u8]>,
         config_file: Option<&[u8]>,
         was_running: bool,
-    ) {
+    ) -> Result<(), String> {
+        let mut errors = Vec::new();
         self.set_quanx_cache(cache.clone());
-        restore_file(&self.quanx_cache_path, cache_file);
-        self.restore_previous(settings, config_file, was_running)
-            .await;
+        collect_recovery_error(
+            &mut errors,
+            "恢复导入缓存文件",
+            restore_file(&self.quanx_cache_path, cache_file),
+        );
+        collect_recovery_error(
+            &mut errors,
+            "恢复导入缓存存储",
+            storage::save_json_async(&self.database_path, "quanx_cache", cache).await,
+        );
+        collect_recovery_error(
+            &mut errors,
+            "恢复运行配置",
+            self.restore_previous(settings, config_file, was_running)
+                .await,
+        );
+        recovery_result(errors)
     }
 
-    async fn stop_process(&self) {
+    async fn stop_process(&self) -> Result<(), String> {
         self.invalidate_runtime_cache();
         crate::traffic_runtime::sample_before_stop(self).await;
         if let Err(error) = self.traffic.flush_async().await {
             eprintln!("[traffic] flush before core stop failed: {error}");
         }
         let mut child = self.child.lock().await;
-        if let Some(mut process) = child.take() {
-            let _ = process.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), process.wait()).await;
+        if let Some(process) = child.as_mut() {
+            if let Err(error) = terminate_core(process, CORE_STOP_GRACE, CORE_STOP_KILL_WAIT).await
+            {
+                // Retain ownership until a later attempt can prove exit. A
+                // failed stop must never permit a replacement core to start.
+                self.set_error(error.clone());
+                return Err(error);
+            }
         }
+        *child = None;
         self.invalidate_runtime_cache();
+        Ok(())
     }
 
     async fn restore_previous(
@@ -1429,22 +1602,59 @@ impl MihomoManager {
         old: &MihomoSettings,
         old_config: Option<&[u8]>,
         was_running: bool,
-    ) {
-        crate::sys::disable_all_mihomo_redirects();
-        restore_file(&self.config_path, old_config);
-        let _ = storage::save_json_async(&self.database_path, "mihomo_settings", old).await;
-        *self.settings.write().unwrap() = old.clone();
-        self.stop_process().await;
-        if was_running {
-            let _ = self.start_process().await;
-        }
-        if old.redirect_enabled && was_running && self.is_running().await {
-            let _ = crate::sys::enable_mihomo_redirect(
-                &old.lan_interface,
-                old.dns_port,
-                old.redir_port,
+    ) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if old.redirect_enabled || self.settings().redirect_enabled {
+            collect_recovery_error(
+                &mut errors,
+                "清理接管规则",
+                crate::sys::disable_all_mihomo_redirects_async().await,
             );
         }
+        if let Err(error) = self.stop_process().await {
+            errors.push(error);
+            return Err(errors.join("；"));
+        }
+        let restored_config = restore_file(&self.config_path, old_config);
+        let config_ok = restored_config.is_ok();
+        collect_recovery_error(&mut errors, "恢复配置文件", restored_config);
+        collect_recovery_error(
+            &mut errors,
+            "恢复设置存储",
+            storage::save_json_async(&self.database_path, "mihomo_settings", old).await,
+        );
+        *self.settings.write().unwrap() = old.clone();
+        if was_running && config_ok {
+            collect_recovery_error(&mut errors, "重新启动核心", self.start_process().await);
+        }
+        if old.redirect_enabled && was_running && self.is_running().await {
+            collect_recovery_error(
+                &mut errors,
+                "恢复接管规则",
+                crate::sys::enable_mihomo_redirect_async(
+                    old.lan_interface.clone(),
+                    old.dns_port,
+                    old.redir_port,
+                )
+                .await,
+            );
+        }
+        recovery_result(errors)
+    }
+
+    async fn restore_after_error(
+        &self,
+        error: String,
+        old: &MihomoSettings,
+        old_config: Option<&[u8]>,
+        was_running: bool,
+    ) -> String {
+        let error = operation_recovery_error(
+            error,
+            self.restore_previous(old, old_config, was_running).await,
+        );
+        self.set_error(error.clone());
+        error
     }
 
     fn set_error(&self, error: String) {
@@ -1609,7 +1819,10 @@ pub fn validate_settings(settings: &MihomoSettings) -> Result<(), String> {
     if settings.proxy_groups.len() + settings.imported_proxy_groups.len() > 64 {
         return Err("最多支持 64 个自定义策略组".into());
     }
-    if settings.quanx_auto_update && settings.quanx_config_url.trim().is_empty() {
+    if settings.quanx_enabled
+        && settings.quanx_auto_update
+        && settings.quanx_config_url.trim().is_empty()
+    {
         return Err("启用 Quantumult X 自动更新时必须填写配置 URL".into());
     }
     if !(1..=168).contains(&settings.quanx_update_interval_hours) {
@@ -1737,11 +1950,51 @@ fn render_config(settings: &MihomoSettings) -> Result<Vec<u8>, String> {
     render_config_with_quanx(settings, &[])
 }
 
+fn settings_without_quanx(settings: &MihomoSettings) -> MihomoSettings {
+    let disabled: std::collections::HashSet<&str> = settings
+        .imported_proxy_groups
+        .iter()
+        .map(|group| group.name.as_str())
+        .collect();
+    let fallback = |policy: &str| {
+        if disabled.contains(policy) {
+            "PROXY".to_string()
+        } else {
+            policy.to_string()
+        }
+    };
+    let mut effective = settings.clone();
+    effective.default_policy = fallback(&settings.default_policy);
+    for group in &mut effective.proxy_groups {
+        let mut seen = std::collections::HashSet::new();
+        group.members = group
+            .members
+            .iter()
+            .map(|member| fallback(member))
+            .filter(|member| seen.insert(member.clone()))
+            .collect();
+    }
+    for provider in &mut effective.rule_providers {
+        provider.policy = fallback(&provider.policy);
+    }
+    effective.imported_proxy_groups.clear();
+    effective
+}
+
 fn render_config_with_quanx(
     settings: &MihomoSettings,
     quanx_rules: &[String],
 ) -> Result<Vec<u8>, String> {
     validate_settings(settings)?;
+    // Keep saved references intact while the import is paused. Only the
+    // effective configuration falls back, so enabling it restores every link.
+    let effective;
+    let settings = if settings.quanx_enabled {
+        settings
+    } else {
+        effective = settings_without_quanx(settings);
+        &effective
+    };
     let mut proxy_providers = Map::new();
     for provider in &settings.proxy_providers {
         proxy_providers.insert(
@@ -1763,7 +2016,9 @@ fn render_config_with_quanx(
     let mut rule_providers = Map::new();
     let blocking = crate::blocking::compile(&settings.blocking)?;
     let mut rules: Vec<Value> = blocking.rules.iter().cloned().map(Value::String).collect();
-    rules.extend(quanx_rules.iter().cloned().map(Value::String));
+    if settings.quanx_enabled {
+        rules.extend(quanx_rules.iter().cloned().map(Value::String));
+    }
     for rule in settings.rule_providers.iter().filter(|rule| rule.enabled) {
         rule_providers.insert(
             rule.name.clone(),
@@ -2042,8 +2297,48 @@ fn record_core_diagnostic(line: &[u8], diagnostics: &Mutex<Vec<&'static str>>) {
     }
 }
 
+enum CoreReadyChild<'a> {
+    Managed(&'a AsyncMutex<Option<Child>>),
+    #[cfg(test)]
+    Borrowed(&'a mut Child),
+}
+
+impl CoreReadyChild<'_> {
+    async fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
+        match self {
+            Self::Managed(children) => children
+                .lock()
+                .await
+                .as_mut()
+                .ok_or_else(|| "核心进程已退出或停止".to_string())?
+                .try_wait()
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Self::Borrowed(child) => child.try_wait().map_err(|error| error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
 async fn wait_core_ready(
     child: &mut Child,
+    settings: &MihomoSettings,
+    controller: &Path,
+    diagnostics: &Mutex<Vec<&'static str>>,
+    timeout: Duration,
+) -> Result<(), String> {
+    wait_core_ready_for(
+        CoreReadyChild::Borrowed(child),
+        settings,
+        controller,
+        diagnostics,
+        timeout,
+    )
+    .await
+}
+
+async fn wait_core_ready_for(
+    mut child: CoreReadyChild<'_>,
     settings: &MihomoSettings,
     controller: &Path,
     diagnostics: &Mutex<Vec<&'static str>>,
@@ -2063,7 +2358,7 @@ async fn wait_core_ready(
     let mut running_ready = false;
     let mut missing = "控制接口、代理引擎初始化及 DNS 监听器";
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child.try_wait().await? {
             let safe = diagnostics.lock().unwrap().join("；");
             return Err(format!(
                 "Mihomo 启动后退出：{status}{}",
@@ -2130,7 +2425,7 @@ async fn wait_core_ready(
             tokio::time::timeout_at(attempt_end, probe).await
         {
             if controller && mixed && listeners && dns {
-                if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                if child.try_wait().await?.is_none() {
                     return Ok(());
                 }
                 continue;
@@ -2351,14 +2646,81 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("activate {}: {}", path.display(), e))
 }
 
-fn restore_file(path: &Path, bytes: Option<&[u8]>) {
+async fn terminate_core(
+    process: &mut Child,
+    grace: Duration,
+    kill_wait: Duration,
+) -> Result<(), String> {
+    if process
+        .try_wait()
+        .map_err(|error| format!("核对核心退出状态失败：{error}"))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Some(pid) = process.id() {
+        let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("请求核心退出失败：{error}"));
+            }
+        }
+    }
+    match tokio::time::timeout(grace, process.wait()).await {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(error)) => return Err(format!("等待核心退出失败：{error}")),
+        Err(_) => {}
+    }
+    process
+        .start_kill()
+        .map_err(|error| format!("强制停止核心失败：{error}"))?;
+    match tokio::time::timeout(kill_wait, process.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("确认核心终止失败：{error}")),
+        Err(_) => Err("核心停止超时，已保留进程状态，未继续切换配置".into()),
+    }
+}
+
+fn collect_recovery_error(errors: &mut Vec<String>, stage: &str, result: Result<(), String>) {
+    if let Err(error) = result {
+        errors.push(format!("{stage}：{error}"));
+    }
+}
+
+fn recovery_result(errors: Vec<String>) -> Result<(), String> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+fn operation_recovery_error(error: String, restored: Result<(), String>) -> String {
+    match restored {
+        Ok(()) => error,
+        Err(recovery) => format!("{error}；恢复未完成：{recovery}"),
+    }
+}
+
+fn merge_operation_result(
+    operation: Result<(), String>,
+    access: Result<(), String>,
+) -> Result<(), String> {
+    match operation {
+        Ok(()) => access,
+        Err(error) => Err(operation_recovery_error(error, access)),
+    }
+}
+
+fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
     match bytes {
-        Some(data) => {
-            let _ = write_private_atomic(path, data);
-        }
-        None => {
-            let _ = fs::remove_file(path);
-        }
+        Some(data) => write_private_atomic(path, data),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("移除待恢复文件失败：{error}")),
+        },
     }
 }
 
@@ -2369,6 +2731,10 @@ mod lifecycle_tests;
 #[cfg(test)]
 #[path = "mihomo_lan_tests.rs"]
 mod lan_tests;
+
+#[cfg(test)]
+#[path = "mihomo_reliability_tests.rs"]
+mod reliability_tests;
 
 #[cfg(test)]
 mod tests {

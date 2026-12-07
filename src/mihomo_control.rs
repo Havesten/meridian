@@ -20,6 +20,8 @@ pub(super) struct ControllerState {
     epoch: AtomicU64,
     topology: AsyncMutex<Option<CachedTopology>>,
     connections: AsyncMutex<Option<CachedConnections>>,
+    summary_support: Mutex<Option<(String, bool)>>,
+    blocking: OnceLock<Arc<Semaphore>>,
 }
 
 struct CachedTopology {
@@ -81,12 +83,82 @@ pub struct RuntimeTraffic {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct MihomoRuntime {
     pub running: bool,
-    pub providers: Vec<RuntimeProvider>,
-    pub nodes: Vec<RuntimeNode>,
-    pub groups: Vec<RuntimeGroup>,
+    #[serde(serialize_with = "serialize_shared_vec")]
+    pub providers: Arc<Vec<RuntimeProvider>>,
+    #[serde(serialize_with = "serialize_shared_vec")]
+    pub nodes: Arc<Vec<RuntimeNode>>,
+    #[serde(serialize_with = "serialize_shared_vec")]
+    pub groups: Arc<Vec<RuntimeGroup>>,
+    pub topology_version: String,
     pub connections: Vec<RuntimeConnection>,
     pub connection_count: usize,
     pub traffic: RuntimeTraffic,
+}
+
+fn serialize_shared_vec<S: serde::Serializer, T: Serialize>(
+    value: &Arc<Vec<T>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
+}
+
+/// Conditional replies share the immutable topology allocation. Dynamic
+/// counters and the recent connection window are always included.
+pub struct MihomoRuntimeReply {
+    runtime: MihomoRuntime,
+    topology_unchanged: bool,
+}
+
+impl Serialize for MihomoRuntimeReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let runtime = &self.runtime;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("running", &runtime.running)?;
+        map.serialize_entry("topology_version", &runtime.topology_version)?;
+        map.serialize_entry("topology_unchanged", &self.topology_unchanged)?;
+        map.serialize_entry("node_count", &runtime.nodes.len())?;
+        map.serialize_entry("group_count", &runtime.groups.len())?;
+        if !self.topology_unchanged {
+            map.serialize_entry("providers", runtime.providers.as_ref())?;
+            map.serialize_entry("nodes", runtime.nodes.as_ref())?;
+            map.serialize_entry("groups", runtime.groups.as_ref())?;
+        }
+        map.serialize_entry("connections", &runtime.connections)?;
+        map.serialize_entry("connection_count", &runtime.connection_count)?;
+        map.serialize_entry("traffic", &runtime.traffic)?;
+        map.end()
+    }
+}
+
+fn topology_version(identity: &str, runtime: &MihomoRuntime) -> String {
+    struct HashWriter(ring::digest::Context);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = HashWriter(ring::digest::Context::new(&ring::digest::SHA256));
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            identity,
+            runtime.providers.as_ref(),
+            runtime.nodes.as_ref(),
+            runtime.groups.as_ref(),
+        ),
+    )
+    .expect("serializable runtime topology");
+    hash.0
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -192,6 +264,8 @@ impl<'de> Deserialize<'de> for ConnectionList {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CoreConnections {
+    #[serde(rename = "connectionCount")]
+    connection_count: Option<usize>,
     #[serde(rename = "uploadTotal")]
     upload_total: u64,
     #[serde(rename = "downloadTotal")]
@@ -212,7 +286,10 @@ impl ConnectionsSnapshot {
             traffic: RuntimeTraffic {
                 upload_total: core.upload_total,
                 download_total: core.download_total,
-                connections: connections.count,
+                connections: core
+                    .connection_count
+                    .unwrap_or(connections.count)
+                    .max(connections.count),
             },
             proxy_upload_total: core.proxy_upload_total,
             proxy_download_total: core.proxy_download_total,
@@ -313,6 +390,17 @@ fn host_from_destination(destination: &str) -> Option<String> {
 }
 
 impl MihomoManager {
+    async fn controller_blocking_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.controller_state
+            .blocking
+            .get_or_init(|| Arc::new(Semaphore::new(2)))
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "状态处理任务已停止".to_string())
+    }
     /// Follows Mihomo's local controller log stream and stores only successful
     /// matches against the dedicated ad rule provider routed to REJECT.
     pub async fn run_ad_block_log_capture(self: Arc<Self>) {
@@ -520,7 +608,7 @@ impl MihomoManager {
                 return cached.value.clone();
             }
         }
-        let result = self.read_connections().await.map(Arc::new);
+        let result = self.read_connections(identity).await.map(Arc::new);
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch
             || self.core_identity().await.as_deref() != Ok(identity)
         {
@@ -535,14 +623,39 @@ impl MihomoManager {
         result
     }
 
-    async fn read_connections(&self) -> Result<ConnectionsSnapshot, String> {
+    async fn read_connections(&self, identity: &str) -> Result<ConnectionsSnapshot, String> {
+        let use_summary = self
+            .controller_state
+            .summary_support
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(cached, _)| cached == identity)
+            .map_or(true, |(_, supported)| *supported);
+        let endpoint = if use_summary {
+            "http://localhost/connections/summary"
+        } else {
+            "http://localhost/connections"
+        };
         let mut response = self
             .controller_client()?
-            .get("http://localhost/connections")
+            .get(endpoint)
             .timeout(CONTROLLER_READ_TIMEOUT)
             .send()
             .await
             .map_err(|_| "读取 Mihomo 连接状态超时或失败".to_string())?;
+        if use_summary && matches!(response.status().as_u16(), 404 | 405) {
+            *self.controller_state.summary_support.lock().unwrap() = Some((identity.into(), false));
+            response = self
+                .controller_client()?
+                .get("http://localhost/connections")
+                .timeout(CONTROLLER_READ_TIMEOUT)
+                .send()
+                .await
+                .map_err(|_| "读取 Mihomo 连接状态超时或失败".to_string())?;
+        } else if use_summary && response.status().is_success() {
+            *self.controller_state.summary_support.lock().unwrap() = Some((identity.into(), true));
+        }
         if !response.status().is_success() {
             return Err("读取 Mihomo 连接状态失败".into());
         }
@@ -594,7 +707,7 @@ impl MihomoManager {
         serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())
     }
 
-    async fn controller_request(
+    pub(crate) async fn controller_request(
         &self,
         method: reqwest::Method,
         path: &[&str],
@@ -641,13 +754,36 @@ impl MihomoManager {
         if bytes.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(&bytes).map_err(|_| "Mihomo 返回了无效状态".into())
+        if bytes.len() >= 32 * 1024 {
+            let permit = self.controller_blocking_permit().await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                serde_json::from_slice(&bytes).map_err(|_| "Mihomo 返回了无效状态".to_string())
+            })
+            .await
+            .map_err(|_| "无法解析 Mihomo 状态".to_string())?
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| "Mihomo 返回了无效状态".into())
+        }
     }
 
     pub async fn runtime(&self) -> Result<MihomoRuntime, String> {
         tokio::time::timeout(RUNTIME_READ_BUDGET, self.runtime_unlocked())
             .await
             .map_err(|_| "读取核心状态超时，请稍后重试".to_string())?
+    }
+
+    pub async fn runtime_conditional(
+        &self,
+        known_version: Option<&str>,
+    ) -> Result<MihomoRuntimeReply, String> {
+        let runtime = self.runtime().await?;
+        let topology_unchanged = known_version
+            .is_some_and(|known| !known.is_empty() && known == runtime.topology_version);
+        Ok(MihomoRuntimeReply {
+            runtime,
+            topology_unchanged,
+        })
     }
 
     pub async fn runtime_overview(&self) -> Result<MihomoOverview, String> {
@@ -684,7 +820,10 @@ impl MihomoManager {
 
     async fn runtime_unlocked(&self) -> Result<MihomoRuntime, String> {
         if !self.is_running().await {
-            return Ok(MihomoRuntime::default());
+            return Ok(MihomoRuntime {
+                topology_version: "stopped".into(),
+                ..Default::default()
+            });
         }
         let identity = self.core_identity().await?;
         let epoch = self.controller_state.epoch.load(Ordering::Acquire);
@@ -721,11 +860,17 @@ impl MihomoManager {
                 self.controller_request(reqwest::Method::GET, &["proxies"], None, &[]),
                 self.controller_request(reqwest::Method::GET, &["providers", "proxies"], None, &[]),
             )?;
-            Ok(Arc::new(runtime_view(
-                &self.settings(),
-                &proxies,
-                &providers,
-            )))
+            let settings = self.settings();
+            let identity = identity.to_owned();
+            let permit = self.controller_blocking_permit().await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut runtime = runtime_view(&settings, &proxies, &providers);
+                runtime.topology_version = topology_version(&identity, &runtime);
+                Arc::new(runtime)
+            })
+            .await
+            .map_err(|_| "无法整理 Mihomo 拓扑状态".to_string())
         }
         .await;
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch
@@ -870,7 +1015,12 @@ fn runtime_view(settings: &MihomoSettings, proxies: &Value, providers: &Value) -
         settings
             .proxy_groups
             .iter()
-            .chain(&settings.imported_proxy_groups)
+            .chain(
+                settings
+                    .imported_proxy_groups
+                    .iter()
+                    .filter(|_| settings.quanx_enabled),
+            )
             .map(|g| g.name.as_str()),
     );
     let groups = names
@@ -891,9 +1041,10 @@ fn runtime_view(settings: &MihomoSettings, proxies: &Value, providers: &Value) -
         .collect();
     MihomoRuntime {
         running: true,
-        nodes: nodes.into_values().collect(),
-        providers: provider_views,
-        groups,
+        nodes: Arc::new(nodes.into_values().collect()),
+        providers: Arc::new(provider_views),
+        groups: Arc::new(groups),
+        topology_version: String::new(),
         connections: Vec::new(),
         connection_count: 0,
         traffic: RuntimeTraffic::default(),
@@ -1016,6 +1167,8 @@ mod tests {
         manager: Arc<MihomoManager>,
         requests: Arc<std::sync::atomic::AtomicUsize>,
         delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        compact_supported: Arc<std::sync::atomic::AtomicBool>,
+        summary_requests: Arc<std::sync::atomic::AtomicUsize>,
         root: PathBuf,
         server: tokio::task::JoinHandle<()>,
     }
@@ -1036,6 +1189,10 @@ mod tests {
             let listener = tokio::net::UnixListener::bind(manager.controller_socket()).unwrap();
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let compact_supported = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let summary_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let compact = compact_supported.clone();
+            let summary_count = summary_requests.clone();
             let request_count = requests.clone();
             let delay = delay_ms.clone();
             let server = tokio::spawn(async move {
@@ -1043,6 +1200,8 @@ mod tests {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let request_count = request_count.clone();
                     let delay = delay.clone();
+                    let compact = compact.clone();
+                    let summary_count = summary_count.clone();
                     tokio::spawn(async move {
                         let mut request = vec![0; 4096];
                         let length = socket.read(&mut request).await.unwrap();
@@ -1054,12 +1213,24 @@ mod tests {
                         request_count.fetch_add(1, Ordering::AcqRel);
                         tokio::time::sleep(Duration::from_millis(delay.load(Ordering::Acquire)))
                             .await;
-                        let body = match path.split('?').next().unwrap_or("") {
+                        let path = path.split('?').next().unwrap_or("");
+                        let unsupported =
+                            path == "/connections/summary" && !compact.load(Ordering::Acquire);
+                        if path == "/connections/summary" {
+                            summary_count.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let body = match path {
+                            "/connections/summary" => json!({"proxyUploadTotal": 4, "proxyDownloadTotal":9, "uploadTotal":100, "downloadTotal":200, "connectionCount":45, "connections": (15..45).map(|index| json!({"metadata":{"host":format!("host-{index}.example")}})).collect::<Vec<_>>()}),
                             "/connections" => json!({"proxyUploadTotal": 4, "proxyDownloadTotal":9, "uploadTotal":100, "downloadTotal":200, "connections": (0..45).map(|index| json!({"metadata":{"host":format!("host-{index}.example")}})).collect::<Vec<_>>()}),
                             "/proxies" => json!({"proxies":{"PROXY":{"type":"Selector","now":"DIRECT","all":["DIRECT"]}}}),
                             _ => json!({"providers":{}}),
                         }.to_string();
-                        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let status = if unsupported {
+                            "404 Not Found"
+                        } else {
+                            "200 OK"
+                        };
+                        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                         let _ = socket.write_all(response.as_bytes()).await;
                     });
                 }
@@ -1075,6 +1246,8 @@ mod tests {
                 manager,
                 requests,
                 delay_ms,
+                compact_supported,
+                summary_requests,
                 root,
                 server,
             }
@@ -1088,6 +1261,77 @@ mod tests {
             self.server.abort();
             let _ = fs::remove_dir_all(self.root);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conditional_runtime_shares_topology_and_omits_only_unchanged_fields() {
+        let fixture = FakeController::new().await;
+        let first = fixture.manager.runtime().await.unwrap();
+        let second = fixture.manager.runtime().await.unwrap();
+        assert!(Arc::ptr_eq(&first.nodes, &second.nodes));
+        assert!(Arc::ptr_eq(&first.groups, &second.groups));
+        let reply = fixture
+            .manager
+            .runtime_conditional(Some(&first.topology_version))
+            .await
+            .unwrap();
+        let view = serde_json::to_value(reply).unwrap();
+        assert_eq!(view["topology_unchanged"], true);
+        assert_eq!(view["connection_count"], 45);
+        assert_eq!(view["connections"].as_array().unwrap().len(), 30);
+        for field in ["nodes", "providers", "groups"] {
+            assert!(view.get(field).is_none());
+        }
+        fixture.manager.invalidate_runtime_cache();
+        let refreshed = fixture.manager.runtime().await.unwrap();
+        assert_eq!(
+            first.topology_version, refreshed.topology_version,
+            "unchanged content keeps its version across cache refreshes"
+        );
+        assert_ne!(
+            topology_version("different-core", &refreshed),
+            refreshed.topology_version
+        );
+        fixture.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn old_core_summary_fallback_is_probed_once_per_core_identity() {
+        let fixture = FakeController::new().await;
+        fixture.compact_supported.store(false, Ordering::Release);
+        let first = fixture.manager.runtime_overview().await.unwrap();
+        assert_eq!(first.connection_count, 45);
+        assert_eq!(first.connections[0].host, "host-44.example");
+        assert_eq!(fixture.summary_requests.load(Ordering::Acquire), 1);
+        fixture.manager.invalidate_runtime_cache();
+        fixture.manager.runtime_overview().await.unwrap();
+        assert_eq!(fixture.summary_requests.load(Ordering::Acquire), 1);
+        assert_eq!(fixture.requests.load(Ordering::Acquire), 3);
+        fixture.finish().await;
+    }
+
+    #[test]
+    fn disabled_quanx_does_not_publish_retained_imported_groups() {
+        let mut settings = MihomoSettings::default();
+        settings.imported_proxy_groups.push(ProxyGroup {
+            name: "imported".into(),
+            group_type: "select".into(),
+            filter: String::new(),
+            members: vec!["DIRECT".into()],
+        });
+        let proxies = json!({"proxies":{"PROXY":{"all":["DIRECT"]},"imported":{"all":["DIRECT"]}}});
+        let enabled = runtime_view(&settings, &proxies, &json!({}));
+        assert!(enabled.groups.iter().any(|group| group.name == "imported"));
+        settings.quanx_enabled = false;
+        let disabled = runtime_view(&settings, &proxies, &json!({}));
+        assert!(!disabled.groups.iter().any(|group| group.name == "imported"));
+        assert_eq!(
+            settings.imported_proxy_groups.len(),
+            1,
+            "the switch preserves retained imported data"
+        );
     }
 
     #[cfg(unix)]
