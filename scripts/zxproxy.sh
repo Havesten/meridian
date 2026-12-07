@@ -38,8 +38,8 @@ cleanup_capture_chain() (
     capture_chain=$1
     capture_quic_chain=$2
     capture_native=$3
-    capture_nat=$(iptables -t nat -S 2>/dev/null | head -n 4096)
-    capture_filter=$(iptables -t filter -S 2>/dev/null | head -n 4096)
+    capture_nat=$(iptables -t nat -S 2>/dev/null | awk 'NR > 4096 { exit } { print }')
+    capture_filter=$(iptables -t filter -S 2>/dev/null | awk 'NR > 4096 { exit } { print }')
     {
         printf '%s\n' "$capture_nat"
         printf '%s\n' '--MERIDIAN-FILTER--'

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -64,7 +65,15 @@ def main():
         script = root / "service.sh"
         script.write_text(source, encoding="utf-8")
         subprocess.run(["/bin/sh", "-n", script], check=True)
-        environment = {**os.environ, "PATH": f"{root}:/usr/bin:/bin", "LC_ALL": "C"}
+        # The router does not provide head. Expose only the external tools
+        # used by these service actions, so a new dependency fails here.
+        for command in ("awk", "readlink", "tr"):
+            executable = shutil.which(command)
+            assert executable, f"Missing test prerequisite: {command}"
+            (root / command).symlink_to(executable)
+        environment = {**os.environ, "PATH": str(root), "LC_ALL": "C"}
+        assert subprocess.run(["/bin/sh", "-c", "command -v head"],
+                              env=environment, capture_output=True).returncode != 0
         database = root / "firewall.json"
 
         def run(action, *args, success=True):
@@ -133,7 +142,7 @@ def main():
         assert "ZXPROXY" not in native_cleaned["nat"]
         assert native_cleaned["filter"]["FORWARD"] == [unrelated_rule, conditional_rule]
         assert "mihomo transparent: disabled" in run("status")
-        print("PASS: every old interface and owned QUIC orphan cleaned; unrelated rules preserved")
+        print("PASS: cleanup works without head; old interfaces and owned QUIC orphans cleaned; unrelated rules preserved")
 
         # A bare REJECT with no owned NAT evidence belongs to an unknown policy.
         native_cleaned["filter"]["FORWARD"].append(old_rule("orphan-lan"))
