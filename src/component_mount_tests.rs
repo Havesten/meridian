@@ -429,11 +429,47 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
     }
     manager.save_components(&components).await.unwrap();
     let mut settings=manager.settings();settings.route_cn_direct=false;
-    settings.dns.nameserver=vec!["127.0.0.1".into()];settings.dns.default_nameserver=vec!["127.0.0.1".into()];
+    let dns=UdpSocket::bind(("127.0.0.1",0)).await.unwrap();
+    let nameserver=format!("udp://{}",dns.local_addr().unwrap());
+    let dns_server=tokio::spawn(async move {
+        let mut query=[0u8;4096];
+        loop {
+            let (length,source)=dns.recv_from(&mut query).await.unwrap();
+            if length<17 || query[4..6]!=[0,1] {continue;}
+            let mut end=12;
+            while end<length && query[end]!=0 {end+=usize::from(query[end])+1;}
+            if end+5>length || query[end+1..end+5]!=[0,1,0,1] {continue;}
+            let mut answer=Vec::from(&query[..2]);
+            answer.extend_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+            answer.extend_from_slice(&query[12..end+5]);
+            answer.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,203,0,113,7]);
+            dns.send_to(&answer,source).await.unwrap();
+        }
+    });
+    settings.dns.nameserver=vec![nameserver.clone()];settings.dns.default_nameserver=vec!["127.0.0.1".into()];
     settings.dns.proxy_server_nameserver=vec!["127.0.0.1".into()];settings.dns.fallback.clear();
+    settings.dns.respect_rules=true;
     storage::save_json_async(&manager.database_path,"mihomo_settings",&settings).await.unwrap();
     *manager.settings.write().unwrap()=settings;
-    for id in IDS {manager.configure_component(id,Some(true),None).await.unwrap();}
+    for id in ["base","quic"] {manager.configure_component(id,Some(true),None).await.unwrap();}
+    let saved=manager.components.settings.read().unwrap().clone();
+    let helper:Value=serde_json::from_slice(&fs::read(component_data_dir(saved.quic.installed.as_ref().unwrap()).join("config.json")).unwrap()).unwrap();
+    let base:Value=serde_json::from_slice(&manager.render_for_settings(&manager.settings()).unwrap()).unwrap();
+    assert_eq!(helper["rules"],json!(["MATCH,REJECT"]));
+    assert_eq!(base["dns"]["respect-rules"],true,"the user's base DNS routing policy changed");
+    assert_eq!(helper["dns"]["nameserver"],json!([nameserver]));
+    assert!(helper["dns"].get("listen").is_none(),"helper opened a competing DNS listener");
+    let client=reqwest::Client::builder().no_proxy().unix_socket(home.join("quic-controller.sock"))
+        .timeout(Duration::from_secs(4)).build().unwrap();
+    let response=client.get("http://localhost/dns/query?name=component-dns.example.org&type=A")
+        .bearer_auth(&saved.bridge_secret).send().await.unwrap();
+    assert!(response.status().is_success(),"helper DNS followed its rejecting traffic rule");
+    let response:Value=response.json().await.unwrap();
+    assert_eq!(response["Status"],0);
+    assert_eq!(response["Answer"][0]["data"].as_str().unwrap().trim(),"203.0.113.7");
+    assert_eq!(helper["dns"]["respect-rules"],false);
+    println!("PASS real helper DNS with rejecting traffic rules; base DNS routing policy preserved");
+    manager.configure_component("tun",Some(true),None).await.unwrap();
     let all=manager.component_snapshot().await;
     assert!(all["components"].as_array().unwrap().iter().all(|c|c["running"]==true));
     let base_pid=manager.status().await.pid;
@@ -476,4 +512,5 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
     assert!(!manager.status().await.running);assert!(manager.components.children.lock().await.is_empty());
     let (rules,routes)=tun_network_state().await.unwrap();tun_network_available(&rules,&routes).unwrap();
     println!("PASS real base SIGKILL recovery, persisted three-component autostart and full shutdown cleanup");
+    dns_server.abort();
 }

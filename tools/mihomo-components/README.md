@@ -17,7 +17,7 @@ QUIC 组的独立转发范围仅为 Hysteria2 和 TUIC。基础组仍保留 VLES
 - TUN 需要 root、`/dev/net/tun`、可用的 `ip` 命令及相应内核支持，与 LAN 重定向接管互斥。基础组和 QUIC 出站使用路由标记绕过 TUN，防止回环。
 - 安装目录必须可写、可执行并位于持久存储。下载同时校验字节数、SHA-256、ELF 架构及组件身份；安装目录内现有文件不会清空。
 - TUN 正常退出会撤销内核规则。SIGKILL 后设备会关闭，但策略规则可能保留，管理程序必须清理自身保留的规则范围后恢复。
-- 本机 HY2/TUIC 的 UDP 1/1200 字节负载已通过；HY2 4000 字节和 TUIC native 8192 字节探针在组件桥接和旧完整核心直连时均超时，未声称支持这些大包场景。TUN→base 直接转发的 8192 字节 UDP 已通过。
+- HY2 UDP 的 1/1200/4000/4096 字节和 TUIC native UDP 的 1/1200/4000/8192 字节负载已在独立网络命名空间通过真实转发。固定的 sing-quic HY2 上游实现将 UDP 负载限制为 4096 字节；超出该边界不属于本组件支持范围。TUN→base 直接转发的 8192 字节 UDP 也已通过。
 
 按需只运行基础组可以减少资源占用；同时启用辅助进程会增加独立运行时开销。同一 WSL amd64 空配置的一次空闲 RSS 快照为：完整核心 36,196 KiB（1 进程）、基础组 21,776 KiB（1 进程）、基础组＋QUIC 42,824 KiB（2 进程）。这是启动后 1 秒的本机观测，未测路由器吞吐或持续负载，共享页也可能重复计数。
 
@@ -47,10 +47,10 @@ https://oss-v1-sq1.fuukir.cn/DL/Meridian/
 
 ## 已完成的本机验证
 
-核心回归先有 23 项通过，后补充 QUIC 关闭时 TCP/UDP 拒绝连接、不会落入 DIRECT 的验证，共 24 项。测试使用真实 amd64 核心、仅本机回环地址，覆盖身份、协议边界、混合订阅、HY2/TUIC TCP/UDP、错误密钥、未知节点、同名节点隔离、UDP 控制连接关闭和内存快照。六个文件另外检查 ELF 静态可执行结构、架构、大小和 SHA-256。三个 arm64 文件已在真实路由器的独立暂存目录中校验 SHA-256 并执行 `--component-info`，组件身份均通过；该项只验证文件能执行，未在设备实际运行代理流量或 TUN。
+核心回归共 27 项通过。测试使用真实 amd64 核心，在一次性网络命名空间内仅使用回环地址，先验证原生 UDP 基线，再覆盖身份、协议边界、混合订阅、HY2/TUIC IP 与域名目标 TCP、分片 UDP、QUIC 关闭时 TCP/UDP 拒绝连接且不会落入 DIRECT、错误密钥、未知节点、同名节点隔离、UDP 控制连接关闭和内存快照。先前宿主网络中超过普通 MTU 的原生回环 UDP 也会被过滤；该环境问题不能作为上游或组件转发失败的证据。六个文件另外检查 ELF 静态可执行结构、架构、大小和 SHA-256。三个 arm64 文件已在真实路由器的独立暂存目录中校验 SHA-256 并执行 `--component-info`，组件身份均通过；该项只验证文件能执行，未在设备实际运行代理流量或 TUN。
 
 ```sh
-python3 tools/mihomo-components/test_components.py --artifacts .local/releases/meridian-1.2-components/components/1.2 --reference target/mihomo-traffic-build/mihomo-linux-amd64 --report .local/releases/meridian-1.2-components/core-tests.json
+sudo python3 tools/mihomo-components/test_components.py --artifacts .local/releases/meridian-1.2-components/components/1.2 --reference target/mihomo-traffic-build/mihomo-linux-amd64 --report .local/releases/meridian-1.2-components/core-tests.json
 ```
 
 TUN 测试需要 Linux CAP_NET_ADMIN 和 `/dev/net/tun`，在一次性网络命名空间内运行，不修改宿主路由：

@@ -9,6 +9,7 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,7 +37,13 @@ def read_exact(sock, size):
 
 
 def encode_addr(host, target_port):
-    return b"\x01" + socket.inet_aton(host) + struct.pack("!H", target_port)
+    try:
+        address = b"\x01" + socket.inet_aton(host)
+    except OSError:
+        name = host.encode("idna")
+        assert 0 < len(name) <= 255
+        address = b"\x03" + bytes([len(name)]) + name
+    return address + struct.pack("!H", target_port)
 
 
 def read_addr(sock):
@@ -149,11 +156,28 @@ def main():
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--in-network-namespace", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    # Host firewall filters can silently drop loopback UDP above ordinary MTU
+    # sizes. A fresh namespace gives the test a controlled, offline network and
+    # leaves host routing and firewall state untouched.
+    if not args.in_network_namespace:
+        if sys.platform != "linux" or os.geteuid() != 0:
+            parser.error("Run as Linux root so integration tests can create a private network namespace")
+        os.execvp("unshare", ["unshare", "--net", sys.executable, str(Path(__file__).resolve()), *sys.argv[1:], "--in-network-namespace"])
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     binaries = {role: args.artifacts / ("meridian-" + role + "-linux-amd64") for role in ("base", "quic", "tun")}
     for binary in list(binaries.values()) + [args.reference]:
         binary.chmod(binary.stat().st_mode | 0o111)
     results = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(2)
+        for size in (1, 1200, 4000, 8192):
+            payload = os.urandom(size)
+            sender.sendto(payload, receiver.getsockname())
+            assert receiver.recvfrom(65535)[0] == payload, "Native loopback UDP baseline failed"
+    results.append({"test": "isolated-native-udp-baseline", "ok": True, "payload_sizes": [1, 1200, 4000, 8192]})
     with tempfile.TemporaryDirectory(prefix="meridian-components-") as temp:
         root = Path(temp)
         procs = Processes(root)
@@ -249,15 +273,20 @@ def main():
                         conn.sendall(payload)
                         assert read_exact(conn, len(payload)) == payload
                     results.append({"test": label + "-real-tcp-through-base-and-helper", "ok": True})
+                    conn, _ = socks_connect(listen, "localhost", tcp.server_address[1])
+                    with conn:
+                        payload = os.urandom(65536)
+                        conn.sendall(payload)
+                        assert read_exact(conn, len(payload)) == payload
+                    results.append({"test": label + "-domain-target-tcp-through-base-and-helper", "ok": True, "payload_bytes": 65536})
                     control, bound = socks_connect(listen, "0.0.0.0", 0, command=3)
                     with control, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                         client.bind(("127.0.0.1", 0))
                         client.settimeout(8)
-                        # Both QUIC protocols are verified at ordinary MTU
-                        # payloads. Separate HY2 4000B and TUIC 8192B probes
-                        # also time out with the full client, without this
-                        # component bridge; do not claim large QUIC UDP here.
-                        udp_sizes = (1, 1200)
+                        # The pinned sing-quic HY2 implementation explicitly
+                        # caps UDP payloads at 4096 bytes. Verify its exact
+                        # boundary and TUIC fragmentation above ordinary MTU.
+                        udp_sizes = (1, 1200, 4000, 4096) if label == "hy2" else (1, 1200, 4000, 8192)
                         for size in udp_sizes:
                             print("Testing", label, "UDP payload", size, flush=True)
                             payload = os.urandom(size)
@@ -301,8 +330,8 @@ def main():
             raise
         finally:
             procs.close()
-    report = {"ok": True, "tests": results, "test_count": len(results), "network": "loopback only; no router or internet access", "scope": "Real amd64 core integration; arm64 ELF and catalog checked separately",
-              "known_limitations": ["Separate HY2 4000-byte and TUIC native 8192-byte UDP probes timed out with both this bridge and the old full client directly; large QUIC UDP not verified"]}
+    report = {"ok": True, "tests": results, "test_count": len(results), "network": "private network namespace; loopback only; no router or internet access", "scope": "Real amd64 core integration; arm64 ELF and catalog checked separately",
+              "protocol_limits": {"hysteria2_udp_payload_bytes": 4096, "reason": "Pinned sing-quic hysteria2/internal/protocol.MaxUDPSize"}}
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

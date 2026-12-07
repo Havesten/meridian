@@ -663,6 +663,10 @@ impl MihomoManager {
             value["proxy-providers"]=base["proxy-providers"].clone();
             value["dns"]=base["dns"].clone(); value["dns"].as_object_mut().unwrap().remove("listen");
             value["dns"]["enhanced-mode"]=json!("redir-host");
+            // The helper has no base policy groups and intentionally rejects
+            // unmatched traffic. Its internal DNS must not follow that rule;
+            // keep the user's upstreams and leave the base DNS policy intact.
+            value["dns"]["respect-rules"]=json!(false);
             if cfg.tun.enabled {value["routing-mark"]=json!(COMPONENT_MARK);}
         } else {
             validate_tun(&cfg.tun_settings)?;
