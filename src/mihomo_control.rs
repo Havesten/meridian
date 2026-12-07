@@ -1258,7 +1258,7 @@ mod tests {
             std::process::id(),
             super::super::unix_now()
         ));
-        let manager = MihomoManager::new(home.join("home"), "nonexistent-test-if".into());
+        let manager = MihomoManager::new(home.join("home"), "test-if-missing".into());
         let mut settings = manager.settings();
         settings.binary_path = PathBuf::from(binary).to_string_lossy().into_owned();
         settings.data_dir = home.join("data").to_string_lossy().into_owned();

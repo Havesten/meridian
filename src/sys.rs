@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
@@ -155,8 +156,205 @@ pub fn configure_web_firewall(
 }
 
 const MIHOMO_CHAIN: &str = "ZXMIHOMO";
+const MIHOMO_QUIC_CHAIN: &str = "ZXMIHOMO_QUIC";
+const MAX_CAPTURE_RULES: usize = 4096;
+
+/// Validate a concrete Linux interface name, never an iptables interface pattern.
+pub fn validate_lan_interface_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 15
+        || name == "lo"
+        || !(bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+    {
+        return Err("LAN 接口名称无效，请使用 1–15 位字母、数字、下划线、连字符或点，且以字母、数字或下划线开头".into());
+    }
+    Ok(())
+}
+
+pub fn available_lan_interfaces() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| validate_lan_interface_name(name).is_ok())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn validate_existing_lan_interface(name: &str) -> Result<(), String> {
+    validate_lan_interface_name(name)?;
+    if !std::path::Path::new("/sys/class/net").join(name).is_dir() {
+        return Err(format!("LAN 接口不存在：{name}"));
+    }
+    Ok(())
+}
+
+fn capture_rule_tokens(line: &str) -> Option<Vec<String>> {
+    // Our rules contain no quoted arguments. Do not interpret arbitrary shell
+    // syntax from other applications' iptables output. Command receives argv.
+    if line.contains(['\"', '\\', '\'']) {
+        return None;
+    }
+    let tokens: Vec<_> = line.split_ascii_whitespace().map(str::to_owned).collect();
+    (tokens.len() >= 4 && tokens[0] == "-A").then_some(tokens)
+}
+
+fn targets_capture_chain(rule: &[String], chain: &str) -> bool {
+    rule.windows(2)
+        .any(|pair| matches!(pair[0].as_str(), "-j" | "-g") && pair[1] == chain)
+}
+
+/// Recognize only the complete untagged QUIC rule emitted by older releases.
+/// Optional options are the defaults added by `iptables -S`, not extra matches.
+fn legacy_quic_interface(rule: &[String], native: bool) -> Option<String> {
+    if rule.get(1)?.as_str() != "FORWARD" {
+        return None;
+    }
+    let mut parts = BTreeMap::new();
+    let mut index = 2;
+    while index < rule.len() {
+        let mut key = rule[index].as_str();
+        index += 1;
+        if key == "!" {
+            if rule.get(index)?.as_str() != "-o" {
+                return None;
+            }
+            key = "! -o";
+            index += 1;
+        }
+        if !matches!(
+            key,
+            "-i" | "! -o" | "-p" | "-d" | "-m" | "--dport" | "-j" | "--reject-with"
+        ) {
+            return None;
+        }
+        let value = rule.get(index)?.as_str();
+        index += 1;
+        if parts.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    let interface = *parts.get("-i")?;
+    if validate_lan_interface_name(interface).is_err()
+        || parts.remove("-p")? != "udp"
+        || parts.remove("--dport")? != "443"
+        || parts.remove("-j")? != "REJECT"
+        || parts.remove("-m").is_some_and(|value| value != "udp")
+        || parts
+            .remove("--reject-with")
+            .is_some_and(|value| value != "icmp-port-unreachable")
+    {
+        return None;
+    }
+    parts.remove("-i");
+    if native {
+        if parts.remove("-d")? != "198.19.240.0/20" {
+            return None;
+        }
+    } else if parts.remove("! -o")? != interface {
+        return None;
+    }
+    parts.is_empty().then(|| interface.to_owned())
+}
+
+#[derive(Default)]
+struct CaptureCleanup {
+    nat: Vec<Vec<String>>,
+    filter: Vec<Vec<String>>,
+}
+
+fn capture_cleanup_plan(nat: &str, filter: &str, native: bool) -> CaptureCleanup {
+    let chain = if native { "ZXPROXY" } else { MIHOMO_CHAIN };
+    let mut plan = CaptureCleanup::default();
+    let mut legacy_interfaces: BTreeMap<String, usize> = BTreeMap::new();
+    for line in nat.lines().take(MAX_CAPTURE_RULES) {
+        let Some(rule) = capture_rule_tokens(line) else {
+            continue;
+        };
+        if !targets_capture_chain(&rule, chain) {
+            continue;
+        }
+        if let Some(interface) = rule.windows(2).find_map(|pair| {
+            (pair[0] == "-i" && validate_lan_interface_name(&pair[1]).is_ok())
+                .then(|| pair[1].clone())
+        }) {
+            *legacy_interfaces.entry(interface).or_default() += 1;
+        }
+        plan.nat.push(rule);
+    }
+    for line in filter.lines().take(MAX_CAPTURE_RULES) {
+        let Some(rule) = capture_rule_tokens(line) else {
+            continue;
+        };
+        if !native && targets_capture_chain(&rule, MIHOMO_QUIC_CHAIN) {
+            plan.filter.push(rule);
+        } else if let Some(interface) = legacy_quic_interface(&rule, native) {
+            // Old releases did not tag REJECT rules. Require an owned NAT
+            // reference on the same interface, and remove at most one per
+            // reference. Never sweep other interfaces' generic QUIC policy.
+            if let Some(count) = legacy_interfaces.get_mut(&interface) {
+                if *count > 0 {
+                    *count -= 1;
+                    plan.filter.push(rule);
+                }
+            }
+        }
+    }
+    plan
+}
+
+fn capture_rule_snapshot(table: &str) -> String {
+    Command::new("iptables")
+        .args(["-t", table, "-S"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn clear_capture_rules(native: bool) {
+    let plan = capture_cleanup_plan(
+        &capture_rule_snapshot("nat"),
+        &capture_rule_snapshot("filter"),
+        native,
+    );
+    // Remove legacy REJECTs while the NAT snapshot still proves ownership.
+    // Each deletion uses an exact snapshot rule, never a moving rule number.
+    for (table, rules) in [("filter", plan.filter), ("nat", plan.nat)] {
+        for mut rule in rules {
+            rule[0] = "-D".into();
+            let args: Vec<&str> = ["-t", table]
+                .into_iter()
+                .chain(rule.iter().map(String::as_str))
+                .collect();
+            let _ = run_iptables(&args);
+        }
+    }
+    if !native {
+        let _ = run_iptables(&["-t", "filter", "-F", MIHOMO_QUIC_CHAIN]);
+        let _ = run_iptables(&["-t", "filter", "-X", MIHOMO_QUIC_CHAIN]);
+    }
+    let chain = if native { "ZXPROXY" } else { MIHOMO_CHAIN };
+    let _ = run_iptables(&["-t", "nat", "-F", chain]);
+    let _ = run_iptables(&["-t", "nat", "-X", chain]);
+}
+
+/// Remove only this program's redirect chains, on every previously used interface.
+pub fn disable_all_mihomo_redirects() {
+    clear_capture_rules(false);
+}
 
 pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
+    if validate_lan_interface_name(lan_if).is_err() {
+        return false;
+    }
     run_iptables(&[
         "-t",
         "nat",
@@ -169,29 +367,13 @@ pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
     ])
 }
 
-pub fn disable_mihomo_redirect(lan_if: &str) {
-    while run_iptables(&[
-        "-t",
-        "nat",
-        "-D",
-        "PREROUTING",
-        "-i",
-        lan_if,
-        "-j",
-        MIHOMO_CHAIN,
-    ]) {}
-    let _ = run_iptables(&["-t", "nat", "-F", MIHOMO_CHAIN]);
-    let _ = run_iptables(&["-t", "nat", "-X", MIHOMO_CHAIN]);
-    while run_iptables(&[
-        "-D", "FORWARD", "-i", lan_if, "!", "-o", lan_if, "-p", "udp", "--dport", "443", "-j",
-        "REJECT",
-    ]) {}
+pub fn disable_mihomo_redirect(_lan_if: &str) {
+    disable_all_mihomo_redirects();
 }
 
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
-    if is_mihomo_redirect_enabled(lan_if) {
-        return Ok(());
-    }
+    // Reject stale/missing interfaces before even reading or changing iptables.
+    validate_existing_lan_interface(lan_if)?;
     disable_tproxy(lan_if);
     disable_mihomo_redirect(lan_if);
     if !run_iptables(&["-t", "nat", "-N", MIHOMO_CHAIN]) {
@@ -201,6 +383,19 @@ pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> R
     let dns = dns_port.to_string();
     let redir = redir_port.to_string();
     let mut ok = true;
+    ok &= run_iptables(&["-t", "filter", "-N", MIHOMO_QUIC_CHAIN]);
+    ok &= run_iptables(&[
+        "-t",
+        "filter",
+        "-A",
+        MIHOMO_QUIC_CHAIN,
+        "-p",
+        "udp",
+        "--dport",
+        "443",
+        "-j",
+        "REJECT",
+    ]);
     for proto in ["udp", "tcp"] {
         ok &= run_iptables(&[
             "-t",
@@ -253,8 +448,16 @@ pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> R
         MIHOMO_CHAIN,
     ]);
     ok &= run_iptables(&[
-        "-I", "FORWARD", "1", "-i", lan_if, "!", "-o", lan_if, "-p", "udp", "--dport", "443", "-j",
-        "REJECT",
+        "-I",
+        "FORWARD",
+        "1",
+        "-i",
+        lan_if,
+        "!",
+        "-o",
+        lan_if,
+        "-j",
+        MIHOMO_QUIC_CHAIN,
     ]);
 
     if !ok {
@@ -266,46 +469,16 @@ pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> R
 
 /// Query kernel iptables to check if the `ZXPROXY` chain is currently active.
 pub fn is_tproxy_enabled() -> bool {
-    run_iptables(&[
-        "-t",
-        "nat",
-        "-C",
-        "PREROUTING",
-        "-i",
-        "br0",
-        "-j",
-        "ZXPROXY",
-    ])
+    capture_rule_snapshot("nat")
+        .lines()
+        .take(MAX_CAPTURE_RULES)
+        .filter_map(capture_rule_tokens)
+        .any(|rule| rule[1] == "PREROUTING" && targets_capture_chain(&rule, "ZXPROXY"))
 }
 
 /// Cleanly remove all ZXPROXY transparent proxy iptables rules (idempotent, safe to call anytime).
-pub fn disable_tproxy(lan_if: &str) {
-    while run_iptables(&[
-        "-t",
-        "nat",
-        "-D",
-        "PREROUTING",
-        "-i",
-        lan_if,
-        "-j",
-        "ZXPROXY",
-    ]) {}
-    let _ = run_iptables(&["-t", "nat", "-F", "ZXPROXY"]);
-    let _ = run_iptables(&["-t", "nat", "-X", "ZXPROXY"]);
-    while run_iptables(&[
-        "-D",
-        "FORWARD",
-        "-i",
-        lan_if,
-        "-p",
-        "udp",
-        "-d",
-        "198.19.240.0/20",
-        "--dport",
-        "443",
-        "-j",
-        "REJECT",
-    ]) {}
+pub fn disable_tproxy(_lan_if: &str) {
+    clear_capture_rules(true);
 }
 
 /// Install incremental, LAN-only transparent proxy rules:
@@ -314,6 +487,7 @@ pub fn disable_tproxy(lan_if: &str) {
 /// - Rejects UDP/443 (QUIC) to `198.19.240.0/20` so browsers fall back to TCP/443
 ///   Unmatched domains receive real IPs from DNS and flow 100% through stock FFE hardware offload.
 pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
+    validate_existing_lan_interface(lan_if)?;
     disable_tproxy(lan_if);
 
     let dns_p = dns_port.to_string();
@@ -403,5 +577,92 @@ mod tests {
     fn mihomo_redirect_cleanup_targets_only_its_own_chain() {
         assert_eq!(MIHOMO_CHAIN, "ZXMIHOMO");
         assert_ne!(MIHOMO_CHAIN, "ZXPROXY");
+    }
+
+    #[test]
+    fn concrete_lan_interface_names_have_no_patterns_or_aliases() {
+        for name in ["br0", "br-lan", "eth0.100", "_lan", "123456789012345"] {
+            assert!(validate_lan_interface_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            "lo",
+            ".",
+            "..",
+            ".lan",
+            "-lan",
+            "br+",
+            "br*",
+            "br 0",
+            "br\t0",
+            "br\n0",
+            "eth0:1",
+            "../br0",
+            "br/0",
+            "桥0",
+            "1234567890123456",
+        ] {
+            assert!(validate_lan_interface_name(name).is_err(), "{name:?}");
+            // These calls stop at pure validation, so no real iptables runs.
+            assert!(enable_mihomo_redirect(name, 15354, 12346).is_err());
+        }
+        assert!(available_lan_interfaces()
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        assert!(available_lan_interfaces()
+            .iter()
+            .all(|name| validate_lan_interface_name(name).is_ok()));
+    }
+
+    #[test]
+    fn capture_cleanup_correlates_old_interfaces_without_sweeping_other_quic_rules() {
+        let nat = "-N ZXMIHOMO\n\
+            -A PREROUTING -i old-lan -j ZXMIHOMO\n\
+            -A PREROUTING -i br0 -j ZXMIHOMO\n\
+            -A PREROUTING -i eth9 -j OTHER_APP\n\
+            -A PREROUTING -i br0 -j ZXPROXY\n";
+        let filter = "-A FORWARD -i old-lan ! -o old-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n\
+            -A FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT\n\
+            -A FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT\n\
+            -A FORWARD -i eth9 ! -o eth9 -p udp --dport 443 -j REJECT\n\
+            -A FORWARD -s 192.168.1.2/32 -i old-lan ! -o old-lan -p udp --dport 443 -j REJECT\n\
+            -A INPUT -j SMARTHOME\n\
+            -A INPUT -j ZXACCESS\n";
+        let plan = capture_cleanup_plan(nat, filter, false);
+        assert_eq!(plan.nat.len(), 2);
+        assert_eq!(plan.filter.len(), 2);
+        assert!(plan.filter[0].iter().any(|value| value == "old-lan"));
+        assert!(plan.filter[1].iter().any(|value| value == "br0"));
+        assert!(!plan.nat.iter().flatten().any(|value| value == "ZXPROXY"));
+    }
+
+    #[test]
+    fn owned_quic_chain_cleanup_works_even_after_nat_reference_is_gone() {
+        let filter = "-A FORWARD -i old-lan ! -o old-lan -j ZXMIHOMO_QUIC\n\
+            -A CUSTOM -g ZXMIHOMO_QUIC\n\
+            -A FORWARD -i br9 -p udp --dport 443 -j REJECT\n\
+            -A FORWARD -m comment --comment \"ZXMIHOMO_QUIC example\" -j OTHER_APP\n";
+        let plan = capture_cleanup_plan("", filter, false);
+        assert!(plan.nat.is_empty());
+        assert_eq!(plan.filter.len(), 2);
+        assert!(plan
+            .filter
+            .iter()
+            .all(|rule| targets_capture_chain(rule, MIHOMO_QUIC_CHAIN)));
+    }
+
+    #[test]
+    fn capture_cleanup_is_bounded_and_recognizes_native_legacy_output() {
+        let nat = "-A PREROUTING -i br-lan -j ZXPROXY\n";
+        let filter = "-A FORWARD -d 198.19.240.0/20 -i br-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n\
+            -A FORWARD -d 198.19.240.0/20 -i other-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
+        let plan = capture_cleanup_plan(nat, filter, true);
+        assert_eq!(plan.nat.len(), 1);
+        assert_eq!(plan.filter.len(), 1);
+        let oversized = nat.repeat(MAX_CAPTURE_RULES + 10);
+        assert_eq!(
+            capture_cleanup_plan(&oversized, "", true).nat.len(),
+            MAX_CAPTURE_RULES
+        );
     }
 }

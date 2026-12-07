@@ -112,6 +112,7 @@ function renderMihomoStatus(status) {
   error.textContent = status.last_error || '';
   error.title = status.last_error || '';
   updateMihomoOverview(status);
+  renderMihomoLanInterfaces(status);
   const qxStatus = document.getElementById('mh-quanx-status');
   if (qxStatus && !quanxUpdating) {
     if (status.quanx_last_error) {
@@ -148,6 +149,7 @@ function renderMihomoSettings(s) {
   if (repositoryLink) repositoryLink.hidden = !binaryUnset;
   if (binaryHelp) binaryHelp.hidden = !binaryUnset;
   document.getElementById('mh-data-dir').value = s.data_dir || '';
+  document.getElementById('mh-lan-interface').value = typeof s.lan_interface === 'string' ? s.lan_interface : '';
   document.getElementById('mh-quanx-url').value = s.quanx_config_url || '';
   document.getElementById('mh-quanx-hours').value = s.quanx_update_interval_hours || 24;
   document.getElementById('mh-download-proxy').value = s.download_proxy || '';
@@ -206,6 +208,9 @@ function readMihomoSettings() {
   const s = structuredClone(mihomoSettings || {});
   s.binary_path = document.getElementById('mh-binary').value.trim();
   s.data_dir = document.getElementById('mh-data-dir').value.trim();
+  const lan = document.getElementById('mh-lan-interface').value.trim();
+  if (lan || typeof mihomoSettings?.lan_interface === 'string') s.lan_interface = lan;
+  else delete s.lan_interface;
   s.quanx_config_url = document.getElementById('mh-quanx-url').value.trim();
   s.quanx_update_interval_hours = Number(document.getElementById('mh-quanx-hours').value);
   s.download_proxy = document.getElementById('mh-download-proxy').value.trim();
@@ -242,10 +247,29 @@ function readMihomoSettings() {
   return s;
 }
 
+function sameMihomoSettingValue(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((value, index) => sameMihomoSettingValue(value, b[index]));
+  }
+  const keys = Object.keys(a).sort(), otherKeys = Object.keys(b).sort();
+  return keys.length === otherKeys.length && keys.every((key, index) =>
+    key === otherKeys[index] && sameMihomoSettingValue(a[key], b[key]));
+}
+
 async function saveMihomoSettings(silent=false) {
   const settings = readMihomoSettings();
+  if (settings.lan_interface !== undefined && !validMihomoLanInterface(settings.lan_interface)) {
+    const message = '请填写有效的 LAN 接管接口（1–15 位字母、数字、下划线、连字符或点，且以字母、数字或下划线开头，不能为 lo）';
+    document.getElementById('mihomo-error').textContent = message;
+    if (!silent) toast(message);
+    document.getElementById('mh-lan-interface').focus();
+    return false;
+  }
   const patch = Object.fromEntries(Object.entries(settings).filter(([key,value]) =>
-    key !== 'imported_proxy_groups' && JSON.stringify(value) !== JSON.stringify(mhSavedSettings?.[key])));
+    key !== 'imported_proxy_groups' && !sameMihomoSettingValue(value, mhSavedSettings?.[key])));
   if (!Object.keys(patch).length) { if (!silent) toast('设置没有变化'); return true; }
   const r = await apiFetch('/api/mihomo/settings/patch', {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(patch)

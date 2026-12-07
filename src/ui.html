@@ -100,6 +100,7 @@
       <h3>路由与定时任务</h3>
       <div class="mh-grid">
         <div class="mh-field"><label for="mh-default-policy">未命中规则时</label><select id="mh-default-policy"></select></div>
+        <div class="mh-field"><label for="mh-lan-interface">LAN 接管接口</label><input id="mh-lan-interface" type="text" list="mh-lan-interfaces" maxlength="15" placeholder="br-lan / eth0.1" autocomplete="off" spellcheck="false" aria-describedby="mh-lan-interface-help"><datalist id="mh-lan-interfaces"></datalist><p id="mh-lan-interface-help" class="muted mh-caption">选择或填写面向局域网的接口，请勿选择 WAN 接口。</p></div>
         <div class="mh-field"><label for="mh-mixed-port">HTTP / SOCKS5 代理端口</label><input id="mh-mixed-port" type="number" min="1" max="65535"></div>
         <div class="mh-field"><label for="mh-redir-port">透明 TCP 监听端口</label><input id="mh-redir-port" type="number" min="1" max="65535"></div>
         <div class="mh-field"><label for="mh-daily-time">每日重启核心（北京时间）</label><input id="mh-daily-time" type="time"></div>

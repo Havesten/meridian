@@ -162,6 +162,24 @@ async function clearAdBlockRecords(){
   }catch(e){status.textContent=e.message||'记录清除失败。';}
 }
 
+function validMihomoLanInterface(name) {
+  return typeof name === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$/.test(name) && name !== 'lo';
+}
+
+function renderMihomoLanInterfaces(status) {
+  const list = document.getElementById('mh-lan-interfaces');
+  if (!list || !Array.isArray(status.available_lan_interfaces)) return;
+  const names = [...new Set(status.available_lan_interfaces.filter(validMihomoLanInterface))].sort();
+  const key = JSON.stringify(names);
+  if (mhRenderKeys.get('lan-interfaces') === key) return;
+  mhRenderKeys.set('lan-interfaces', key);
+  list.replaceChildren(...names.map(name => {
+    const option = document.createElement('option');
+    option.value = name;
+    return option;
+  }));
+}
+
 function updateMihomoOverview(status) {
   mhLastStatus = status;
   const active = !!status.redirect_enabled;
@@ -169,7 +187,8 @@ function updateMihomoOverview(status) {
   button.disabled = false;
   button.textContent = active ? '关闭 LAN 代理' : '开启 LAN 代理';
   button.className = active ? '' : 'sec';
-  document.getElementById('mh-routing-state').textContent = active ? 'LAN 接管 · 已开启 IPv4 TCP / DNS' : 'LAN 接管 · 关闭';
+  const lan = validMihomoLanInterface(status.lan_interface) ? ' · ' + status.lan_interface : '';
+  document.getElementById('mh-routing-state').textContent = (active ? 'LAN 接管 · 已开启 IPv4 TCP / DNS' : 'LAN 接管 · 关闭') + lan;
   document.getElementById('mh-entry-help').textContent = active
     ? 'IPv4 TCP 与 DNS 已按分流规则处理。'
     : 'LAN 接管已关闭，仍可使用已配置的手动代理入口。';

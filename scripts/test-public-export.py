@@ -26,7 +26,7 @@ class PublicExportTests(unittest.TestCase):
             shutil.copyfile(SOURCE / name, destination)
         for name in ("README.md", "LICENSE", "Cargo.toml", "Cargo.lock"):
             (self.root / name).write_text("Synthetic export fixture\n", encoding="utf-8")
-        (self.root / ".gitignore").write_text("/dist/\n/.local/\n/target/\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("/dist/\n/.local/\n/target/\n__pycache__/\n", encoding="utf-8")
         (self.root / "src").mkdir()
         (self.root / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
 

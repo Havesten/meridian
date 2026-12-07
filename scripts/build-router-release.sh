@@ -39,5 +39,5 @@ export CC_aarch64_unknown_linux_musl AR_aarch64_unknown_linux_musl
 export CFLAGS_aarch64_unknown_linux_musl
 cargo build --release --target "$TARGET" --locked
 install -m 0755 "target/$TARGET/release/meridian" "$OUTPUT_DIR/meridian"
-sha256sum "$OUTPUT_DIR/meridian" > "$OUTPUT_DIR/meridian.sha256"
-echo "Built SR7410 AArch64 single-file Meridian program: $OUTPUT_DIR/meridian"
+(cd "$OUTPUT_DIR" && sha256sum meridian > meridian.sha256)
+echo "Built Linux AArch64 single-file Meridian program: $OUTPUT_DIR/meridian"

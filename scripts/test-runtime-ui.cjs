@@ -62,11 +62,18 @@ const operation = 'b'.repeat(32);
 const pollPath = '/api/mihomo/operations?id=' + operation;
 let asyncMode = '';
 let polls = 0;
+let lanSettingsResponse = null;
 let releaseData = {ok:true,current_version:'1.0',latest_version:'1.1',update_available:true,release_url:'https://github.com/Havesten/meridian/releases/tag/v1.1',published_at:'2026-12-07T00:00:00Z',checked_at:1796601600};
 let releaseStatus = 200;
 let releaseWait = null;
 function response(data, status = 200) {
   return {status,ok:status>=200&&status<300,json:async()=>structuredClone(data),clone:()=>response(data,status)};
+}
+// serde_json::Value objects use sorted keys, including nested settings.
+function serdeOrdered(value) {
+  if (Array.isArray(value)) return value.map(serdeOrdered);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, serdeOrdered(value[key])]));
 }
 async function fetch(url, options = {}) {
   requests.push({url,options});
@@ -77,6 +84,11 @@ async function fetch(url, options = {}) {
   if (url === '/api/mihomo/overview') return response({ok:true,runtime:overview});
   if (url === '/api/mihomo/runtime') return response({ok:true,runtime});
   if (url === '/api/mihomo/settings/patch' && asyncMode) return response({pending:true,operation_id:operation},202);
+  if (url === '/api/mihomo/settings/patch' && lanSettingsResponse) {
+    Object.assign(lanSettingsResponse.settings, JSON.parse(options.body));
+    lanSettingsResponse.status.lan_interface = lanSettingsResponse.settings.lan_interface;
+    return response(serdeOrdered(lanSettingsResponse));
+  }
   if (url === pollPath) {
     polls++;
     if (polls === 1) return response({pending:true,operation_id:operation},202);
@@ -221,12 +233,74 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   assert.match(html,/<a id="project-release-link"[^>]*rel="noopener noreferrer"[^>]*hidden>/);
   console.log('PASS About: local version, manual-only release check, deduplication, release/no-release/error states, safe text and links');
 
+  assert.equal(run("sameMihomoSettingValue({dns:{a:1,b:[1,{a:true,b:null}]}},{dns:{b:[1,{b:null,a:true}],a:1}})"),true,'nested object key order must not change equality');
+  assert.equal(run("sameMihomoSettingValue({members:['first','second']},{members:['second','first']})"),false,'array order remains significant');
+  assert.equal(run("sameMihomoSettingValue([1,2],{0:1,1:2})"),false,'arrays differ from numeric-keyed objects');
+  assert.equal(run("sameMihomoSettingValue({enabled:false},{enabled:0})"),false,'primitive values retain their types');
+  assert.equal(run("sameMihomoSettingValue({value:null},{value:{}})"),false,'null remains distinct from an object');
+  const comparisonInput = {b:{y:2,x:1},a:[{d:4,c:3}]}, comparisonBefore=JSON.stringify(comparisonInput);
+  context.comparisonInput=comparisonInput;
+  assert.equal(run("sameMihomoSettingValue(comparisonInput,{a:[{c:3,d:4}],b:{x:1,y:2}})"),true);
+  assert.equal(JSON.stringify(comparisonInput),comparisonBefore,'comparison must not reorder or mutate configuration');
+  console.log('PASS settings equality: recursive object order independence, array order sensitivity, original values preserved');
+
+  const settingsFixture = serdeOrdered({
+    binary_path:'/unit/mihomo',data_dir:'/unit/data',enabled:true,redirect_enabled:false,lan_interface:'br-lan',
+    mixed_port:2335,redir_port:12346,dns_port:15354,proxy_groups:[],imported_proxy_groups:[],proxy_providers:[],rule_providers:[],
+    default_policy:'PROXY',quanx_config_url:'',quanx_auto_update:false,quanx_update_interval_hours:24,download_proxy:'',
+    daily_restart_enabled:true,daily_restart_time:'04:00',geo_auto_update:true,geo_update_interval_hours:24,route_cn_direct:true,
+    dns:{enhanced_mode:'redir-host',respect_rules:false,nameserver:['1.1.1.1'],default_nameserver:['1.1.1.1'],proxy_server_nameserver:['1.1.1.1'],fallback:[]},
+    blocking:{enabled:false,entries:[]}
+  });
+  context.settingsFixture = settingsFixture;
+  run("mhCurrentTab='settings'; renderMihomoSettings(settingsFixture); mhSavedSettings=structuredClone(settingsFixture)");
+  // The minimal DOM stub does not apply a selected option from innerHTML.
+  element('mh-default-policy').value=settingsFixture.default_policy;
+  assert.notEqual(run('JSON.stringify(readMihomoSettings().dns)'),JSON.stringify(settingsFixture.dns),'fixture must model the actual serde response key order');
+  requests.length=0;
+  assert.equal(await run('saveMihomoSettings(true)'),true);
+  assert.equal(requests.length,0,'unchanged sorted backend settings must not submit DNS or fetch a token');
+  assert.equal(element('mh-lan-interface').value,'br-lan');
+  assert.equal(run('readMihomoSettings().lan_interface'),'br-lan');
+  run("renderMihomoStatus({running:true,lan_interface:'br-lan',available_lan_interfaces:['eth0.1','lo','br-lan','eth0','eth0','bad;iface','-bad','eth0:1','1234567890123456','<img src=x>']})");
+  assert.deepEqual(element('mh-lan-interfaces').children.map(option=>option.value),['br-lan','eth0','eth0.1']);
+  assert(element('mh-routing-state').textContent.includes('br-lan'));
+  element('mh-lan-interface').value='eth0.1';
+  run("renderMihomoStatus({running:true,lan_interface:'br-lan',available_lan_interfaces:['br-lan','eth1']})");
+  assert.equal(element('mh-lan-interface').value,'eth0.1','status refresh must preserve unsaved interface edits');
+  assert.deepEqual(element('mh-lan-interfaces').children.map(option=>option.value),['br-lan','eth1']);
+  lanSettingsResponse={ok:true,settings:structuredClone(run('mhSavedSettings')),status:{running:true,binary_found:true,lan_interface:'br-lan',available_lan_interfaces:['br-lan','eth0.1']}};
+  element('mh-lan-interface').value=' eth0.1 ';
+  requests.length=0;
+  assert.equal(await run('saveMihomoSettings(true)'),true);
+  const lanMutation=requests.find(request=>request.url==='/api/mihomo/settings/patch');
+  assert.deepEqual(JSON.parse(lanMutation.options.body),{lan_interface:'eth0.1'},'interface changes use the existing partial-settings transaction');
+  assert.equal(element('mh-lan-interface').value,'eth0.1');
+  assert.equal(run('mhSavedSettings.lan_interface'),'eth0.1');
+  requests.length=0;
+  assert.equal(await run('saveMihomoSettings(true)'),true);
+  assert.equal(requests.length,0,'unchanged interface must not create a settings transaction');
+  for(const invalid of ['','lo','.','..','-lan','.lan','eth0:1','eth0;reboot','1234567890123456']){
+    element('mh-lan-interface').value=invalid; requests.length=0;
+    assert.equal(await run('saveMihomoSettings(true)'),false,'invalid interface must not save: '+invalid);
+    assert.equal(requests.length,0,'invalid interface must not send HTTP requests');
+  }
+  lanSettingsResponse=null;
+  assert.match(html,/<input id="mh-lan-interface"[^>]*list="mh-lan-interfaces"[^>]*maxlength="15"/);
+  assert(html.includes('<datalist id="mh-lan-interfaces"></datalist>'));
+  console.log('PASS LAN interface: safe candidates, current status, unsaved edits preserved, partial save roundtrip and invalid names blocked');
+
   run("renderMihomoSettings({binary_path:'/unit/mihomo',data_dir:'/unit/data',enabled:true,mixed_port:2335,redir_port:12346,dns_port:15354,proxy_groups:[],proxy_providers:[],rule_providers:[],dns:{},blocking:{enabled:false,entries:[]}}); mhSavedSettings=structuredClone(readMihomoSettings())");
+  assert.equal(element('mh-lan-interface').value,'');
+  assert.equal(run("Object.hasOwn(readMihomoSettings(),'lan_interface')"),false,'legacy responses omit an unknown interface instead of inventing a default');
+  run('renderMihomoStatus({running:false})');
+  assert.equal(element('mh-lan-interface').value,'','legacy status must not assign an interface');
   requests.length = 0;
   assert.equal(await run('saveMihomoSettings(true)'),true);
   assert.equal(requests.length,0,'unchanged settings must not POST or fetch a token');
-  console.log('PASS unchanged settings: actual form read and save produce no HTTP request');
+  console.log('PASS legacy and unchanged settings: missing interface is compatible and unchanged save produces no HTTP request');
 
+  run("managementToken=''");
   asyncMode = 'success'; polls = 0; requests.length = 0;
   const completed = await run("apiFetch('/api/mihomo/settings/patch',{method:'POST',body:JSON.stringify({enabled:true})})");
   assert.equal(completed.status,200);

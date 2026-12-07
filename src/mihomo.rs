@@ -76,6 +76,7 @@ impl Drop for AdTemporaryFiles {
 pub struct MihomoSettings {
     pub enabled: bool,
     pub redirect_enabled: bool,
+    pub lan_interface: String,
     pub binary_path: String,
     pub data_dir: String,
     pub mixed_port: u16,
@@ -107,6 +108,7 @@ impl Default for MihomoSettings {
         Self {
             enabled: false,
             redirect_enabled: false,
+            lan_interface: String::new(),
             binary_path: String::new(),
             data_dir: String::new(),
             mixed_port: DEFAULT_MIXED_PORT,
@@ -204,6 +206,8 @@ pub struct MihomoStatus {
     pub running: bool,
     pub binary_found: bool,
     pub redirect_enabled: bool,
+    pub lan_interface: String,
+    pub available_lan_interfaces: Vec<String>,
     pub pid: Option<u32>,
     pub binary_path: String,
     pub data_dir: String,
@@ -222,7 +226,6 @@ pub struct MihomoManager {
     settings_path: PathBuf,
     config_path: PathBuf,
     quanx_cache_path: PathBuf,
-    lan_if: String,
     settings: RwLock<MihomoSettings>,
     controller_state: control::ControllerState,
     transition: AsyncMutex<()>,
@@ -265,6 +268,13 @@ impl MihomoManager {
                     MihomoSettings::default()
                 }
             };
+        // Existing installations inherit their startup interface until an
+        // administrator saves a specific LAN interface in the web settings.
+        if settings.lan_interface.trim().is_empty() {
+            settings.lan_interface = lan_if;
+        } else {
+            settings.lan_interface = settings.lan_interface.trim().to_string();
+        }
         let quanx_cache = if settings.quanx_config_url.trim().is_empty() {
             QuanxCache::default()
         } else {
@@ -307,7 +317,6 @@ impl MihomoManager {
             settings_path,
             config_path,
             quanx_cache_path,
-            lan_if,
             settings: RwLock::new(settings),
             controller_state: control::ControllerState::default(),
             transition: AsyncMutex::new(()),
@@ -472,7 +481,7 @@ impl MihomoManager {
             // restoring the previous file so the running process also returns
             // to the prior rule set.
             if previous_pid.is_some() && self.status().await.pid != previous_pid {
-                crate::sys::disable_mihomo_redirect(&self.lan_if);
+                crate::sys::disable_all_mihomo_redirects();
                 self.stop_process().await;
                 if let Err(restart_error) = self.start_process().await {
                     return Err(format!(
@@ -481,7 +490,7 @@ impl MihomoManager {
                 }
                 if settings.redirect_enabled && self.is_running().await {
                     crate::sys::enable_mihomo_redirect(
-                        &self.lan_if,
+                        &settings.lan_interface,
                         settings.dns_port,
                         settings.redir_port,
                     )?;
@@ -566,7 +575,9 @@ impl MihomoManager {
             running,
             binary_found: Path::new(&settings.binary_path).is_file(),
             redirect_enabled: settings.redirect_enabled
-                && crate::sys::is_mihomo_redirect_enabled(&self.lan_if),
+                && crate::sys::is_mihomo_redirect_enabled(&settings.lan_interface),
+            lan_interface: settings.lan_interface.clone(),
+            available_lan_interfaces: crate::sys::available_lan_interfaces(),
             pid,
             binary_path: settings.binary_path,
             data_dir: settings.data_dir,
@@ -680,6 +691,8 @@ impl MihomoManager {
             || core_changed
             || old.enabled != next.enabled
             || old.redirect_enabled != next.redirect_enabled
+            || (old.lan_interface != next.lan_interface
+                && (old.redirect_enabled || next.redirect_enabled))
             || next.enabled != was_running;
         // Scheduling and disabled-source edits need persistence, but they do
         // not alter the running configuration or require a firewall change.
@@ -732,6 +745,11 @@ impl MihomoManager {
         normalize_github_rule_urls(&mut next);
         crate::blocking::validate(&mut next.blocking)?;
         let old = self.settings();
+        next.lan_interface = next.lan_interface.trim().to_string();
+        if next.lan_interface.is_empty() {
+            // An older full-settings client must not reset a saved interface.
+            next.lan_interface = old.lan_interface.clone();
+        }
         next.imported_proxy_groups = if next.quanx_config_url.trim().is_empty() {
             Vec::new()
         } else {
@@ -762,6 +780,11 @@ impl MihomoManager {
             next.default_policy = "PROXY".into();
         }
         validate_settings(&next)?;
+        if next.lan_interface != old.lan_interface
+            && !crate::sys::available_lan_interfaces().contains(&next.lan_interface)
+        {
+            return Err("找不到指定的 LAN 接口，请选择设备上现有的局域网接口".into());
+        }
         Ok(next)
     }
 
@@ -777,7 +800,7 @@ impl MihomoManager {
         force_restart: bool,
     ) -> Result<(), String> {
         if old.redirect_enabled {
-            crate::sys::disable_mihomo_redirect(&self.lan_if);
+            crate::sys::disable_all_mihomo_redirects();
         }
         let should_stop = was_running && (!next.enabled || core_changed || force_restart);
         if should_stop {
@@ -803,7 +826,11 @@ impl MihomoManager {
                 if !next.enabled || !self.is_running().await {
                     return Err("请先启动 Mihomo，再开启透明接管".into());
                 }
-                crate::sys::enable_mihomo_redirect(&self.lan_if, next.dns_port, next.redir_port)?;
+                crate::sys::enable_mihomo_redirect(
+                    &next.lan_interface,
+                    next.dns_port,
+                    next.redir_port,
+                )?;
             }
             Ok::<(), String>(())
         }
@@ -843,7 +870,7 @@ impl MihomoManager {
         settings.enabled = false;
         settings.redirect_enabled = false;
         self.apply_settings(settings).await?;
-        crate::sys::disable_mihomo_redirect(&self.lan_if);
+        crate::sys::disable_all_mihomo_redirects();
         Ok(())
     }
 
@@ -866,13 +893,13 @@ impl MihomoManager {
         }
         let redirect = settings.redirect_enabled;
         if redirect {
-            crate::sys::disable_mihomo_redirect(&self.lan_if);
+            crate::sys::disable_all_mihomo_redirects();
         }
         self.stop_process().await;
         let result = self.start_process().await;
         if result.is_ok() && redirect {
             crate::sys::enable_mihomo_redirect(
-                &self.lan_if,
+                &settings.lan_interface,
                 settings.dns_port,
                 settings.redir_port,
             )?;
@@ -900,7 +927,7 @@ impl MihomoManager {
         self.start_process().await?;
         if settings.redirect_enabled {
             crate::sys::enable_mihomo_redirect(
-                &self.lan_if,
+                &settings.lan_interface,
                 settings.dns_port,
                 settings.redir_port,
             )?;
@@ -913,7 +940,7 @@ impl MihomoManager {
         if let Err(error) = crate::access::pause_proxy_for_home(&self.home).await {
             self.set_error(error);
         }
-        crate::sys::disable_mihomo_redirect(&self.lan_if);
+        crate::sys::disable_all_mihomo_redirects();
         self.stop_process().await;
     }
 
@@ -924,7 +951,7 @@ impl MihomoManager {
             return;
         }
         if settings.binary_path.trim().is_empty() {
-            crate::sys::disable_mihomo_redirect(&self.lan_if);
+            crate::sys::disable_all_mihomo_redirects();
             self.set_error("尚未设置 Mihomo 程序路径，请下载 Mihomo 并填写程序路径".into());
             return;
         }
@@ -956,7 +983,7 @@ impl MihomoManager {
             return;
         }
         if settings.redirect_enabled {
-            crate::sys::disable_mihomo_redirect(&self.lan_if);
+            crate::sys::disable_all_mihomo_redirects();
         }
         let can_retry = {
             let mut last = self.last_start_attempt.lock().unwrap();
@@ -1211,7 +1238,7 @@ impl MihomoManager {
         let config_changed = old_config.as_deref() != Some(candidate.as_slice());
         crate::access::pause_proxy_for_home(&self.home).await?;
         if old.redirect_enabled {
-            crate::sys::disable_mihomo_redirect(&self.lan_if);
+            crate::sys::disable_all_mihomo_redirects();
         }
         if was_running && config_changed {
             self.stop_process().await;
@@ -1245,7 +1272,11 @@ impl MihomoManager {
                 self.start_process().await?;
             }
             if next.redirect_enabled && self.is_running().await {
-                crate::sys::enable_mihomo_redirect(&self.lan_if, next.dns_port, next.redir_port)?;
+                crate::sys::enable_mihomo_redirect(
+                    &next.lan_interface,
+                    next.dns_port,
+                    next.redir_port,
+                )?;
             }
             Ok::<(), String>(())
         }
@@ -1399,7 +1430,7 @@ impl MihomoManager {
         old_config: Option<&[u8]>,
         was_running: bool,
     ) {
-        crate::sys::disable_mihomo_redirect(&self.lan_if);
+        crate::sys::disable_all_mihomo_redirects();
         restore_file(&self.config_path, old_config);
         let _ = storage::save_json_async(&self.database_path, "mihomo_settings", old).await;
         *self.settings.write().unwrap() = old.clone();
@@ -1408,7 +1439,11 @@ impl MihomoManager {
             let _ = self.start_process().await;
         }
         if old.redirect_enabled && was_running && self.is_running().await {
-            let _ = crate::sys::enable_mihomo_redirect(&self.lan_if, old.dns_port, old.redir_port);
+            let _ = crate::sys::enable_mihomo_redirect(
+                &old.lan_interface,
+                old.dns_port,
+                old.redir_port,
+            );
         }
     }
 
@@ -1510,6 +1545,9 @@ async fn fetch_text(
 }
 
 pub fn validate_settings(settings: &MihomoSettings) -> Result<(), String> {
+    if !settings.lan_interface.is_empty() {
+        crate::sys::validate_lan_interface_name(&settings.lan_interface)?;
+    }
     validate_dns(&settings.dns)?;
     crate::blocking::compile(&settings.blocking)?;
     if (!settings.proxy_username.is_empty() || !settings.proxy_password.is_empty())
@@ -2329,6 +2367,10 @@ fn restore_file(path: &Path, bytes: Option<&[u8]>) {
 mod lifecycle_tests;
 
 #[cfg(test)]
+#[path = "mihomo_lan_tests.rs"]
+mod lan_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2395,7 +2437,7 @@ mod tests {
     fn temporary_manager(root: &Path) -> MihomoManager {
         // Application storage lives above the core directory. Keep that parent
         // unique too, and let each test remove its complete root after use.
-        MihomoManager::new(root.join("mihomo"), "nonexistent-test-if".into())
+        MihomoManager::new(root.join("mihomo"), "test-if-missing".into())
     }
 
     #[test]
@@ -2431,13 +2473,13 @@ mod tests {
     async fn mihomo_program_path_remains_unset_until_configured() {
         let root = temporary_home("mihomo-path-unset");
         let home = root.join("mihomo");
-        let initial = MihomoManager::new(&home, "nonexistent-test-if".into());
+        let initial = MihomoManager::new(&home, "test-if-missing".into());
         let mut legacy = initial.settings();
         legacy.binary_path = home.join("mihomo").to_string_lossy().into_owned();
         storage::save_json(&initial.database_path, "mihomo_settings", &legacy).unwrap();
         drop(initial);
 
-        let manager = MihomoManager::new(&home, "nonexistent-test-if".into());
+        let manager = MihomoManager::new(&home, "test-if-missing".into());
         let settings = manager.settings();
         assert!(settings.binary_path.is_empty());
         validate_settings(&settings).unwrap();
@@ -2575,7 +2617,7 @@ mod tests {
             }
         });
         let home = temporary_home("real-proxy-auth");
-        let manager = MihomoManager::new(home.join("home"), "nonexistent-test-if".into());
+        let manager = MihomoManager::new(home.join("home"), "test-if-missing".into());
         let mut settings = manager.settings();
         let free_port = || {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -3202,7 +3244,7 @@ mod tests {
         settings.enabled = true;
         settings.geo_auto_update = false;
         settings.route_cn_direct = false;
-        let manager = MihomoManager::new(dir.join("home"), "lo".into());
+        let manager = MihomoManager::new(dir.join("home"), "test-if-missing".into());
 
         manager.apply_settings(settings).await.unwrap();
         assert!(manager.status().await.running);

@@ -26,7 +26,7 @@ async fn identical_save_skips_validation_and_disk_writes() {
     )
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let manager = MihomoManager::new(root.join("home"), "nonexistent-test-if".into());
+    let manager = MihomoManager::new(root.join("home"), "test-if-missing".into());
     let mut settings = manager.settings();
     settings.binary_path = binary.to_string_lossy().into_owned();
     settings.route_cn_direct = false;
@@ -55,7 +55,7 @@ async fn scheduling_only_save_persists_without_revalidating_or_rewriting_config(
     fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let home = root.join("home");
-    let manager = MihomoManager::new(&home, "nonexistent-test-if".into());
+    let manager = MihomoManager::new(&home, "test-if-missing".into());
     let mut settings = manager.settings();
     settings.binary_path = binary.to_string_lossy().into_owned();
     settings.route_cn_direct = false;
@@ -78,7 +78,7 @@ async fn scheduling_only_save_persists_without_revalidating_or_rewriting_config(
             .unwrap(),
         modified
     );
-    let restored = MihomoManager::new(&home, "nonexistent-test-if".into());
+    let restored = MihomoManager::new(&home, "test-if-missing".into());
     assert_eq!(restored.settings().daily_restart_time, "05:30");
     assert_eq!(restored.settings().quanx_update_interval_hours, 12);
     // A forced apply must still validate, even with identical settings.

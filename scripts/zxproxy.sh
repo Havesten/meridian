@@ -1,7 +1,7 @@
 #!/bin/sh
 # Meridian service script for ZTE BE7200 Pro+ (SR7410).
 # - Bounded daily service logs with automatic 90-day retention
-# - Self-healing: if zxproxy crashes, immediately clears ZXPROXY iptables (<0.1s) then restarts
+# - Self-healing: clears owned capture rules after a crash, then restarts
 # - Native transparent proxy starts OFF; Mihomo restores its saved LAN redirect setting
 # - One-command clean uninstall: /Plugin/zxproxy/zxproxy.sh uninstall
 
@@ -9,6 +9,8 @@ DIR="/Plugin/zxproxy"
 BIN="/mnt/usb1_1/zxproxy/meridian"
 LOG_DIR="/mnt/usb1_1/zxproxy/logs"
 STATE="$DIR/state.json"
+# Startup fallback only; the saved backend setting takes precedence.
+LAN_IF="${MERIDIAN_LAN_IF:-br0}"
 WD_PID="/var/zxproxy-wd.pid"
 STOP_FLAG="/var/zxproxy.stop"
 HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
@@ -22,18 +24,110 @@ case "$1" in
         ;;
 esac
 
+valid_capture_interface() (
+    LC_ALL=C
+    export LC_ALL
+    case $1 in ''|lo|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+    [ ${#1} -le 15 ]
+)
+
+# Use bounded snapshots and exact argv deletion, never eval or shifting rule
+# numbers. Legacy untagged REJECTs require a same-interface owned NAT jump.
+# New Mihomo QUIC rules use their own chain, so orphaned rules remain identifiable.
+cleanup_capture_chain() (
+    capture_chain=$1
+    capture_quic_chain=$2
+    capture_native=$3
+    capture_nat=$(iptables -t nat -S 2>/dev/null | head -n 4096)
+    capture_filter=$(iptables -t filter -S 2>/dev/null | head -n 4096)
+    {
+        printf '%s\n' "$capture_nat"
+        printf '%s\n' '--MERIDIAN-FILTER--'
+        printf '%s\n' "$capture_filter"
+    } | LC_ALL=C awk -v chain="$capture_chain" -v quic="$capture_quic_chain" -v native="$capture_native" '
+        function valid(name) {
+            return length(name) <= 15 && name != "lo" && name ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/
+        }
+        function targets(target, i) {
+            if (target == "") return 0
+            for (i=3; i<NF; i++) if (($i == "-j" || $i == "-g") && $(i+1) == target) return 1
+            return 0
+        }
+        function legacy(i, key, value, interface, count) {
+            if ($2 != "FORWARD") return ""
+            for (key in part) delete part[key]
+            for (i=3; i<=NF; i++) {
+                key=$i
+                if (key == "!") {
+                    if ($(++i) != "-o") return ""
+                    key="! -o"
+                }
+                if (key != "-i" && key != "! -o" && key != "-p" && key != "-d" && key != "-m" && key != "--dport" && key != "-j" && key != "--reject-with") return ""
+                if (key in part || ++i > NF) return ""
+                part[key]=$i
+            }
+            interface=part["-i"]
+            if (!valid(interface) || part["-p"] != "udp" || part["--dport"] != "443" || part["-j"] != "REJECT") return ""
+            if (("-m" in part) && part["-m"] != "udp") return ""
+            if (("--reject-with" in part) && part["--reject-with"] != "icmp-port-unreachable") return ""
+            delete part["-i"]; delete part["-p"]; delete part["--dport"]; delete part["-j"]
+            delete part["-m"]; delete part["--reject-with"]
+            if (native == "1") {
+                if (part["-d"] != "198.19.240.0/20") return ""
+                delete part["-d"]
+            } else {
+                if (part["! -o"] != interface) return ""
+                delete part["! -o"]
+            }
+            count=0; for (key in part) count++
+            return count == 0 ? interface : ""
+        }
+        $0 == "--MERIDIAN-FILTER--" { filtering=1; next }
+        $1 != "-A" || NF < 4 || index($0, "\"") || index($0, "\047") || index($0, "\\") { next }
+        !filtering && targets(chain) {
+            nat[++n]=$0
+            for (i=3; i<NF; i++) if ($i == "-i" && valid($(i+1))) { interfaces[$(i+1)]++; break }
+            next
+        }
+        filtering {
+            if (targets(quic)) print "filter " $0
+            else {
+                interface=legacy()
+                if (interface != "" && interfaces[interface] > 0) {
+                    interfaces[interface]--
+                    print "filter " $0
+                }
+            }
+        }
+        END { for (i=1; i<=n; i++) print "nat " nat[i] }
+    ' | while IFS=' ' read -r capture_table capture_action capture_rule; do
+        [ "$capture_action" = '-A' ] || continue
+        set -f
+        set -- $capture_rule
+        iptables -t "$capture_table" -D "$@" 2>/dev/null || :
+    done
+    if [ -n "$capture_quic_chain" ]; then
+        iptables -t filter -F "$capture_quic_chain" 2>/dev/null
+        iptables -t filter -X "$capture_quic_chain" 2>/dev/null
+    fi
+    iptables -t nat -F "$capture_chain" 2>/dev/null
+    iptables -t nat -X "$capture_chain" 2>/dev/null
+    :
+)
+
 cleanup_tproxy() {
-    while iptables -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null; do :; done
-    iptables -t nat -F ZXPROXY 2>/dev/null
-    iptables -t nat -X ZXPROXY 2>/dev/null
-    while iptables -D FORWARD -i br0 -p udp -d 198.19.240.0/20 --dport 443 -j REJECT 2>/dev/null; do :; done
+    cleanup_capture_chain ZXPROXY '' 1
 }
 
 cleanup_mihomo_redirect() {
-    while iptables -t nat -D PREROUTING -i br0 -j ZXMIHOMO 2>/dev/null; do :; done
-    iptables -t nat -F ZXMIHOMO 2>/dev/null
-    iptables -t nat -X ZXMIHOMO 2>/dev/null
-    while iptables -D FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
+    cleanup_capture_chain ZXMIHOMO ZXMIHOMO_QUIC 0
+}
+
+capture_chain_enabled() {
+    iptables -t nat -S 2>/dev/null | LC_ALL=C awk -v chain="$1" '
+        $1 == "-A" && $2 == "PREROUTING" { for (i=3; i<NF; i++) if (($i == "-j" || $i == "-g") && $(i+1) == chain) found=1 }
+        END { exit !found }
+    '
 }
 
 cleanup_web_access() {
@@ -153,13 +247,17 @@ signal_app() {
 }
 
 watchdog_loop() {
+    if ! valid_capture_interface "$LAN_IF"; then
+        echo "Invalid LAN interface fallback" >&2
+        return 1
+    fi
     echo $$ > "$WD_PID"
     rm -f "$STOP_FLAG"
     while [ ! -f "$STOP_FLAG" ]; do
         mkdir -p "$LOG_DIR"
         "$0" _log_cleanup >/dev/null 2>&1 &
         CLEANER_PID=$!
-        "$BIN" --state "$STATE" --lan-if br0 \
+        "$BIN" --state "$STATE" --lan-if "$LAN_IF" \
             --web-listen 0.0.0.0:9090 \
             2>&1 | "$0" _log_writer
         kill "$CLEANER_PID" 2>/dev/null || :
@@ -241,12 +339,12 @@ case "$1" in
         else
             echo "Meridian: stopped"
         fi
-        if iptables -t nat -C PREROUTING -i br0 -j ZXPROXY 2>/dev/null; then
+        if capture_chain_enabled ZXPROXY; then
             echo "tproxy: ENABLED"
         else
             echo "tproxy: disabled"
         fi
-        if iptables -t nat -C PREROUTING -i br0 -j ZXMIHOMO 2>/dev/null; then
+        if capture_chain_enabled ZXMIHOMO; then
             echo "mihomo transparent: ENABLED"
         else
             echo "mihomo transparent: disabled"

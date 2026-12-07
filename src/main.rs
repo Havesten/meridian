@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lan_if = parse_arg(&args, "--lan-if", "br0");
     // Always ensure transparent proxy starts clean (OFF) on boot/restart
     sys::disable_tproxy(&lan_if);
-    sys::disable_mihomo_redirect(&lan_if);
+    sys::disable_all_mihomo_redirects();
 
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
