@@ -12,7 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const RELEASE_MARKER: &str = "Meridian release 1.1; update-format=1";
+// Keep update-format=1 so previously released web updaters can validate this
+// executable. The numeric release version is independent of the update format.
+pub const RELEASE_MARKER: &str = concat!(
+    "Meridian release ",
+    env!("CARGO_PKG_VERSION"),
+    "; update-format=1"
+);
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const CHUNK: usize = 192 * 1024;
 const TTL: u64 = 30 * 60;
@@ -1716,7 +1722,12 @@ mod tests {
         let p = d.join("program");
         let mut bytes = elf();
         fs::write(&p, &bytes).unwrap();
-        assert!(validate_binary(&p, bytes.len() as u64, &sha_bytes(&bytes)).is_ok());
+        let actual = validate_binary(&p, bytes.len() as u64, &sha_bytes(&bytes)).unwrap();
+        assert_eq!(actual, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            crate::project::numeric_version(&actual),
+            crate::project::numeric_version(crate::project::version())
+        );
         assert!(validate_binary(&p, bytes.len() as u64, &"0".repeat(64)).is_err());
         bytes[64] = 3;
         fs::write(&p, &bytes).unwrap();

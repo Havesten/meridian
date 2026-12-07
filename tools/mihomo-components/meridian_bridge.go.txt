@@ -1,0 +1,82 @@
+package socks
+
+import (
+ "errors"
+ "io"
+ "net"
+ "strconv"
+ "sync"
+ "time"
+ "github.com/metacubex/mihomo/adapter/inbound"
+ "github.com/metacubex/mihomo/common/pool"
+ "github.com/metacubex/mihomo/component/meridian"
+ C "github.com/metacubex/mihomo/constant"
+ "github.com/metacubex/mihomo/transport/socks5"
+)
+
+// Each authenticated UDP association owns a separate loopback socket, follows
+// the selected node, and terminates with its authenticated TCP control session.
+type MeridianBridge struct {
+ listener net.Listener
+ mu sync.Mutex
+ conns map[net.Conn]struct{}
+ done chan struct{}
+ closeOnce sync.Once
+ slots chan struct{}
+ secret string
+ tunnel C.Tunnel
+}
+func StartMeridianBridge(tunnel C.Tunnel) (*MeridianBridge,error) {
+ port,secret,err:=meridian.BridgeSettings(); if err!=nil { return nil,err }
+ listener,err:=net.Listen("tcp4",net.JoinHostPort("127.0.0.1",strconv.Itoa(port))); if err!=nil { return nil,err }
+ bridge:=&MeridianBridge{listener:listener,conns:map[net.Conn]struct{}{},done:make(chan struct{}),slots:make(chan struct{},1024),secret:secret,tunnel:tunnel}
+ meridian.BridgeReady.Store(true)
+ go bridge.accept(); return bridge,nil
+}
+func (b *MeridianBridge) accept() {
+ for {
+  conn,err:=b.listener.Accept(); if err!=nil { return }
+  select { case b.slots<-struct{}{}: default: conn.Close(); continue }
+  b.mu.Lock()
+  select { case <-b.done: b.mu.Unlock(); conn.Close(); <-b.slots; return; default: }
+  b.conns[conn]=struct{}{}; b.mu.Unlock()
+  go func(){ defer func(){ conn.Close(); b.mu.Lock(); delete(b.conns,conn); b.mu.Unlock(); <-b.slots }(); b.handle(conn) }()
+ }
+}
+func (b *MeridianBridge) Close() error {
+ var err error
+ b.closeOnce.Do(func(){
+  meridian.BridgeReady.Store(false)
+  b.mu.Lock(); close(b.done); err=b.listener.Close(); for conn:=range b.conns { conn.Close() }; b.mu.Unlock()
+ })
+ return err
+}
+func (b *MeridianBridge) handle(conn net.Conn) {
+ conn.SetDeadline(time.Now().Add(8*time.Second))
+ var udp *net.UDPConn
+ var selected string
+ target,command,user,err:=socks5.ServerHandshakeWithReply(conn,meridian.BridgeAuthenticator{Secret:b.secret},func(command socks5.Command,user string)(net.Addr,error){
+  if _,ok:=meridian.Lookup(user); !ok { return nil,errors.New("QUIC node is unavailable") }; selected=user
+  if command==socks5.CmdUDPAssociate {
+   var err error; udp,err=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)}); if err!=nil { return nil,err }; return udp.LocalAddr(),nil
+  }; return conn.LocalAddr(),nil
+ })
+ if udp!=nil { defer udp.Close() }
+ if err!=nil || selected=="" { return }; conn.SetDeadline(time.Time{})
+ additions:=[]inbound.Addition{inbound.WithInName("MERIDIAN-QUIC-BRIDGE"),inbound.WithInUser(user),inbound.WithSpecialProxy(meridian.SpecialPrefix+selected)}
+ if command==socks5.CmdUDPAssociate {
+  if udp==nil { return }
+  go func(){ io.Copy(io.Discard,conn); udp.Close() }()
+  var source *net.UDPAddr
+  for {
+   data:=pool.Get(65536); n,addr,err:=udp.ReadFromUDP(data); if err!=nil { pool.Put(data); return }
+   if !addr.IP.IsLoopback() { pool.Put(data); continue }
+   if source==nil { source=addr } else if source.Port!=addr.Port || !source.IP.Equal(addr.IP) { pool.Put(data); continue }
+   target,payload,err:=socks5.DecodeUDPPacket(data[:n]); if err!=nil { pool.Put(data); continue }
+   packet:=&packet{pc:udp,rAddr:addr,payload:payload,put:func(){pool.Put(data)}}
+   b.tunnel.HandleUDPPacket(inbound.NewPacket(target,packet,C.SOCKS5,additions...))
+  }
+ }
+ if command!=socks5.CmdConnect || target==nil { return }
+ b.tunnel.HandleTCPConn(inbound.NewSocket(target,conn,C.SOCKS5,additions...))
+}

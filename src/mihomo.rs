@@ -19,6 +19,8 @@ use tokio::task::JoinSet;
 mod ad_rules;
 #[path = "mihomo_control.rs"]
 mod control;
+#[path = "components.rs"]
+mod components;
 
 const DEFAULT_MIXED_PORT: u16 = 2335;
 const DEFAULT_REDIR_PORT: u16 = 12346;
@@ -240,6 +242,7 @@ pub struct MihomoStatus {
 }
 
 pub struct MihomoManager {
+    components: components::Components,
     pub(super) traffic: crate::traffic_runtime::TrafficMonitor,
     home: PathBuf,
     database_path: PathBuf,
@@ -329,6 +332,7 @@ impl MihomoManager {
         }
         let ad_block_writer = storage::AdBlockWriter::new(database_path.clone());
         Self {
+            components: components::Components::new(&database_path),
             traffic: crate::traffic_runtime::TrafficMonitor::new(
                 Path::new(&settings.data_dir).join("traffic-history.json"),
             ),
@@ -359,9 +363,12 @@ impl MihomoManager {
     pub fn settings_view(&self) -> Value {
         let settings = self.settings();
         let configured = !settings.proxy_password.is_empty();
+        let download_configured = !settings.download_proxy.is_empty();
         let mut view = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
         if let Some(object) = view.as_object_mut() {
             object.remove("proxy_password");
+            object.remove("download_proxy");
+            object.insert("download_proxy_configured".into(), json!(download_configured));
             object.insert("proxy_password_configured".into(), json!(configured));
         }
         view
@@ -386,7 +393,7 @@ impl MihomoManager {
         } else {
             &cache.rules
         };
-        let base = self.add_controller_config(render_config_with_quanx(settings, rules)?)?;
+        let base = self.component_render(self.add_controller_config(render_config_with_quanx(settings, rules)?)?)?;
         let mut config: Value =
             serde_json::from_slice(&base).map_err(|_| "生成 Mihomo 配置失败".to_string())?;
         config["log-level"] = json!(if ad_path.is_some() { "info" } else { "warning" });
@@ -564,7 +571,7 @@ impl MihomoManager {
             let candidate =
                 self.render_for_settings_with_ad_path(&settings, Some(&relative_path))?;
             write_private_atomic(&candidate_config, &candidate)?;
-            validate_with_binary_timeout(&settings, &candidate_config, Duration::from_secs(8)).await
+            self.validate_component_candidate(&settings, &candidate_config, Duration::from_secs(8)).await
         }
         .await;
         let _ = fs::remove_file(&candidate_config);
@@ -648,6 +655,11 @@ impl MihomoManager {
 
     pub async fn patch_settings(&self, mut patch: Map<String, Value>) -> Result<(), String> {
         let _transition = self.transition.lock().await;
+        let clear_download = match patch.remove("clear_download_proxy") {
+            None => false, Some(Value::Bool(clear)) => clear, _ => return Err("清除下载代理选项必须是布尔值".into()),
+        };
+        if clear_download { patch.insert("download_proxy".into(),json!("")); }
+        else if patch.get("download_proxy").is_some_and(|v|v.as_str()==Some("")) {patch.remove("download_proxy");}
         let clear_password = match patch.remove("clear_proxy_password") {
             None => false,
             Some(Value::Bool(clear)) => clear,
@@ -755,13 +767,15 @@ impl MihomoManager {
             return Ok(());
         }
         fs::create_dir_all(&self.home).map_err(|e| format!("create Mihomo directory: {}", e))?;
-        fs::create_dir_all(&next.data_dir)
-            .map_err(|e| format!("create Mihomo data directory: {}", e))?;
+        if !(old.enabled && !next.enabled) {
+            fs::create_dir_all(&next.data_dir)
+                .map_err(|e| format!("create Mihomo data directory: {}", e))?;
+        }
         let candidate_path = self.config_path.with_extension("yaml.new");
         write_private_atomic(&candidate_path, &candidate)?;
-        if Path::new(&next.binary_path).is_file() {
+        if !(old.enabled && !next.enabled) && Path::new(&next.binary_path).is_file() {
             if let Err(error) =
-                validate_with_binary_timeout(&next, &candidate_path, validation_timeout).await
+                self.validate_component_candidate(&next, &candidate_path, validation_timeout).await
             {
                 let _ = fs::remove_file(&candidate_path);
                 return Err(error);
@@ -835,6 +849,7 @@ impl MihomoManager {
             next.default_policy = "PROXY".into();
         }
         validate_settings(&next)?;
+        self.component_preflight_settings(&next)?;
         if next.lan_interface != old.lan_interface
             && !crate::sys::available_lan_interfaces().contains(&next.lan_interface)
         {
@@ -1121,7 +1136,7 @@ impl MihomoManager {
         }
     }
 
-    async fn start_process(&self) -> Result<(), String> {
+    async fn start_process_inner(&self) -> Result<(), String> {
         if self.is_running().await {
             return Ok(());
         }
@@ -1146,10 +1161,11 @@ impl MihomoManager {
             .map_err(|e| format!("create Mihomo data directory: {}", e))?;
         let config = self.render_for_settings(&settings)?;
         write_private_atomic(&self.config_path, &config)?;
-        validate_with_binary(&settings, &self.config_path).await?;
+        self.validate_component_candidate(&settings, &self.config_path, Duration::from_secs(90)).await?;
 
-        let mut child = Command::new(binary)
-            .arg("-d")
+        let mut command = Command::new(binary);
+        self.component_command_env(&mut command)?;
+        let mut child = command.arg("-d")
             .arg(&settings.data_dir)
             .arg("-f")
             .arg(&self.config_path)
@@ -1344,12 +1360,12 @@ impl MihomoManager {
             imported_rule_count: compiled.len(),
             skipped_rule_count: skipped_count,
         };
-        let candidate = self.add_controller_config(render_config_with_quanx(&next, &compiled)?)?;
+        let candidate = self.component_render(self.add_controller_config(render_config_with_quanx(&next, &compiled)?)?)?;
         fs::create_dir_all(&self.home).map_err(|e| format!("create Mihomo directory: {}", e))?;
         let candidate_path = self.config_path.with_extension("yaml.new");
         write_private_atomic(&candidate_path, &candidate)?;
         if Path::new(&next.binary_path).is_file() {
-            if let Err(error) = validate_with_binary(&next, &candidate_path).await {
+            if let Err(error) = self.validate_component_candidate(&next, &candidate_path, Duration::from_secs(90)).await {
                 let _ = fs::remove_file(&candidate_path);
                 *self.quanx_last_error.write().unwrap() = error.clone();
                 return Err(error);
@@ -1576,7 +1592,7 @@ impl MihomoManager {
         recovery_result(errors)
     }
 
-    async fn stop_process(&self) -> Result<(), String> {
+    async fn stop_process_inner(&self) -> Result<(), String> {
         self.invalidate_runtime_cache();
         crate::traffic_runtime::sample_before_stop(self).await;
         if let Err(error) = self.traffic.flush_async().await {
@@ -1674,6 +1690,7 @@ pub async fn run_supervisor(manager: std::sync::Arc<MihomoManager>) {
                     .as_secs(),
             )
             .await;
+        manager.supervise_components().await;
     }
 }
 
@@ -2192,19 +2209,29 @@ fn validate_policy(
 }
 
 fn validate_http_url(url: &str) -> Result<(), String> {
-    let valid_scheme = url.starts_with("https://") || url.starts_with("http://");
-    let has_host = url
-        .split_once("://")
-        .map(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
-        .unwrap_or(false);
-    if !valid_scheme || !has_host || url.bytes().any(|b| b.is_ascii_whitespace() || b == 0) {
+    let parsed = reqwest::Url::parse(url);
+    let authority = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || authority.is_empty()
+        || authority.starts_with('/')
+        || authority.starts_with('\\')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !parsed.as_ref().is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|host| !host.is_empty())
+        })
+    {
         return Err("订阅和规则地址必须是完整的 HTTP/HTTPS URL".into());
     }
     Ok(())
 }
 
 fn parse_hhmm(value: &str) -> Option<u32> {
-    if value.len() != 5 || value.as_bytes().get(2) != Some(&b':') {
+    if value.len() != 5
+        || value.as_bytes().get(2) != Some(&b':')
+        || !value.as_bytes()[..2].iter().all(u8::is_ascii_digit)
+        || !value.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let (hour, minute) = value.split_once(':')?;
@@ -2739,6 +2766,7 @@ mod reliability_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("settings_validation_audit_tests.rs");
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

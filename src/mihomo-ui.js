@@ -29,6 +29,7 @@ function showMihomoTab(name) {
   if(name==='traffic')loadTrafficStats(true);
   if(name==='ads'){loadAdRulesStatus();loadAdBlockRecords(true);}
   if(name==='about' && typeof loadProjectVersion==='function')loadProjectVersion();
+  if(name==='settings'&&typeof loadComponents==='function')loadComponents(true);
   renderActiveMihomoRuntime();
   loadMihomoRuntime();
 }
@@ -203,6 +204,8 @@ function updateMihomoOverview(status) {
 
 async function toggleMihomoRedirect() {
   if (mhBusy) return;
+  if(!mhLastStatus?.redirect_enabled&&typeof componentRequireBase==='function'&&!componentRequireBase())return;
+  if(!mhLastStatus?.redirect_enabled&&typeof componentRequireLanRedirect==='function'&&!componentRequireLanRedirect())return;
   mhBusy = true;
   const button = document.getElementById('mh-transparent-btn');
   button.disabled = true;
@@ -221,7 +224,7 @@ async function toggleMihomoRedirect() {
     await loadMihomoRuntime();
     toast(d.status.redirect_enabled ? 'LAN 接管已启用' : 'LAN 接管已关闭');
   } catch (error) { toast(error.message); }
-  finally { mhBusy = false; button.disabled = false; }
+  finally { mhBusy = false; button.disabled = false;if(typeof applyComponentAvailability==='function')applyComponentAvailability(); }
 }
 
 async function loadMihomoRuntime(showError=false, forceFull=false) {
@@ -325,16 +328,19 @@ function renderMihomoCandidates() {
   const nodes = new Map(mhRuntime.nodes.map(n => [n.name,n]));
   document.getElementById('mh-policy-candidates').innerHTML = members.slice(0,200).map(name => {
     const node = nodes.get(name);
-    const info = node ? node.node_type + ' · ' + (node.delay_ms ? node.delay_ms + ' ms' : node.alive === false ? '未通过测试' : '未测速')
-      : name === 'DIRECT' ? '直连' : name.startsWith('REJECT') ? '拒绝连接' : '策略组';
+    const unavailable=typeof componentNodeUnavailableReason==='function'?componentNodeUnavailableReason(node||name):'';
+    const info = unavailable || (node ? node.node_type + ' · ' + (node.delay_ms ? node.delay_ms + ' ms' : node.alive === false ? '未通过测试' : '未测速')
+      : name === 'DIRECT' ? '直连' : name.startsWith('REJECT') ? '拒绝连接' : '策略组');
     return '<button class="mh-candidate ' + (name === group.selected ? 'on' : '') + '" data-name="' + esc(name) + '" ' +
-      (group.group_type !== 'Selector' || mhBusy ? 'disabled' : '') + ' data-command="selectMihomoNode(this.dataset.name)"><strong>' +
+      (group.group_type !== 'Selector' || mhBusy || unavailable ? 'disabled' : '') + ' data-command="selectMihomoNode(this.dataset.name)"><strong>' +
       esc(name) + '</strong><span>' + esc(info) + '</span></button>';
   }).join('') + (members.length > 200 ? '<p class="muted mh-caption">显示前 200 项，可搜索其他节点。</p>' : '') || '<p class="muted">无匹配节点，请检查订阅或筛选条件。</p>';
 }
 
 async function selectMihomoNode(name) {
   if (mhBusy) return;
+  if(typeof componentRequireBase==='function'&&!componentRequireBase())return;
+  if(typeof componentNodeAvailable==='function'&&!componentNodeAvailable(name)){toast(componentNodeUnavailableReason(name));return;}
   mhBusy = true;
   renderMihomoCandidates();
   try {
@@ -348,10 +354,12 @@ async function selectMihomoNode(name) {
 function renderMihomoNodes() {
   const query = document.getElementById('mh-node-search').value.trim().toLowerCase();
   const nodes = mhRuntime.nodes.filter(n => (n.name + ' ' + n.node_type).toLowerCase().includes(query));
-  document.getElementById('mh-nodes').innerHTML = nodes.slice(0,300).map(n =>
+  document.getElementById('mh-nodes').innerHTML = nodes.slice(0,300).map(n => {
+    const unavailable=typeof componentNodeUnavailableReason==='function'?componentNodeUnavailableReason(n):'';
+    return (
     '<tr><td>' + esc(n.name) + '</td><td>' + esc(n.node_type) + '</td><td>' + esc(n.provider) + '</td><td>' +
-    (n.delay_ms ? n.delay_ms + ' ms' : n.alive === false ? '未通过' : '未测速') + '</td><td><button class="sec sm" data-name="' +
-    esc(n.name) + '" data-command="testMihomoNode(this)">测试</button></td></tr>'
+    (unavailable || (n.delay_ms ? n.delay_ms + ' ms' : n.alive === false ? '未通过' : '未测速')) + '</td><td><button class="sec sm" data-name="' +
+    esc(n.name) + '" '+(unavailable?'disabled ':'')+'data-command="testMihomoNode(this)">测试</button></td></tr>');}
   ).join('') || '<tr><td colspan="5" class="muted">暂无匹配节点。保存订阅后选择“立即更新”。</td></tr>';
   if (nodes.length > 300) document.getElementById('mh-nodes').innerHTML += '<tr><td colspan="5">共 ' + nodes.length + ' 项，显示前 300 项，可搜索其他节点。</td></tr>';
 }
@@ -364,6 +372,7 @@ async function mihomoControl(path, body) {
 }
 
 async function refreshMihomoProvider(button) {
+  if(typeof componentRequireBase==='function'&&!componentRequireBase())return;
   const name = button.dataset.name;
   button.disabled = true;
   button.textContent = '更新中…';
@@ -378,6 +387,8 @@ async function refreshMihomoProvider(button) {
 }
 
 async function testMihomoNode(button) {
+  if(typeof componentRequireBase==='function'&&!componentRequireBase())return;
+  if(typeof componentNodeAvailable==='function'&&!componentNodeAvailable(button.dataset.name)){toast(componentNodeUnavailableReason(button.dataset.name));return;}
   button.disabled = true;
   button.textContent = '测试中…';
   try {
@@ -389,7 +400,7 @@ async function testMihomoNode(button) {
     renderMihomoNodes();
     renderMihomoCandidates();
   } catch (error) { toast('测试未通过：' + error.message); }
-  finally { button.disabled = false; button.textContent = '测试'; }
+  finally { button.disabled = typeof componentNodeAvailable==='function'&&!componentNodeAvailable(button.dataset.name); button.textContent = '测试'; }
 }
 
 async function testMihomoGroup() {

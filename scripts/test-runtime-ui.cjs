@@ -115,6 +115,7 @@ const context = vm.createContext({
   openSecuritySettings() {},closeSecuritySettings() {},randomSecurityPath() {},saveSecuritySettings() {},
 });
 const root = path.resolve(__dirname,'..');
+vm.runInContext('let componentLoading=null,componentBusy=false,componentUncertain=false,componentReadFailed=false;',context);
 for (const file of ['mihomo-ui.js','dashboard.js']) {
   vm.runInContext(fs.readFileSync(path.join(root,'src',file),'utf8'), context, {filename:file});
 }
@@ -330,6 +331,31 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   assert.match(element('mh-quanx-status').textContent,/已关闭/);
   element('mh-quanx-active').checked=true;run('updateQuanxControls()');await run('saveMihomoSettings(true)');
   assert.equal(element('mh-quanx-enabled').disabled,false);
+  const proxyFixture=serdeOrdered({...settingsFixture,download_proxy:'',download_proxy_configured:true});
+  context.proxyFixture=proxyFixture;
+  run('renderMihomoSettings(proxyFixture)');
+  element('mh-default-policy').value=proxyFixture.default_policy;
+  assert.equal(element('mh-download-proxy').value,'','configured proxy secret must not be returned to the form');
+  assert.equal(element('mh-download-proxy').placeholder,'已配置，留空保留');
+  assert.equal(element('mh-clear-download-proxy-label').hidden,false);
+  const proxyBaseline=run('readMihomoSettings()');
+  assert.equal(Object.hasOwn(proxyBaseline,'download_proxy'),false,'blank proxy input must preserve the stored value');
+  assert.equal(Object.hasOwn(proxyBaseline,'download_proxy_configured'),false,'read-only proxy state must not be copied into writable settings');
+  proxyBaseline.download_proxy_configured=true;context.proxyBaseline=proxyBaseline;
+  assert.deepEqual(JSON.parse(JSON.stringify(run('mihomoSettingsPatch(readMihomoSettings(),proxyBaseline)'))),{},'an unrelated unchanged save must not clear or resend the proxy');
+  element('mh-mixed-port').value='2444';
+  assert.deepEqual(JSON.parse(JSON.stringify(run('mihomoSettingsPatch(readMihomoSettings(),proxyBaseline)'))),{mixed_port:2444},'saving another field must omit blank proxy and read-only configured state');
+  element('mh-mixed-port').value=String(settingsFixture.mixed_port);
+  element('mh-download-proxy').value='http://127.0.0.1:2335';
+  assert.deepEqual(JSON.parse(JSON.stringify(run('mihomoSettingsPatch(readMihomoSettings(),proxyBaseline)'))),{download_proxy:'http://127.0.0.1:2335'},'new proxy value must be submitted');
+  element('mh-clear-download-proxy').checked=true;
+  const clearProxyDraft=run('readMihomoSettings()');context.clearProxyDraft=clearProxyDraft;
+  assert.equal(Object.hasOwn(clearProxyDraft,'download_proxy'),false,'explicit clear must not submit a competing new value');
+  assert.equal(clearProxyDraft.clear_download_proxy,true);
+  assert.deepEqual(JSON.parse(JSON.stringify(run('mihomoSettingsPatch(clearProxyDraft,proxyBaseline)'))),{clear_download_proxy:true},'clearing requires the explicit clear flag');
+  run('renderMihomoSettings(settingsFixture); mhSavedSettings=structuredClone(settingsFixture)');
+  element('mh-default-policy').value=settingsFixture.default_policy;
+  console.log('PASS download proxy: configured value stays masked, blank preserves, other edits omit it, new value submits, explicit clear is isolated');
   console.log('PASS saving and QX: duplicate saves prevented, newer drafts retained, independent switch preserves configuration and disables import');
   lanSettingsResponse=null;
   assert.match(html,/<input id="mh-lan-interface"[^>]*list="mh-lan-interfaces"[^>]*maxlength="15"/);
@@ -471,4 +497,10 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   fetchHook=async url=>url==='/api/project/update/download'?response({ok:true,result_omitted:true,refresh_required:true}):url==='/api/project/update/status'?response({ok:true,supported:true,phase:'validated',candidate:downloadedCandidate}):undefined;requests.length=0;await run('downloadProjectUpdate()');assert.deepEqual(requests.map(r=>r.url),['/api/project/update/download','/api/project/update/status']);assert.equal(run('updateCandidate.id'),updateId);
   element('project-update-proxy').checked=false;run('projectProxyChanged()');fetchHook=null;await run('checkProjectUpdates()');fetchHook=async(url,options)=>url==='/api/project/update/download'?(assert.deepEqual(JSON.parse(options.body),{proxy:false}),response({ok:true,candidate:downloadedCandidate})):undefined;requests.length=0;await run('downloadProjectUpdate()');assert.equal(requests.length,1);fetchHook=null;
   console.log('PASS GitHub candidate download: proxy-only request payload, status gating, async operation recovery, no repeated writes, upload exclusion and manual install confirmation');
+
+  run('componentLoading=null;componentBusy=false;componentUncertain=false;componentReadFailed=false;pendingOperations.clear()');
+  for(const field of ['componentBusy','componentUncertain','componentReadFailed']){run(field+'=true');requests.length=0;assert.equal(await run('performMihomoSettingsSave(true)'),false);assert.equal(requests.length,0);assert.match(element('settings-save-state').textContent,/先获取组件状态/);run(field+'=false');}
+  run("pendingOperations.set('e'.repeat(32),{kind:'components'})");requests.length=0;assert.equal(await run('performMihomoSettingsSave(true)'),false);assert.equal(requests.length,0);run('pendingOperations.clear()');
+  let finishComponentRead;context.componentReadWait=new Promise(resolve=>finishComponentRead=resolve);run('componentLoading=componentReadWait;componentBusy=true');let saveFinished=false;const waitingSave=run('performMihomoSettingsSave(true)').then(value=>{saveFinished=true;return value;});await settle();assert.equal(saveFinished,false,'saving waits for the in-flight component snapshot');finishComponentRead();assert.equal(await waitingSave,false);run('componentLoading=null;componentBusy=false');
+  console.log('PASS component/configuration coordination: unresolved component mutations block settings writes and in-flight state reads finish before saving');
 })().catch(error => {console.error(error);process.exitCode=1;});

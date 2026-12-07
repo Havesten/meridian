@@ -26,7 +26,7 @@ const readHealth = new Map();
 const pendingOperations = new Map();
 const operationWaiters = new Map();
 const operationStorageKey = 'meridian.operations.v1';
-const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules','/api/project/update/download':'project-download'};
+const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules','/api/project/update/download':'project-download','/api/components/install':'components','/api/components/config':'components','/api/components/tun':'components'};
 const element = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSpeed = value => { if (!Number.isFinite(value)) return '—'; const n=Math.max(0,value);return n<1024?Math.round(n)+' B/s':n<1048576?(n/1024).toFixed(1)+' KB/s':(n/1048576).toFixed(2)+' MB/s'; };
@@ -64,6 +64,7 @@ function renderOperationState(){
   text.textContent=pendingOperations.size?(operationWaiters.size?'操作正在执行，请稍候。':'操作结果待确认，请查询进度，勿重复提交。'):operationNotice;
   button.hidden=!pendingOperations.size;button.disabled=operationWaiters.size>0||restoringOperations;
   updatePackageControls();
+  if(typeof renderComponentControls==='function')renderComponentControls();
 }
 function waitManagementOperation(id){
   if(operationWaiters.has(id))return operationWaiters.get(id);
@@ -93,6 +94,7 @@ async function resumeManagementOperations(){
         if(data.runtime)acceptMihomoRuntime(data.runtime);if(data.ad_rules)renderAdRulesState(data.ad_rules);
         if(data.providers&&kind==='rules')renderRuleProviders(data.providers,data.error);
         if(kind==='project-download')acceptDownloadedPackage(data);
+        if(kind==='components'&&typeof acceptComponentState==='function')acceptComponentState(data);
         operationNotice='操作已完成。';
       }catch(error){operationNotice=error.message;}
     }));
@@ -128,7 +130,7 @@ async function apiFetch(url,options={}){
 }
 async function refreshOperationResult(kind,data){
   if(!data.refresh_required)return data;
-  const url=kind==='project-download'?'/api/project/update/status':kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
+  const url=kind==='components'?'/api/components':kind==='project-download'?'/api/project/update/status':kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
   try{const response=await apiFetch(url),current=await response.json();if(!response.ok||current.ok===false)throw new Error();return {...data,...current,refresh_required:true,result_omitted:true};}
   catch(_){throw new Error('操作已完成，最新状态待确认。请获取状态，勿重复提交');}
 }
@@ -356,6 +358,7 @@ function renderMihomoStatus(status) {
   else if(lastMihomoStatusError&&error.textContent===lastMihomoStatusError){error.textContent='';error.title='';}
   lastMihomoStatusError=status.last_error||'';
   updateMihomoOverview(status);
+  if(typeof renderComponentControls==='function')renderComponentControls();
   renderMihomoLanInterfaces(status);
   const qxStatus = document.getElementById('mh-quanx-status');
   if (qxStatus && !quanxUpdating) {
@@ -401,6 +404,10 @@ function renderMihomoSettings(s) {
   document.getElementById('mh-quanx-active').checked = s.quanx_enabled !== false;
   document.getElementById('mh-quanx-hours').value = s.quanx_update_interval_hours || 24;
   document.getElementById('mh-download-proxy').value = s.download_proxy || '';
+  document.getElementById('mh-download-proxy').placeholder = s.download_proxy_configured?'已配置，留空保留':'http://127.0.0.1:2335';
+  element('mh-clear-download-proxy').checked = s.clear_download_proxy===true;
+  element('mh-clear-download-proxy-label').hidden = !s.download_proxy_configured;
+  document.getElementById('mh-download-proxy').disabled = s.clear_download_proxy===true;
   document.getElementById('mh-default-policy').innerHTML = policyHtml(s.default_policy || 'PROXY');
   document.getElementById('mh-daily-time').value = s.daily_restart_time || '04:00';
   document.getElementById('mh-geo-hours').value = s.geo_update_interval_hours || 24;
@@ -461,7 +468,10 @@ function readMihomoSettings() {
   s.quanx_config_url = document.getElementById('mh-quanx-url').value.trim();
   if(typeof mihomoSettings?.quanx_enabled === 'boolean'||!document.getElementById('mh-quanx-active').checked)s.quanx_enabled=document.getElementById('mh-quanx-active').checked;else delete s.quanx_enabled;
   s.quanx_update_interval_hours = Number(document.getElementById('mh-quanx-hours').value);
-  s.download_proxy = document.getElementById('mh-download-proxy').value.trim();
+  const downloadProxy=document.getElementById('mh-download-proxy').value.trim();
+  if(downloadProxy)s.download_proxy=downloadProxy;else delete s.download_proxy;
+  if(element('mh-clear-download-proxy').checked){s.clear_download_proxy=true;delete s.download_proxy;}else delete s.clear_download_proxy;
+  delete s.download_proxy_configured;
   s.default_policy = document.getElementById('mh-default-policy').value;
   s.daily_restart_time = document.getElementById('mh-daily-time').value;
   s.geo_update_interval_hours = Number(document.getElementById('mh-geo-hours').value);
@@ -507,10 +517,11 @@ function sameMihomoSettingValue(a, b) {
     key === otherKeys[index] && sameMihomoSettingValue(a[key], b[key]));
 }
 
-function mihomoSettingsPatch(current,base){return Object.fromEntries(Object.entries(current).filter(([key,value])=>key!=='imported_proxy_groups'&&!sameMihomoSettingValue(value,base?.[key])));}
+function mihomoSettingsPatch(current,base){return Object.fromEntries(Object.entries(current).filter(([key,value])=>!['imported_proxy_groups','download_proxy_configured'].includes(key)&&!sameMihomoSettingValue(value,base?.[key])));}
 function snapshotMihomoInputs(){
   const values=new Map();
   for(const input of document.querySelectorAll('[data-mh-pane] input[id], [data-mh-pane] textarea[id], [data-mh-pane] select[id]')){
+    if(input.closest('#components-panel'))continue;
     if(!['policies','subscriptions','dns','rules','settings','blocking'].includes(input.closest('[data-mh-pane]')?.dataset.mhPane))continue;
     values.set(input.id,{value:input.value,checked:input.checked,active:input===document.activeElement,start:input.selectionStart,end:input.selectionEnd});
   }
@@ -534,12 +545,16 @@ function saveMihomoSettings(silent=false) {
   const buttons=[...document.querySelectorAll('[data-command^="saveMihomoSettings("]')].map(button=>({button,disabled:button.disabled,text:button.textContent}));
   for(const {button}of buttons){button.disabled=true;button.setAttribute('aria-busy','true');button.textContent='保存中…';}
   const state=element('settings-save-state');if(state)state.textContent='正在保存配置…';
-  mihomoSavePromise=performMihomoSettingsSave(silent).finally(()=>{mihomoSavePromise=null;for(const {button,disabled,text}of buttons){button.disabled=disabled;button.textContent=text;button.removeAttribute('aria-busy');}});
+  mihomoSavePromise=performMihomoSettingsSave(silent).finally(()=>{mihomoSavePromise=null;for(const {button,disabled,text}of buttons){button.disabled=disabled;button.textContent=text;button.removeAttribute('aria-busy');}if(typeof renderComponentControls==='function')renderComponentControls();});
+  if(typeof renderComponentControls==='function')renderComponentControls();
   return mihomoSavePromise;
 }
 async function performMihomoSettingsSave(silent=false) {
-  if([...pendingOperations.values()].some(operation=>['settings','quanx','core'].includes(operation.kind))){const message='配置操作结果待确认，请查询进度。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
+  if(typeof componentLoading!=='undefined'&&componentLoading)await componentLoading;
+  if(typeof componentBusy!=='undefined'&&(componentBusy||componentUncertain||componentReadFailed)){const message='组件操作或状态待确认，请先获取组件状态。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
+  if([...pendingOperations.values()].some(operation=>['settings','quanx','core','components'].includes(operation.kind))){const message='配置操作结果待确认，请查询进度。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
   const settings = readMihomoSettings();
+  if(settings.redirect_enabled&&typeof componentRequireLanRedirect==='function'&&!componentRequireLanRedirect()){const message=componentLanConflictReason();element('mihomo-error').textContent=message;element('settings-save-state').textContent='配置尚未保存。';return false;}
   if (settings.lan_interface !== undefined && !validMihomoLanInterface(settings.lan_interface)) {
     const message = '请填写有效的 LAN 接管接口（1–15 位字母、数字、下划线、连字符或点，且以字母、数字或下划线开头，不能为 lo）';
     document.getElementById('mihomo-error').textContent = message;
@@ -596,6 +611,8 @@ async function updateQuanxRules() {
 }
 
 async function mihomoAction(action) {
+  if(typeof componentState!=='undefined'&&componentState?.managed&&['start','stop'].includes(action)){toast('组件模式下请在基础代理组卡片中控制运行状态。');return;}
+  if(['start','restart'].includes(action)&&typeof componentRequireBase==='function'&&!componentRequireBase())return;
   if ((action === 'start' || action === 'restart') && !await saveMihomoSettings(true)) return;
   const r = await apiFetch('/api/mihomo/action', {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({action})
@@ -777,6 +794,7 @@ async function submitAccess(payload,captcha){
 
 // Only fixed, named actions are dispatched. Attribute contents are never evaluated as code.
 const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate};
+if(typeof componentActions==='object')Object.assign(actions,componentActions);
 function dispatchCommand(target){
   const match=/^([A-Za-z][A-Za-z0-9]*)\((.*)\)$/.exec(target.dataset.command||'');if(!match||!Object.prototype.hasOwnProperty.call(actions,match[1]))return;
   const parts=match[2].trim()?match[2].split(/,\s*/):[];const args=[];
@@ -785,7 +803,7 @@ function dispatchCommand(target){
 }
 document.addEventListener('click',event=>{const target=event.target.closest('[data-command]');if(target&&!target.disabled)dispatchCommand(target);});
 document.addEventListener('input',event=>{if(event.target.dataset.input==='renderMihomoCandidates')renderMihomoCandidates();if(event.target.dataset.input==='renderMihomoNodes')renderMihomoNodes();if(event.target.id==='blocking-search')renderBlockingEntries();if(event.target.id==='mh-binary'){const unset=!event.target.value.trim();element('mh-binary-repository').hidden=!unset;element('mh-binary-help').hidden=!unset;}});
-document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='package-update-file')packageFileChanged();if(event.target.id==='project-update-proxy')projectProxyChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);});
+document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='mh-clear-download-proxy')element('mh-download-proxy').disabled=event.target.checked;if(event.target.id==='package-update-file')packageFileChanged();if(event.target.id==='project-update-proxy')projectProxyChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePwModal();closeSecuritySettings();toggleSidebar(false);}if(event.key==='Enter'&&event.target.id==='pw-new2')submitChangePw();});
 element('access-form').addEventListener('submit',requestAccessSave);
 element('proxy-auth-form').addEventListener('submit',saveProxyAuth);
@@ -794,6 +812,6 @@ element('rule-inspect-form').addEventListener('submit',event=>{event.preventDefa
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh(true);loadMihomoRuntime(true);if(pendingOperations.size&&!operationWaiters.size)resumeManagementOperations();}});
 window.addEventListener('pagehide',()=>{if(pendingCaptchaResult){pendingCaptchaResult.reject(new Error('页面已离开'));pendingCaptchaResult=null;}for(const id of ['access-password','proxy-auth-password','sec-current_password','sec-captcha_key','sec-private_key_pem','pw-old','pw-new','pw-new2'])element(id).value='';});
 (async()=>{
-  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
+  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(mhCurrentTab==='settings'&&typeof loadComponents==='function')loadComponents();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
 })();
 

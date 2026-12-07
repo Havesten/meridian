@@ -1,0 +1,17 @@
+package sing_tun
+
+import (
+ "fmt"
+ "github.com/metacubex/mihomo/adapter/inbound"
+ C "github.com/metacubex/mihomo/constant"
+ LC "github.com/metacubex/mihomo/listener/config"
+)
+
+type Listener struct {}
+func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener,error) {
+ return nil,fmt.Errorf("TUN 组件未包含在此核心中，请下载并启用 TUN 组件")
+}
+func (*Listener) Close() error { return nil }
+func (*Listener) Config() LC.Tun { return LC.Tun{} }
+func (*Listener) Address() string { return "" }
+func (*Listener) OnReload() {}

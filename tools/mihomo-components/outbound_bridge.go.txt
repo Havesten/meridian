@@ -1,0 +1,31 @@
+package outbound
+
+import (
+ "context"
+ "fmt"
+ "github.com/metacubex/mihomo/component/meridian"
+ C "github.com/metacubex/mihomo/constant"
+)
+
+type meridianUnavailableQUIC struct { *Base }
+func (m *meridianUnavailableQUIC) DialContext(context.Context, *C.Metadata) (C.Conn,error) {
+ return nil,fmt.Errorf("QUIC 组件未启用，请先下载并启用 QUIC 组件")
+}
+func (m *meridianUnavailableQUIC) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn,error) {
+ return nil,fmt.Errorf("QUIC 组件未启用，请先下载并启用 QUIC 组件")
+}
+func NewMeridianQUIC(name, provider, kind string, basic BasicOption) (ProxyAdapter, error) {
+ if name=="" { return nil, fmt.Errorf("QUIC 节点名称无效") }
+ tp:=C.Tuic; if kind=="hysteria2" { tp=C.Hysteria2 }
+ port, secret, err := meridian.BridgeSettings()
+ if err != nil {
+  // Keep subscription names, types and policy groups valid while the optional
+  // process is disabled. UDP support must stay true to fail closed at this
+  // adapter instead of letting rule selection skip to a later DIRECT rule.
+  return &meridianUnavailableQUIC{NewBase(BaseOption{Name:name,ProviderName:provider,Type:tp,UDP:true})},nil
+ }
+ proxy, err := NewSocks5(Socks5Option{BasicOption:basic, Name:name, Server:"127.0.0.1", Port:port,
+  UserName:meridian.Identity(provider,name), Password:secret, UDP:true})
+ if err!=nil { return nil,err }; proxy.tp=tp
+ return proxy,nil
+}

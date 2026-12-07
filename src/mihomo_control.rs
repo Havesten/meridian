@@ -890,6 +890,7 @@ impl MihomoManager {
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<MihomoRuntime, String> {
         let _transition = self.transition.lock().await;
         let runtime = self.runtime_unlocked().await?;
+        self.component_check_node(&runtime,node).await?;
         let target = runtime
             .groups
             .iter()
@@ -933,6 +934,7 @@ impl MihomoManager {
         {
             return Err("找不到已保存的订阅".into());
         }
+        self.component_refresh_quic_provider(name).await?;
         self.invalidate_runtime_cache();
         let result = self
             .controller_request(
@@ -954,6 +956,7 @@ impl MihomoManager {
 
     async fn test_proxy_with_url(&self, name: &str, url: &str) -> Result<u64, String> {
         let runtime = self.runtime().await?;
+        self.component_check_node(&runtime,name).await?;
         let path = if let Some(node) = runtime.nodes.iter().find(|node| node.name == name) {
             vec![
                 "providers",

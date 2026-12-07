@@ -181,7 +181,7 @@ fn old_candidate(fixture: &Fixture, owner: &str) -> Upload {
 fn format_one_markers_accept_future_versions_and_legacy_rollback() {
     let fixture = Fixture::new();
     let file = fixture.dir.join("marker.bin");
-    for version in ["1.0", "1.1", "2.30.4"] {
+    for version in ["1.0", "1.1", "1.2", "1.2.0", "2.30.4"] {
         let bytes = elf_version(version);
         fs::write(&file, &bytes).unwrap();
         assert_eq!(

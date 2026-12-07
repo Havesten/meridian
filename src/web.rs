@@ -35,6 +35,7 @@ fn cookie_name(secure: bool) -> &'static str {
 #[cfg(test)]
 mod security_tests {
     include!("maintenance_http_tests.rs");
+    include!("components_http_tests.rs");
     use super::*;
     use crate::fakeip::{DomainRules, FakeIpPool};
     use std::{net::Ipv4Addr, path::PathBuf};
@@ -339,7 +340,7 @@ mod security_tests {
         assert!(version.starts_with("HTTP/1.1 200"));
         let metadata: serde_json::Value =
             serde_json::from_str(version.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(metadata["version"], "1.1");
+        assert_eq!(metadata["version"], crate::project::version());
         assert_eq!(metadata["repository_url"], crate::project::REPOSITORY_URL);
         let settings = f
             .request("GET", &f.path("/api/security/settings"), "", &header, true)
@@ -901,6 +902,9 @@ async fn mihomo_operation(
 ) -> management_operations::Outcome {
     let result: Result<serde_json::Value, String> = async {
         match path.as_str() {
+            "/api/components/install" | "/api/components/config" | "/api/components/tun" => {
+                mihomo.component_request(&path, &body).await
+            }
             "/api/mihomo/settings/patch" | "/api/mihomo/settings" => {
                 let patch = serde_json::from_slice(&body).map_err(|_| "Mihomo 设置格式无效")?;
                 mihomo.patch_settings(patch).await?;
@@ -1565,6 +1569,9 @@ async fn handle_http(
         && matches!(
             path,
             "/api/mihomo/settings/patch"
+                | "/api/components/install"
+                | "/api/components/config"
+                | "/api/components/tun"
                 | "/api/mihomo/settings"
                 | "/api/mihomo/action"
                 | "/api/mihomo/quanx/update"
@@ -1599,6 +1606,29 @@ async fn handle_http(
     }
 
     match (method, path) {
+        ("GET", "/api/components") => {
+            terminal_json(&mut stream, Ok(mihomo.component_snapshot().await)).await
+        }
+        ("GET", "/api/components/directories") => {
+            let manager=mihomo.clone();
+            let value=tokio::task::spawn_blocking(move ||manager.component_directories()).await;
+            terminal_json(&mut stream, value.map_err(|_|(500,"无法读取存储目录".into()))).await
+        }
+        ("POST", "/api/components/directory/check") => {
+            #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Check {path:String}
+            let request=serde_json::from_slice::<Check>(body);
+            let result=match request {
+                Ok(request) if request.path.len()<=4096 => {
+                    tokio::task::spawn_blocking(move ||MihomoManager::component_directory_check(&request.path)).await
+                        .map_err(|_|(500,"目录检查失败".into()))
+                },
+                _=>Err((400,"目录参数无效".into())),
+            };
+            match result {
+                Ok(value) if value["ok"]==false => operation_json(&mut stream,(400,value)).await,
+                result=>terminal_json(&mut stream,result).await,
+            }
+        }
         ("GET", "/api/mihomo/operations") => {
             let id = raw_path.split_once('?').and_then(|(_, query)| query.strip_prefix("id="))
                 .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1776,9 +1806,11 @@ async fn handle_http(
             )
             .await
         }
-        ("GET", "/mihomo-ui.js") | ("GET", "/security-ui.js") => {
+        ("GET", "/mihomo-ui.js") | ("GET", "/security-ui.js") | ("GET", "/components-ui.js") => {
             let script = if path == "/mihomo-ui.js" {
                 include_str!("mihomo-ui.js")
+            } else if path == "/components-ui.js" {
+                include_str!("components-ui.js")
             } else {
                 include_str!("security-ui.js")
             };

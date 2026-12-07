@@ -1,0 +1,20 @@
+package config
+
+import (
+ "fmt"
+ "github.com/metacubex/mihomo/component/meridian"
+)
+
+func validateMeridianComponent(raw *RawConfig) error {
+ if raw.ShadowSocksConfig!="" || raw.VmessConfig!="" || raw.TuicServer.Enable {
+  return fmt.Errorf("Meridian 组件不提供代理服务端协议入口")
+ }
+ if raw.Tun.Enable && meridian.ID!="tun" { return fmt.Errorf("当前核心不包含 TUN，请先下载并启用 TUN 组件") }
+ if meridian.ID=="quic" {
+  if _,_,err:=meridian.BridgeSettings(); err!=nil { return err }
+  proxies:=raw.Proxy[:0]
+  for _,mapping:=range raw.Proxy { if meridian.IncludeProviderProxy(mapping) { proxies=append(proxies,mapping) } }
+  raw.Proxy=proxies
+ }
+ return nil
+}

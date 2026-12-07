@@ -1,0 +1,32 @@
+package tunnel
+
+import (
+ "sync"
+ "github.com/metacubex/mihomo/component/meridian"
+ C "github.com/metacubex/mihomo/constant"
+ P "github.com/metacubex/mihomo/constant/provider"
+)
+
+type meridianProviderIndex struct { provider P.ProxyProvider; version uint32; nodes map[string]C.Proxy }
+var meridianIndexMu sync.Mutex
+var meridianIndexes = map[string]meridianProviderIndex{}
+
+func init() { meridian.SetLookup(lookupMeridianProxy) }
+func lookupMeridianProxy(id string) (C.Proxy,bool) {
+ configMux.RLock(); defer configMux.RUnlock()
+ for _,proxy:=range proxies {
+  if (proxy.Type()==C.Hysteria2 || proxy.Type()==C.Tuic) && meridian.Identity("",proxy.Name())==id { return proxy,true }
+ }
+ meridianIndexMu.Lock(); defer meridianIndexMu.Unlock()
+ for name:=range meridianIndexes { if _,exists:=providers[name]; !exists { delete(meridianIndexes,name) } }
+ for name,provider:=range providers {
+  version:=provider.Version(); index,exists:=meridianIndexes[name]
+  if !exists || index.provider!=provider || index.version!=version {
+   nodes:=map[string]C.Proxy{}
+   for _,proxy:=range provider.Proxies() { if proxy.Type()==C.Hysteria2 || proxy.Type()==C.Tuic { nodes[meridian.Identity(name,proxy.Name())]=proxy } }
+   index=meridianProviderIndex{provider,version,nodes}; meridianIndexes[name]=index
+  }
+  if proxy,exists:=index.nodes[id]; exists { return proxy,true }
+ }
+ return nil,false
+}

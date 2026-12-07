@@ -39,6 +39,9 @@ fn parse_arg(args: &[String], flag: &str, default: &str) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(result) = mihomo::MihomoManager::maybe_component_maintenance(&args) {
+        return result.map_err(|error| std::io::Error::other(error).into());
+    }
     if let Some(result) = project_update::maybe_worker(&args) {
         return result.map_err(|error| std::io::Error::other(error).into());
     }
@@ -143,6 +146,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     rt.block_on(async move {
+        if let Err(error) = mihomo.component_boot().await {
+            mihomo.component_abort_boot(error.clone());
+            eprintln!("[components] startup configuration unavailable: {error}");
+        }
         if let Err(e) = mihomo.start_if_enabled().await {
             eprintln!("[mihomo] startup failed: {}", e);
         }

@@ -1,0 +1,57 @@
+package meridian
+
+import (
+ "crypto/sha256"
+ "crypto/subtle"
+ "encoding/hex"
+ "fmt"
+ "os"
+ "strconv"
+ "strings"
+ "sync"
+ "sync/atomic"
+ C "github.com/metacubex/mihomo/constant"
+)
+
+const ID = "@ROLE@"
+const InfoJSON = @INFO_JSON@
+const SpecialPrefix = "__meridian_quic__:~"
+var BridgeReady atomic.Bool
+var ComponentReady atomic.Bool
+var lookupMu sync.RWMutex
+var lookupProxy func(string) (C.Proxy, bool)
+
+func Identity(provider, name string) string {
+ digest := sha256.Sum256([]byte(provider + "\x00" + name))
+ return hex.EncodeToString(digest[:])
+}
+func BridgeSettings() (int, string, error) {
+ port, err := strconv.Atoi(os.Getenv("MERIDIAN_QUIC_BRIDGE_PORT"))
+ secret := os.Getenv("MERIDIAN_QUIC_BRIDGE_SECRET")
+ raw, decodeErr := hex.DecodeString(secret)
+ if err != nil || port < 1024 || port > 65535 || decodeErr != nil || len(raw) != 32 {
+  return 0, "", fmt.Errorf("QUIC 组件未启用或桥接配置无效，请先下载并启用 QUIC 组件")
+ }
+ return port, secret, nil
+}
+func SetLookup(lookup func(string) (C.Proxy, bool)) { lookupMu.Lock(); lookupProxy=lookup; lookupMu.Unlock() }
+func Lookup(id string) (C.Proxy, bool) {
+ lookupMu.RLock(); lookup:=lookupProxy; lookupMu.RUnlock()
+ if ID != "quic" || lookup==nil { return nil, false }; return lookup(id)
+}
+func LookupSpecial(name string) (C.Proxy, bool) {
+ if !strings.HasPrefix(name, SpecialPrefix) { return nil, false }; return Lookup(strings.TrimPrefix(name, SpecialPrefix))
+}
+type BridgeAuthenticator struct { Secret string }
+func (a BridgeAuthenticator) Verify(user, pass string) bool {
+ if len(user)!=64 || subtle.ConstantTimeCompare([]byte(a.Secret), []byte(pass))!=1 { return false }
+ _, ok:=Lookup(user); return ok
+}
+func (a BridgeAuthenticator) Users() []string { return nil }
+func IncludeProviderProxy(mapping map[string]any) bool {
+ if ID != "quic" { return true }; kind,_:=mapping["type"].(string); return kind=="hysteria2" || kind=="tuic"
+}
+func ValidateBaseProxy(mapping map[string]any) error {
+ // Shared TLS/XHTTP/DNS code is intentionally retained and documented.
+ return nil
+}
