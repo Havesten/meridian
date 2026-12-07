@@ -74,7 +74,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 
 /* The terminal canvas remains dark in either interface theme. */
 :root { --scrollbar-thumb: #78899f; --scrollbar-thumb-hover: #5f7694; --scrollbar-thumb-active: #4c6484; }
-[data-theme=dark], .xterm .xterm-viewport { --scrollbar-thumb: #6c809b; --scrollbar-thumb-hover: #91a4bd; --scrollbar-thumb-active: #bcc9d9; }
+[data-theme=dark], .xterm { --scrollbar-thumb: #6c809b; --scrollbar-thumb-hover: #91a4bd; --scrollbar-thumb-active: #bcc9d9; }
 @supports not selector(::-webkit-scrollbar) {
   * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; }
 }
@@ -84,10 +84,16 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 ::-webkit-scrollbar-thumb:hover { border-width: 2px; background-color: var(--scrollbar-thumb-hover); }
 ::-webkit-scrollbar-thumb:active { background-color: var(--scrollbar-thumb-active); }
 ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+/* xterm draws its own scrollbar; retain its measured drag geometry. */
+#terminal .xterm .xterm-scrollable-element > .scrollbar > .slider { box-sizing: border-box; border: 5px solid transparent; border-radius: 999px; background: var(--scrollbar-thumb); background-clip: padding-box; }
+#terminal .xterm .xterm-scrollable-element > .scrollbar > .slider:hover { border-width: 4px; background-color: var(--scrollbar-thumb-hover); }
+#terminal .xterm .xterm-scrollable-element > .scrollbar > .slider.active { background-color: var(--scrollbar-thumb-active); }
 @media (forced-colors: active) {
   * { scrollbar-width: auto; scrollbar-color: auto; }
   ::-webkit-scrollbar { background: Canvas; }
   ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: Canvas; }
   ::-webkit-scrollbar-thumb { border-width: 2px; background-color: ButtonText; }
   ::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active { background-color: Highlight; }
+  #terminal .xterm .xterm-scrollable-element > .scrollbar > .slider { border-width: 4px; background-color: ButtonText; }
+  #terminal .xterm .xterm-scrollable-element > .scrollbar > .slider:hover, #terminal .xterm .xterm-scrollable-element > .scrollbar > .slider.active { background-color: Highlight; }
 }
