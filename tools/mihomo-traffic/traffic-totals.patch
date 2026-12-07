@@ -1,0 +1,313 @@
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+index d6942ba030f09fa3ed16dda20200cd3dc1acc89c..1c6e9ffc986964c744a5942d1fd3c2f665fc1c90 100644
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -227,8 +227,11 @@ type conn struct {
+ 	chain       C.Chain
+ 	pdChain     C.Chain
+ 	adapterAddr string
++	trafficType C.AdapterType
+ }
+ 
++func (c *conn) TrafficType() C.AdapterType { return c.trafficType }
++
+ func (c *conn) RemoteDestination() string {
+ 	if remoteAddr := c.RemoteAddr(); remoteAddr != nil {
+ 		m := C.Metadata{}
+@@ -290,7 +293,7 @@ func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
+ 	default:
+ 		c = N.NewDeadlineConn(c) // most conn from outbound can't handle readDeadline correctly
+ 	}
+-	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr()}
++	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr(), a.Type()}
+ 	cc.AppendToChains(a)
+ 	return cc
+ }
+@@ -303,8 +306,11 @@ type packetConn struct {
+ 	connID      string
+ 	adapterAddr string
+ 	resolveUDP  func(ctx context.Context, metadata *C.Metadata) error
++	trafficType C.AdapterType
+ }
+ 
++func (c *packetConn) TrafficType() C.AdapterType { return c.trafficType }
++
+ func (c *packetConn) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	return c.resolveUDP(ctx, metadata)
+ }
+@@ -361,7 +367,7 @@ func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
+ 	default:
+ 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
+ 	}
+-	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP}
++	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP, a.Type()}
+ 	cpc.AppendToChains(a)
+ 	return cpc
+ }
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 9b0b70ce4948bded42b902b471039b9c643ff522..026d5e02e2f66a7b37d000af2253055803b6471f 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -69,6 +69,8 @@ var ErrNotSupport = errors.New("no support")
+ 
+ type Connection interface {
+ 	Chains() Chain
++	// TrafficType is the final outbound adapter type, independent of user-supplied names.
++	TrafficType() AdapterType
+ 	ProviderChains() Chain
+ 	AppendToChains(adapter ProxyAdapter)
+ 	RemoteDestination() string
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index c69746dbcbac1d8fb1cc7f22e7bd538a3e62385c..c97319de83f25fc6dd30f3b7d8b8626e41194b99 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -7,34 +7,43 @@ import (
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	"github.com/metacubex/mihomo/common/xsync"
+ 	"github.com/metacubex/mihomo/component/memory"
++	C "github.com/metacubex/mihomo/constant"
+ )
+ 
+ var DefaultManager *Manager
+ 
+ func init() {
+ 	DefaultManager = &Manager{
+-		uploadTemp:    atomic.NewInt64(0),
+-		downloadTemp:  atomic.NewInt64(0),
+-		uploadBlip:    atomic.NewInt64(0),
+-		downloadBlip:  atomic.NewInt64(0),
+-		uploadTotal:   atomic.NewInt64(0),
+-		downloadTotal: atomic.NewInt64(0),
+-		pid:           int32(os.Getpid()),
++		uploadTemp:          atomic.NewInt64(0),
++		downloadTemp:        atomic.NewInt64(0),
++		uploadBlip:          atomic.NewInt64(0),
++		downloadBlip:        atomic.NewInt64(0),
++		uploadTotal:         atomic.NewInt64(0),
++		downloadTotal:       atomic.NewInt64(0),
++		proxyUploadTotal:    atomic.NewInt64(0),
++		proxyDownloadTotal:  atomic.NewInt64(0),
++		directUploadTotal:   atomic.NewInt64(0),
++		directDownloadTotal: atomic.NewInt64(0),
++		pid:                 int32(os.Getpid()),
+ 	}
+ 
+ 	go DefaultManager.handle()
+ }
+ 
+ type Manager struct {
+-	connections   xsync.Map[string, Tracker]
+-	uploadTemp    atomic.Int64
+-	downloadTemp  atomic.Int64
+-	uploadBlip    atomic.Int64
+-	downloadBlip  atomic.Int64
+-	uploadTotal   atomic.Int64
+-	downloadTotal atomic.Int64
+-	pid           int32
+-	memory        uint64
++	connections         xsync.Map[string, Tracker]
++	uploadTemp          atomic.Int64
++	downloadTemp        atomic.Int64
++	uploadBlip          atomic.Int64
++	downloadBlip        atomic.Int64
++	uploadTotal         atomic.Int64
++	downloadTotal       atomic.Int64
++	proxyUploadTotal    atomic.Int64
++	proxyDownloadTotal  atomic.Int64
++	directUploadTotal   atomic.Int64
++	directDownloadTotal atomic.Int64
++	pid                 int32
++	memory              uint64
+ }
+ 
+ func (m *Manager) Join(c Tracker) {
+@@ -68,6 +77,31 @@ func (m *Manager) PushDownloaded(size int64) {
+ 	m.downloadTotal.Add(size)
+ }
+ 
++// Classified counters share the original tracker accounting points. They survive
++// connection closure and cannot be confused by node or policy group names.
++func (m *Manager) PushUploadedByType(size int64, adapterType C.AdapterType) {
++	m.PushUploaded(size)
++	switch adapterType {
++	case C.Direct, C.Compatible:
++		m.directUploadTotal.Add(size)
++	case C.Reject, C.RejectDrop, C.Pass, C.PassRule, C.Rematch, C.Dns:
++		// Rejection and internal handlers are not successful proxy traffic.
++	default:
++		m.proxyUploadTotal.Add(size)
++	}
++}
++
++func (m *Manager) PushDownloadedByType(size int64, adapterType C.AdapterType) {
++	m.PushDownloaded(size)
++	switch adapterType {
++	case C.Direct, C.Compatible:
++		m.directDownloadTotal.Add(size)
++	case C.Reject, C.RejectDrop, C.Pass, C.PassRule, C.Rematch, C.Dns:
++	default:
++		m.proxyDownloadTotal.Add(size)
++	}
++}
++
+ func (m *Manager) Now() (up int64, down int64) {
+ 	return m.uploadBlip.Load(), m.downloadBlip.Load()
+ }
+@@ -88,10 +122,14 @@ func (m *Manager) Snapshot() *Snapshot {
+ 		return true
+ 	})
+ 	return &Snapshot{
+-		UploadTotal:   m.uploadTotal.Load(),
+-		DownloadTotal: m.downloadTotal.Load(),
+-		Connections:   connections,
+-		Memory:        m.memory,
++		UploadTotal:         m.uploadTotal.Load(),
++		DownloadTotal:       m.downloadTotal.Load(),
++		ProxyUploadTotal:    m.proxyUploadTotal.Load(),
++		ProxyDownloadTotal:  m.proxyDownloadTotal.Load(),
++		DirectUploadTotal:   m.directUploadTotal.Load(),
++		DirectDownloadTotal: m.directDownloadTotal.Load(),
++		Connections:         connections,
++		Memory:              m.memory,
+ 	}
+ }
+ 
+@@ -110,6 +148,10 @@ func (m *Manager) ResetStatistic() {
+ 	m.downloadTemp.Store(0)
+ 	m.downloadBlip.Store(0)
+ 	m.downloadTotal.Store(0)
++	m.proxyUploadTotal.Store(0)
++	m.proxyDownloadTotal.Store(0)
++	m.directUploadTotal.Store(0)
++	m.directDownloadTotal.Store(0)
+ }
+ 
+ func (m *Manager) handle() {
+@@ -122,8 +164,12 @@ func (m *Manager) handle() {
+ }
+ 
+ type Snapshot struct {
+-	DownloadTotal int64          `json:"downloadTotal"`
+-	UploadTotal   int64          `json:"uploadTotal"`
+-	Connections   []*TrackerInfo `json:"connections"`
+-	Memory        uint64         `json:"memory"`
++	ProxyUploadTotal    int64          `json:"proxyUploadTotal"`
++	ProxyDownloadTotal  int64          `json:"proxyDownloadTotal"`
++	DirectUploadTotal   int64          `json:"directUploadTotal"`
++	DirectDownloadTotal int64          `json:"directDownloadTotal"`
++	DownloadTotal       int64          `json:"downloadTotal"`
++	UploadTotal         int64          `json:"uploadTotal"`
++	Connections         []*TrackerInfo `json:"connections"`
++	Memory              uint64         `json:"memory"`
+ }
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 2fbb1cf9e350605e47c2ebf478ac6ab0f4ebf472..b132629678b591a576f4523e8cee4a514615d126 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -53,7 +53,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
+ 	n, err := tt.Conn.Read(b)
+ 	download := int64(n)
+ 	if tt.pushToManager {
+-		tt.manager.PushDownloaded(download)
++		tt.manager.PushDownloadedByType(download, tt.Conn.TrafficType())
+ 	}
+ 	tt.DownloadTotal.Add(download)
+ 	return n, err
+@@ -63,7 +63,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+ 	err = tt.Conn.ReadBuffer(buffer)
+ 	download := int64(buffer.Len())
+ 	if tt.pushToManager {
+-		tt.manager.PushDownloaded(download)
++		tt.manager.PushDownloadedByType(download, tt.Conn.TrafficType())
+ 	}
+ 	tt.DownloadTotal.Add(download)
+ 	return
+@@ -72,7 +72,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
+ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
+ 	return tt.Conn, []N.CountFunc{func(download int64) {
+ 		if tt.pushToManager {
+-			tt.manager.PushDownloaded(download)
++			tt.manager.PushDownloadedByType(download, tt.Conn.TrafficType())
+ 		}
+ 		tt.DownloadTotal.Add(download)
+ 	}}
+@@ -82,7 +82,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
+ 	n, err := tt.Conn.Write(b)
+ 	upload := int64(n)
+ 	if tt.pushToManager {
+-		tt.manager.PushUploaded(upload)
++		tt.manager.PushUploadedByType(upload, tt.Conn.TrafficType())
+ 	}
+ 	tt.UploadTotal.Add(upload)
+ 	return n, err
+@@ -92,7 +92,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+ 	upload := int64(buffer.Len())
+ 	err = tt.Conn.WriteBuffer(buffer)
+ 	if tt.pushToManager {
+-		tt.manager.PushUploaded(upload)
++		tt.manager.PushUploadedByType(upload, tt.Conn.TrafficType())
+ 	}
+ 	tt.UploadTotal.Add(upload)
+ 	return
+@@ -101,7 +101,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
+ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
+ 	return tt.Conn, []N.CountFunc{func(upload int64) {
+ 		if tt.pushToManager {
+-			tt.manager.PushUploaded(upload)
++			tt.manager.PushUploadedByType(upload, tt.Conn.TrafficType())
+ 		}
+ 		tt.UploadTotal.Add(upload)
+ 	}}
+@@ -137,10 +137,10 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ 
+ 	if pushToManager {
+ 		if uploadTotal > 0 {
+-			manager.PushUploaded(uploadTotal)
++			manager.PushUploadedByType(uploadTotal, conn.TrafficType())
+ 		}
+ 		if downloadTotal > 0 {
+-			manager.PushDownloaded(downloadTotal)
++			manager.PushDownloadedByType(downloadTotal, conn.TrafficType())
+ 		}
+ 	}
+ 
+@@ -173,7 +173,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
+ 	n, addr, err := ut.PacketConn.ReadFrom(b)
+ 	download := int64(n)
+ 	if ut.pushToManager {
+-		ut.manager.PushDownloaded(download)
++		ut.manager.PushDownloadedByType(download, ut.PacketConn.TrafficType())
+ 	}
+ 	ut.DownloadTotal.Add(download)
+ 	return n, addr, err
+@@ -183,7 +183,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
+ 	data, put, addr, err = ut.PacketConn.WaitReadFrom()
+ 	download := int64(len(data))
+ 	if ut.pushToManager {
+-		ut.manager.PushDownloaded(download)
++		ut.manager.PushDownloadedByType(download, ut.PacketConn.TrafficType())
+ 	}
+ 	ut.DownloadTotal.Add(download)
+ 	return
+@@ -193,7 +193,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
+ 	n, err := ut.PacketConn.WriteTo(b, addr)
+ 	upload := int64(n)
+ 	if ut.pushToManager {
+-		ut.manager.PushUploaded(upload)
++		ut.manager.PushUploadedByType(upload, ut.PacketConn.TrafficType())
+ 	}
+ 	ut.UploadTotal.Add(upload)
+ 	return n, err
+@@ -229,10 +229,10 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ 
+ 	if pushToManager {
+ 		if uploadTotal > 0 {
+-			manager.PushUploaded(uploadTotal)
++			manager.PushUploadedByType(uploadTotal, conn.TrafficType())
+ 		}
+ 		if downloadTotal > 0 {
+-			manager.PushDownloaded(downloadTotal)
++			manager.PushDownloadedByType(downloadTotal, conn.TrafficType())
+ 		}
+ 	}
+ 

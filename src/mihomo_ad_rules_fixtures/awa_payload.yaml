@@ -1,0 +1,4 @@
+# Minimal fixture shaped like a payload-only domain strategy.
+payload:
+  - 'ads.example.com'
+  - '+.tracker.example.net'

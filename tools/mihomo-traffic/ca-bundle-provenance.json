@@ -1,0 +1,11 @@
+{
+  "source": "Ubuntu ca-certificates package 20240203; Mozilla roots only",
+  "source_url": "https://launchpad.net/ubuntu/+source/ca-certificates/20240203",
+  "upstream_ci": "https://github.com/MetaCubeX/mihomo/blob/v1.19.34/.github/workflows/build.yml",
+  "upstream_ci_step": "Update CA: copy /etc/ssl/certs/ca-certificates.crt into component/ca/ca-certificates.crt before build",
+  "extraction": "Concatenate sorted /usr/share/ca-certificates/mozilla/*.crt from the package; verify DER set equals system bundle, excluding local custom roots",
+  "roots": 146,
+  "sha256": "6d84ab71cb726c0641b0af84303c316e3fa50db941dc8507d09045eb2fa5d238",
+  "bytes": 219342,
+  "license": "Mozilla certificate source MPL-2.0; package notices in CA-COPYRIGHT"
+}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>家庭控制中心</title>
+  <link rel="stylesheet" href="/__ENTRY_PATH__/login.css">
+  <script src="/login-ui.js" defer></script>
+</head>
+<body>
+  <main class="entry">
+    <div class="entry-brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/><path d="M9 21v-8h6v8"/></svg><span>智能家居</span></div>
+    <section class="card" aria-labelledby="entry-title">
+      <div class="entry-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg></div>
+      <h1 id="entry-title">家庭控制中心</h1>
+      <p class="description" id="description">请输入管理密码。</p>
+      <form id="login-form">
+        <label for="password" id="password-label">管理密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128" autofocus>
+        <div id="confirmation-field" hidden>
+          <label for="confirmation">确认管理密码</label>
+          <input id="confirmation" name="confirmation" type="password" autocomplete="new-password" maxlength="128" disabled>
+        </div>
+        <button id="submit" type="submit" disabled>正在连接</button>
+        <div id="message" role="alert" aria-live="polite"></div>
+      </form>
+    </section>
+    <p class="entry-footer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v5c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>加密连接</p>
+  </main>
+</body>
+</html>

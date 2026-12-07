@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>SSH 终端 · Meridian</title>
+  <link rel="stylesheet" href="./vendor/xterm.css">
+  <link rel="stylesheet" href="./terminal.css">
+  <script src="/vendor/xterm.js" defer></script>
+  <script src="/terminal-ui.js" defer></script>
+</head>
+<body>
+  <main class="terminal-shell">
+    <section class="terminal-surface" aria-label="SSH 终端工作区">
+      <header class="terminal-toolbar">
+        <div class="terminal-label"><span id="terminal-dot" class="status-dot"></span><span id="terminal-label">尚未连接</span></div>
+        <div class="terminal-actions">
+          <span id="connection-state" class="connection-state" role="status">正在检查…</span>
+          <button id="clear-button" class="secondary small" type="button">清屏</button>
+        </div>
+      </header>
+      <div class="terminal-connect">
+        <form id="connect-form" autocomplete="off">
+          <div class="password-field"><label for="terminal-password">再次验证管理密码</label>
+          <input id="terminal-password" name="password" type="password" placeholder="请输入管理密码" autocomplete="current-password" required maxlength="128"></div>
+          <button id="connect-button" type="submit" disabled>验证并连接</button>
+          <button id="disconnect-button" class="secondary" type="button" disabled>断开连接</button>
+        </form>
+        <p id="connection-help" class="connection-help">终端空闲 10 分钟或连接满 1 小时后自动关闭；断线后需重新验证。</p>
+      </div>
+      <p id="terminal-message" class="terminal-message" role="alert" aria-live="polite"></p>
+      <div id="terminal" aria-label="交互式终端"></div>
+      <footer class="terminal-footer">
+        <div class="keybar" aria-label="终端快捷键">
+          <button type="button" class="secondary small" data-key="interrupt" disabled>Ctrl+C</button>
+          <button type="button" class="secondary small" data-key="tab" disabled>Tab</button>
+          <button type="button" class="secondary small" data-key="escape" disabled>Esc</button>
+          <button type="button" class="secondary small" data-key="up" disabled>↑</button>
+          <button type="button" class="secondary small" data-key="down" disabled>↓</button>
+          <button type="button" class="secondary small" data-key="left" disabled>←</button>
+          <button type="button" class="secondary small" data-key="right" disabled>→</button>
+        </div>
+        <p class="footnote">网页不会持久保存密码、输入或输出。断开连接后不会自动重连或重发输入。</p>
+      </footer>
+    </section>
+    <span id="terminal-measure" aria-hidden="true">MMMMMMMMMM</span>
+  </main>
+</body>
+</html>

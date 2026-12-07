@@ -1,0 +1,279 @@
+#!/bin/sh
+# Meridian service script for ZTE BE7200 Pro+ (SR7410).
+# - Bounded daily service logs with automatic 90-day retention
+# - Self-healing: if zxproxy crashes, immediately clears ZXPROXY iptables (<0.1s) then restarts
+# - Native transparent proxy starts OFF; Mihomo restores its saved LAN redirect setting
+# - One-command clean uninstall: /Plugin/zxproxy/zxproxy.sh uninstall
+
+DIR="/Plugin/zxproxy"
+BIN="/mnt/usb1_1/zxproxy/meridian"
+LOG_DIR="/mnt/usb1_1/zxproxy/logs"
+STATE="$DIR/state.json"
+WD_PID="/var/zxproxy-wd.pid"
+STOP_FLAG="/var/zxproxy.stop"
+HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
+
+# Restore the access policy before any proxy listener is started at boot.
+case "$1" in
+    start|_watchdog)
+        if [ -x /Plugin/sr7410-ssh/network-access.sh ]; then
+            /Plugin/sr7410-ssh/network-access.sh start || exit 1
+        fi
+        ;;
+esac
+
+cleanup_tproxy() {
+    while iptables -t nat -D PREROUTING -i br0 -j ZXPROXY 2>/dev/null; do :; done
+    iptables -t nat -F ZXPROXY 2>/dev/null
+    iptables -t nat -X ZXPROXY 2>/dev/null
+    while iptables -D FORWARD -i br0 -p udp -d 198.19.240.0/20 --dport 443 -j REJECT 2>/dev/null; do :; done
+}
+
+cleanup_mihomo_redirect() {
+    while iptables -t nat -D PREROUTING -i br0 -j ZXMIHOMO 2>/dev/null; do :; done
+    iptables -t nat -F ZXMIHOMO 2>/dev/null
+    iptables -t nat -X ZXMIHOMO 2>/dev/null
+    while iptables -D FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT 2>/dev/null; do :; done
+}
+
+cleanup_web_access() {
+    while iptables -D INPUT -j SMARTHOME 2>/dev/null; do :; done
+    iptables -F SMARTHOME 2>/dev/null
+    iptables -X SMARTHOME 2>/dev/null
+}
+
+prune_logs() {
+    find "$LOG_DIR" -type f -name 'meridian-*.log*' -mtime +90 -exec rm -f {} \; 2>/dev/null
+}
+
+log_cleanup_loop() {
+    trap 'if [ -n "$CLEANUP_SLEEP" ]; then kill "$CLEANUP_SLEEP" 2>/dev/null || :; fi; exit 0' TERM INT
+    while :; do
+        prune_logs
+        sleep 3600 &
+        CLEANUP_SLEEP=$!
+        wait "$CLEANUP_SLEEP" || :
+        CLEANUP_SLEEP=
+    done
+}
+
+rotate_log_file() {
+    rm -f "$LOG_FILE.2"
+    [ ! -f "$LOG_FILE.1" ] || mv "$LOG_FILE.1" "$LOG_FILE.2"
+    [ ! -f "$LOG_FILE" ] || mv "$LOG_FILE" "$LOG_FILE.1"
+}
+
+log_writer() {
+    # Read the application's pipe and open each output line independently, so
+    # files can rotate at day boundaries and size limits without restarting
+    # Meridian or interrupting proxy sessions.
+    LC_ALL=C
+    export LC_ALL
+    umask 077
+    LOG_FILE=
+    LOG_BYTES=0
+    LOG_DISABLED=0
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        TODAY=$(date +%Y-%m-%d)
+        NEXT_LOG="$LOG_DIR/meridian-$TODAY.log"
+        if [ "$NEXT_LOG" != "$LOG_FILE" ]; then
+            LOG_FILE=$NEXT_LOG
+            LOG_BYTES=0
+            [ ! -f "$LOG_FILE" ] || LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null)
+            LOG_BYTES=${LOG_BYTES##* }
+            case $LOG_BYTES in ''|*[!0-9]*) LOG_BYTES=0 ;; esac
+            if [ "$LOG_BYTES" -ge 5242880 ]; then
+                rotate_log_file
+                LOG_BYTES=0
+            fi
+            LOG_DISABLED=0
+        fi
+
+        # Cap an individual line so even a malformed diagnostic cannot make
+        # one rotation exceed the configured file limit by an arbitrary size.
+        if [ "${#line}" -gt 65536 ]; then
+            line=$(printf '%.65536s' "$line")' [line truncated]'
+        fi
+        LINE_BYTES=$((${#line} + 1))
+        if [ "$LOG_DISABLED" -eq 0 ] && [ "$LOG_BYTES" -gt 0 ] \
+            && [ $((LOG_BYTES + LINE_BYTES)) -gt 5242880 ]; then
+            rotate_log_file
+            LOG_BYTES=0
+        fi
+        if [ "$LOG_DISABLED" -eq 0 ]; then
+            if printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null; then
+                LOG_BYTES=$((LOG_BYTES + LINE_BYTES))
+            else
+                # Keep draining the pipe if storage fills; this avoids a
+                # broken-pipe failure in the router service process.
+                LOG_DISABLED=1
+            fi
+        fi
+    done
+}
+
+is_wd_pid_running() {
+    wd_pid=$1
+    case $wd_pid in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$wd_pid" 2>/dev/null || return 1
+    [ -r "/proc/$wd_pid/cmdline" ] || return 1
+    wd_cmdline=$(tr '\000' ' ' < "/proc/$wd_pid/cmdline" 2>/dev/null)
+    case $wd_cmdline in *'_watchdog'*) return 0 ;; esac
+    return 1
+}
+
+is_wd_running() {
+    [ -f "$WD_PID" ] || return 1
+    P=$(cat "$WD_PID" 2>/dev/null)
+    is_wd_pid_running "$P"
+}
+
+is_app_running() {
+    for app_proc in /proc/[0-9]*; do
+        app_exe=$(readlink "$app_proc/exe" 2>/dev/null)
+        case "$app_exe" in
+            "$BIN"|"$BIN (deleted)") return 0 ;;
+        esac
+    done
+    return 1
+}
+
+signal_app() {
+    signal=$1
+    for app_proc in /proc/[0-9]*; do
+        app_exe=$(readlink "$app_proc/exe" 2>/dev/null)
+        case "$app_exe" in
+            "$BIN"|"$BIN (deleted)")
+                app_pid=${app_proc#/proc/}
+                kill -"$signal" "$app_pid" 2>/dev/null || :
+                ;;
+        esac
+    done
+}
+
+watchdog_loop() {
+    echo $$ > "$WD_PID"
+    rm -f "$STOP_FLAG"
+    while [ ! -f "$STOP_FLAG" ]; do
+        mkdir -p "$LOG_DIR"
+        "$0" _log_cleanup >/dev/null 2>&1 &
+        CLEANER_PID=$!
+        "$BIN" --state "$STATE" --lan-if br0 \
+            --web-listen 0.0.0.0:9090 \
+            2>&1 | "$0" _log_writer
+        kill "$CLEANER_PID" 2>/dev/null || :
+        wait "$CLEANER_PID" 2>/dev/null || :
+        # Immediately restore stock DNS/FFE if zxproxy exited for any reason
+        cleanup_tproxy
+        cleanup_mihomo_redirect
+        cleanup_web_access
+        [ -f "$STOP_FLAG" ] && break
+        sleep 2
+    done
+    rm -f "$WD_PID" "$STOP_FLAG"
+}
+
+case "$1" in
+    _log_writer)
+        log_writer
+        ;;
+    _log_cleanup)
+        log_cleanup_loop
+        ;;
+    _watchdog)
+        watchdog_loop
+        ;;
+    start)
+        if is_wd_running; then
+            echo "zxproxy already running (watchdog pid $(cat "$WD_PID"))"
+            exit 0
+        fi
+        rm -f "$STOP_FLAG"
+        ("$0" _watchdog >/dev/null 2>&1 </dev/null &)
+        sleep 1
+        echo "Meridian started (self-healing enabled; logs retained for 90 days)"
+        ;;
+    stop)
+        touch "$STOP_FLAG"
+        P=
+        [ ! -f "$WD_PID" ] || P=$(cat "$WD_PID" 2>/dev/null)
+        is_wd_pid_running "$P" || P=
+        signal_app TERM
+        # Allow graceful sampling, history flush and log-writer shutdown.
+        wait_count=0
+        while is_app_running; do
+            wait_count=$((wait_count + 1))
+            if [ "$wait_count" -ge 30 ]; then
+                signal_app KILL
+                break
+            fi
+            sleep 1
+        done
+        wait_count=0
+        while [ -n "$P" ] && is_wd_pid_running "$P"; do
+            wait_count=$((wait_count + 1))
+            if [ "$wait_count" -ge 30 ]; then
+                echo "Meridian watchdog did not stop cleanly; leaving its PID file in place" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        cleanup_tproxy
+        cleanup_mihomo_redirect
+        cleanup_web_access
+        rm -f "$WD_PID"
+        echo "Meridian stopped and iptables cleaned"
+        ;;
+    restart)
+        "$0" stop
+        sleep 1
+        "$0" start
+        ;;
+    status)
+        if is_wd_running; then
+            echo "watchdog: running (pid $(cat "$WD_PID"))"
+        else
+            echo "watchdog: stopped"
+        fi
+        if is_app_running; then
+            echo "Meridian: running"
+        else
+            echo "Meridian: stopped"
+        fi
+        if iptables -t nat -C PREROUTING -i br0 -j ZXPROXY 2>/dev/null; then
+            echo "tproxy: ENABLED"
+        else
+            echo "tproxy: disabled"
+        fi
+        if iptables -t nat -C PREROUTING -i br0 -j ZXMIHOMO 2>/dev/null; then
+            echo "mihomo transparent: ENABLED"
+        else
+            echo "mihomo transparent: disabled"
+        fi
+        ;;
+    reset-security)
+        "$BIN" --reset-web-security --state "$STATE" || exit 1
+        if is_wd_running; then "$0" restart; fi
+        echo "Captcha, public access and login lockouts reset; password retained"
+        ;;
+    reset-password)
+        "$BIN" --reset-password --state "$STATE" || exit 1
+        if is_wd_running; then
+            "$0" restart
+        fi
+        echo "admin password has been reset to default: admin"
+        ;;
+    uninstall)
+        "$0" stop
+        if [ -f "$HOOK_FILE" ]; then
+            grep -v "zxproxy-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" && mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE"
+        fi
+        rm -rf "$DIR" "$STOP_FLAG" "$WD_PID"
+        echo "zxproxy completely uninstalled (stock router state restored)"
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status|reset-password|reset-security|uninstall}"
+        exit 1
+        ;;
+esac
