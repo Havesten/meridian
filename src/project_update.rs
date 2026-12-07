@@ -8,10 +8,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const RELEASE_MARKER: &str = "Meridian release 1.0; update-format=1";
+pub const RELEASE_MARKER: &str = "Meridian release 1.1; update-format=1";
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const CHUNK: usize = 192 * 1024;
 const TTL: u64 = 30 * 60;
@@ -74,10 +75,14 @@ struct Upload {
     created: u64,
     #[serde(default)]
     validated: bool,
+    #[serde(default)]
+    source_version: Option<String>,
+    #[serde(default)]
+    source_file: Option<String>,
 }
 impl Upload {
     fn view(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"size":self.size,"sha256":self.sha256,"architecture":std::env::consts::ARCH,"version":crate::project::version(),"validated":self.validated})
+        json!({"id":self.id,"name":self.name,"size":self.size,"sha256":self.sha256,"architecture":std::env::consts::ARCH,"version":self.source_version,"validated":self.validated})
     }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -125,6 +130,26 @@ struct Chunk {
 #[serde(deny_unknown_fields)]
 struct Id {
     id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadRequest {
+    #[serde(default = "proxy_default")]
+    proxy: bool,
+}
+fn proxy_default() -> bool {
+    true
+}
+pub fn download_proxy(body: &[u8]) -> std::result::Result<bool, (u16, String)> {
+    if body.len() > 1024 {
+        return Err((413, "下载请求超过大小限制".into()));
+    }
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err((400, "下载参数必须为 JSON 对象".into()));
+    }
+    serde_json::from_slice::<DownloadRequest>(body)
+        .map(|request| request.proxy)
+        .map_err(|_| (400, "下载参数无效".into()))
 }
 
 fn now() -> u64 {
@@ -267,7 +292,7 @@ fn no_transaction(paths: &Paths) -> Result<()> {
     }
 }
 
-fn validate_binary(path: &Path, expected_size: u64, expected_sha: &str) -> Result<()> {
+fn validate_binary(path: &Path, expected_size: u64, expected_sha: &str) -> Result<String> {
     let mut f = regular_file(path, false)?;
     let size = f.metadata().map_err(|_| "无法读取程序大小")?.len();
     if size != expected_size || !(65536..=MAX_BYTES).contains(&size) {
@@ -330,32 +355,302 @@ fn validate_binary(path: &Path, expected_size: u64, expected_sha: &str) -> Resul
         return Err("程序缺少可执行段".into());
     }
     f.seek(SeekFrom::Start(0)).map_err(|_| "程序不可读")?;
-    let mut bytes = Vec::with_capacity(65536 + RELEASE_MARKER.len());
+    const MAX_MARKER: usize = 128;
+    let mut bytes = Vec::with_capacity(65536 + MAX_MARKER);
     let mut buf = [0; 65536];
-    let mut found = false;
-    loop {
+    let found = loop {
         let n = f.read(&mut buf).map_err(|_| "程序校验失败")?;
         if n == 0 {
-            break;
+            break release_marker_version(&bytes, true);
         }
         bytes.extend_from_slice(&buf[..n]);
-        if bytes
-            .windows(RELEASE_MARKER.len())
-            .any(|w| w == RELEASE_MARKER.as_bytes())
-        {
-            found = true;
-            break;
+        if let Some(version) = release_marker_version(&bytes, false) {
+            break Some(version);
         }
-        let retain = RELEASE_MARKER.len().min(bytes.len());
+        let retain = MAX_MARKER.min(bytes.len());
         bytes.drain(..bytes.len() - retain);
-    }
-    if !found {
-        return Err("文件不包含兼容的 Meridian 1.0 更新标识".into());
-    }
+    };
+    let version = found.ok_or("文件不包含兼容的 Meridian 更新标识")?;
     if sha_file(path)? != expected_sha.to_ascii_lowercase() {
         return Err("SHA-256 校验不一致，请重新上传".into());
     }
+    Ok(version)
+}
+
+fn release_marker_version(bytes: &[u8], eof: bool) -> Option<String> {
+    const PREFIX: &[u8] = b"Meridian release ";
+    const SUFFIX: &[u8] = b"; update-format=1";
+    for (offset, _) in bytes
+        .windows(PREFIX.len())
+        .enumerate()
+        .filter(|(_, window)| *window == PREFIX)
+    {
+        let remainder = &bytes[offset + PREFIX.len()..];
+        for length in 3..=64.min(remainder.len().saturating_sub(SUFFIX.len())) {
+            if remainder.get(length..length + SUFFIX.len()) != Some(SUFFIX) {
+                continue;
+            }
+            // Defer a marker ending exactly at a read boundary until the next
+            // byte (or real EOF) proves this is format 1 rather than 10, etc.
+            if !match remainder.get(length + SUFFIX.len()) {
+                Some(byte) => !byte.is_ascii_alphanumeric(),
+                None => eof,
+            } {
+                continue;
+            }
+            let version = std::str::from_utf8(&remainder[..length]).ok()?;
+            if crate::project::numeric_version(version).is_some() {
+                return Some(version.trim_start_matches(['v', 'V']).into());
+            }
+        }
+    }
+    None
+}
+
+fn update_gate() -> &'static Arc<tokio::sync::Mutex<()>> {
+    static GATE: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
+    GATE.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))
+}
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+fn request_guard() -> &'static Mutex<()> {
+    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(()))
+}
+fn upload_path(paths: &Paths, upload: &Upload) -> Result<PathBuf> {
+    match upload.source_file.as_deref() {
+        None => Ok(paths.dir.join("candidate.bin")),
+        Some(name) if valid_id(&upload.id) && name == format!("download-{}.bin", upload.id) => {
+            Ok(paths.dir.join(name))
+        }
+        _ => Err("候选程序位置无效".into()),
+    }
+}
+fn prepare_install_candidate(paths: &Paths, upload: &mut Upload) -> Result<()> {
+    let source = upload_path(paths, upload)?;
+    let actual_version = validate_binary(&source, upload.size, &upload.sha256)?;
+    upload.source_version.get_or_insert(actual_version);
+    if upload.source_file.is_some() {
+        // Keep the verified download until both the fixed worker input and its
+        // metadata are durable. A failed schedule can then be safely retried.
+        replace_synced(&source, &paths.dir.join("candidate.bin"))?;
+        upload.source_file = None;
+        write_json(&paths.dir.join("upload.json"), upload)?;
+        let _ = remove_existing(&source);
+    }
     Ok(())
+}
+
+struct DownloadLease {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    advertised: bool,
+}
+impl Drop for DownloadLease {
+    fn drop(&mut self) {
+        if self.advertised {
+            DOWNLOADING.store(false, Ordering::Release);
+        }
+    }
+}
+struct DownloadWork {
+    paths: Paths,
+    part: PathBuf,
+    id: String,
+    owner: String,
+    file: Mutex<Option<File>>,
+    _lease: Arc<DownloadLease>,
+}
+impl Drop for DownloadWork {
+    fn drop(&mut self) {
+        let file = self
+            .file
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(file.take());
+        let _ = fs::remove_file(&self.part);
+    }
+}
+struct DownloadSpec {
+    name: String,
+    size: u64,
+    version: String,
+    sha256: String,
+}
+fn prepare_download_at(
+    paths: Paths,
+    owner: &str,
+    lease: Arc<DownloadLease>,
+) -> Result<Arc<DownloadWork>> {
+    no_transaction(&paths)?;
+    if read_json::<Upload>(&paths.dir.join("upload.json"))
+        .ok()
+        .is_some_and(|upload| {
+            upload.owner != sha_bytes(owner.as_bytes())
+                && now().saturating_sub(upload.created) <= TTL
+        })
+    {
+        return Err("其他会话正在准备更新，请稍后重试".into());
+    }
+    let id = token()?;
+    let part = paths.dir.join(format!("candidate-download-{id}.part"));
+    let file = create_private(&part)?;
+    Ok(Arc::new(DownloadWork {
+        paths,
+        part,
+        id,
+        owner: sha_bytes(owner.as_bytes()),
+        file: Mutex::new(Some(file)),
+        _lease: lease,
+    }))
+}
+
+pub async fn download_candidate(
+    state: Option<String>,
+    owner: String,
+    core_path: String,
+    profile: crate::project::DownloadProfile,
+) -> std::result::Result<Value, (u16, String)> {
+    let guard = Arc::clone(update_gate())
+        .try_lock_owned()
+        .map_err(|_| (409, "候选更新正在处理，请稍后重试".into()))?;
+    DOWNLOADING.store(true, Ordering::Release);
+    let lease = Arc::new(DownloadLease {
+        _guard: guard,
+        advertised: true,
+    });
+    let work = tokio::task::spawn_blocking(move || {
+        let _guard = request_guard().lock().map_err(|_| "更新服务繁忙")?;
+        prepare_download_at(
+            Paths::discover(state.as_deref(), &core_path)?,
+            &owner,
+            lease,
+        )
+    })
+    .await
+    .map_err(|_| (503, "无法准备候选下载".into()))?
+    .map_err(|error| (400, error))?;
+    let asset = crate::project::release_checker()
+        .candidate(&profile)
+        .await
+        .map_err(|error| (502, error.into()))?;
+    let client = profile.client(true).map_err(|error| (400, error.into()))?;
+    let sha256 = crate::project::verified_asset_sha(&client, &asset)
+        .await
+        .map_err(|error| (502, error.into()))?;
+    let response = client
+        .get(&asset.url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|_| (502, "程序下载失败，请检查连接设置".into()))?;
+    receive_candidate(
+        work,
+        response,
+        DownloadSpec {
+            name: asset.name,
+            size: asset.size,
+            version: asset.version,
+            sha256,
+        },
+    )
+    .await
+    .map(|upload| json!({"ok":true,"candidate":upload.view()}))
+    .map_err(|error| (400, error))
+}
+
+async fn receive_candidate(
+    work: Arc<DownloadWork>,
+    mut response: reqwest::Response,
+    spec: DownloadSpec,
+) -> Result<Upload> {
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("官方程序下载不可用".into());
+    }
+    if !(65536..=MAX_BYTES).contains(&spec.size)
+        || response
+            .content_length()
+            .is_some_and(|length| length != spec.size)
+    {
+        return Err("官方下载文件大小不一致".into());
+    }
+    let mut received = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| "官方程序下载中断")? {
+        received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or("官方下载文件超过大小限制")?;
+        if received > spec.size || received > MAX_BYTES {
+            return Err("官方下载文件超过大小限制".into());
+        }
+        let writer = Arc::clone(&work);
+        tokio::task::spawn_blocking(move || {
+            let mut file = writer.file.lock().map_err(|_| "候选下载文件不可用")?;
+            file.as_mut()
+                .ok_or("候选下载文件已关闭")?
+                .write_all(&chunk)
+                .map_err(|_| "写入官方下载文件失败，请检查可用空间")
+        })
+        .await
+        .map_err(|_| "写入官方下载文件失败")??;
+    }
+    if received != spec.size {
+        return Err("官方程序下载不完整".into());
+    }
+    tokio::task::spawn_blocking(move || publish_download(&work, &spec))
+        .await
+        .map_err(|_| "候选校验任务不可用")?
+}
+
+fn publish_download(work: &DownloadWork, spec: &DownloadSpec) -> Result<Upload> {
+    let _guard = request_guard().lock().map_err(|_| "更新服务繁忙")?;
+    no_transaction(&work.paths)?;
+    let file = work
+        .file
+        .lock()
+        .map_err(|_| "候选下载文件不可用")?
+        .take()
+        .ok_or("候选下载文件已关闭")?;
+    file.sync_all().map_err(|_| "候选下载文件同步失败")?;
+    drop(file);
+    let actual = validate_binary(&work.part, spec.size, &spec.sha256)?;
+    if crate::project::numeric_version(&actual) != crate::project::numeric_version(&spec.version) {
+        return Err("官方文件版本与发布版本不一致".into());
+    }
+    let previous = read_json::<Upload>(&work.paths.dir.join("upload.json")).ok();
+    let upload = Upload {
+        id: work.id.clone(),
+        owner: work.owner.clone(),
+        name: spec.name.clone(),
+        size: spec.size,
+        sha256: spec.sha256.clone(),
+        created: now(),
+        validated: true,
+        source_version: Some(spec.version.clone()),
+        source_file: Some(format!("download-{}.bin", work.id)),
+    };
+    let destination = upload_path(&work.paths, &upload)?;
+    fs::rename(&work.part, &destination).map_err(|_| "无法发布已验证候选程序")?;
+    if let Err(error) = sync_parent(&destination) {
+        let _ = remove_existing(&destination);
+        return Err(error);
+    }
+    if let Err(error) = write_json(&work.paths.dir.join("upload.json"), &upload) {
+        // write_json can fail after the atomic rename. Never delete a candidate
+        // which the durable metadata may already identify as verified.
+        if read_json::<Upload>(&work.paths.dir.join("upload.json"))
+            .ok()
+            .is_none_or(|saved| saved.id != upload.id)
+        {
+            let _ = remove_existing(&destination);
+        }
+        return Err(error);
+    }
+    if let Some(previous) = previous {
+        if let Ok(path) = upload_path(&work.paths, &previous) {
+            if path != destination {
+                let _ = remove_existing(&path);
+            }
+        }
+    }
+    Ok(upload)
 }
 
 pub async fn request(
@@ -365,10 +660,20 @@ pub async fn request(
     body: Vec<u8>,
     core_path: String,
 ) -> std::result::Result<Value, (u16, String)> {
+    let mutation = if action == "status" {
+        None
+    } else {
+        Some(
+            Arc::clone(update_gate())
+                .try_lock_owned()
+                .map_err(|_| (409, "候选更新正在处理，请稍后重试".into()))?,
+        )
+    };
     // One bounded blocking job handles an upload chunk; no unbounded task queue.
     static SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let slots = Arc::clone(SLOT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2))));
     let result = bounded_request_work(slots, move || {
+        let _mutation = mutation;
         request_sync(state.as_deref(), &owner, &action, &body, &core_path)
     })
     .await?;
@@ -400,11 +705,7 @@ fn request_sync(
     body: &[u8],
     core_path: &str,
 ) -> Result<Value> {
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    let _guard = GUARD
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|_| "更新服务繁忙")?;
+    let _guard = request_guard().lock().map_err(|_| "更新服务繁忙")?;
     let paths = match Paths::discover(state, core_path) {
         Ok(p) => p,
         Err(reason) if action == "status" => {
@@ -427,7 +728,7 @@ fn request_at(paths: &Paths, owner: &str, action: &str, body: &[u8]) -> Result<V
                     && u.validated
             });
         return Ok(
-            json!({"ok":true,"supported":true,"phase":t.as_ref().map(|t|t.phase.as_str()).unwrap_or("idle"),"error":t.as_ref().map(|t|t.error.as_str()).unwrap_or(""),"candidate":u.map(|u|u.view()),"can_rollback":!paths.dir.join("transaction.lock").exists() && paths.dir.join("previous.bin").is_file(),"max_size":MAX_BYTES,"architecture":std::env::consts::ARCH}),
+            json!({"ok":true,"supported":true,"phase":t.as_ref().map(|t|t.phase.as_str()).unwrap_or("idle"),"error":t.as_ref().map(|t|t.error.as_str()).unwrap_or(""),"candidate":u.map(|u|u.view()),"can_rollback":!paths.dir.join("transaction.lock").exists() && paths.dir.join("previous.bin").is_file(),"downloading":DOWNLOADING.load(Ordering::Acquire),"max_size":MAX_BYTES,"architecture":std::env::consts::ARCH}),
         );
     }
     no_transaction(&paths)?;
@@ -446,10 +747,15 @@ fn request_at(paths: &Paths, owner: &str, action: &str, body: &[u8]) -> Result<V
                 return Err("文件名、大小或 SHA-256 无效".into());
             }
             let prior = read_json::<Upload>(&paths.dir.join("upload.json")).ok();
-            if prior.is_some_and(|u| {
+            if prior.as_ref().is_some_and(|u| {
                 u.owner != sha_bytes(owner.as_bytes()) && now().saturating_sub(u.created) <= TTL
             }) {
                 return Err("另一管理会话正在上传，请稍后再试".into());
+            }
+            if let Some(previous) = &prior {
+                if previous.source_file.is_some() {
+                    remove_existing(&upload_path(paths, previous)?)?;
+                }
             }
             for name in ["candidate.bin", "upload.json"] {
                 let p = paths.dir.join(name);
@@ -466,6 +772,8 @@ fn request_at(paths: &Paths, owner: &str, action: &str, body: &[u8]) -> Result<V
                 sha256: b.sha256.to_ascii_lowercase(),
                 created: now(),
                 validated: false,
+                source_version: None,
+                source_file: None,
             };
             write_json(&paths.dir.join("upload.json"), &u)?;
             Ok(json!({"ok":true,"id":u.id,"offset":0,"chunk_size":CHUNK}))
@@ -487,7 +795,7 @@ fn request_at(paths: &Paths, owner: &str, action: &str, body: &[u8]) -> Result<V
             {
                 return Err("上传分块范围无效".into());
             }
-            let mut f = regular_file(&paths.dir.join("candidate.bin"), true)?;
+            let mut f = regular_file(&upload_path(paths, &u)?, true)?;
             if f.metadata().map_err(|_| "上传文件不可用")?.len() != b.offset {
                 return Err("上传位置不一致，请重新上传".into());
             }
@@ -499,21 +807,25 @@ fn request_at(paths: &Paths, owner: &str, action: &str, body: &[u8]) -> Result<V
         "validate" => {
             let b: Id = serde_json::from_slice(body).map_err(|_| "更新标识无效")?;
             let mut u = upload(&paths, owner, &b.id)?;
-            regular_file(&paths.dir.join("candidate.bin"), true)?
+            regular_file(&upload_path(paths, &u)?, true)?
                 .sync_all()
                 .map_err(|_| "上传文件同步失败")?;
-            validate_binary(&paths.dir.join("candidate.bin"), u.size, &u.sha256)?;
+            u.source_version = Some(validate_binary(
+                &upload_path(paths, &u)?,
+                u.size,
+                &u.sha256,
+            )?);
             u.validated = true;
             write_json(&paths.dir.join("upload.json"), &u)?;
             Ok(json!({"ok":true,"candidate":u.view()}))
         }
         "install" => {
             let b: Id = serde_json::from_slice(body).map_err(|_| "更新标识无效")?;
-            let u = upload(&paths, owner, &b.id)?;
+            let mut u = upload(&paths, owner, &b.id)?;
             if !u.validated {
                 return Err("请先完成文件校验".into());
             }
-            validate_binary(&paths.dir.join("candidate.bin"), u.size, &u.sha256)?;
+            prepare_install_candidate(paths, &mut u)?;
             schedule(&paths, "install", u.sha256)
         }
         "rollback" => {
@@ -1372,7 +1684,7 @@ mod tests {
         fs::create_dir(&d).unwrap();
         d
     }
-    fn elf() -> Vec<u8> {
+    pub(super) fn elf() -> Vec<u8> {
         let mut b = vec![0; 131072];
         b[..4].copy_from_slice(b"\x7fELF");
         b[4] = 2;
@@ -1494,6 +1806,8 @@ mod tests {
             sha256: "b".repeat(64),
             created: now(),
             validated: false,
+            source_version: None,
+            source_file: None,
         };
         write_json(&d.join("upload.json"), &u).unwrap();
         assert!(upload(&paths, "other-fixture", &u.id).is_err());

@@ -66,7 +66,7 @@ let polls = 0;
 let lanSettingsResponse = null;
 let saveWait = null;
 let fetchHook = null;
-let releaseData = {ok:true,current_version:'1.0',latest_version:'1.1',update_available:true,release_url:'https://github.com/Havesten/meridian/releases/tag/v1.1',published_at:'2026-12-07T00:00:00Z',checked_at:1796601600};
+let releaseData = {ok:true,current_version:'1.1',latest_version:'1.2',update_available:true,download_available:true,asset_name:'meridian-aarch64',download_size:6000000,transport:'proxy',release_url:'https://github.com/Havesten/meridian/releases/tag/v1.2',published_at:'2026-12-07T00:00:00Z',checked_at:1796601600};
 let releaseStatus = 200;
 let releaseWait = null;
 function response(data, status = 200) {
@@ -83,8 +83,8 @@ async function fetch(url, options = {}) {
   if(fetchHook){const intercepted=await fetchHook(url,options);if(intercepted!==undefined)return intercepted;}
   if (url === '/api/auth/status') return response({authenticated:false});
   if (url === '/api/session') return response({csrf});
-  if (url === '/api/project/version') return response({ok:true,version:'1.0',repository_url:'https://github.com/Havesten/meridian'});
-  if (url === '/api/project/releases/latest') { if(releaseWait)await releaseWait; return response(releaseData,releaseStatus); }
+  if (url === '/api/project/version') return response({ok:true,version:'1.1',repository_url:'https://github.com/Havesten/meridian'});
+  if (url.startsWith('/api/project/releases/latest?proxy=')) { if(releaseWait)await releaseWait; return response(releaseData,releaseStatus); }
   if (url === '/api/mihomo/overview') return response({ok:true,runtime:overview});
   if (url === '/api/mihomo/runtime') return response({ok:true,runtime});
   if (url === '/api/mihomo/settings/patch' && asyncMode) return response({pending:true,operation_id:operation},202);
@@ -193,18 +193,19 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   document.hidden = false;
   console.log('PASS non-runtime tabs and background document: no runtime requests or hidden rendering');
 
+  element('project-update-proxy').checked=true;
   requests.length = 0;
   run("showMihomoTab('about')"); await settle();
   assert.equal(panes.find(p=>p.dataset.mhPane==='about').hidden,false);
   assert.equal(element('page-title').textContent,'关于');
   assert.equal(element('page-save').hidden,true);
-  assert.equal(element('project-version').textContent,'1.0');
-  assert.equal(element('project-footer-version').textContent,'1.0');
+  assert.equal(element('project-version').textContent,'1.1');
+  assert.equal(element('project-footer-version').textContent,'1.1');
   assert.deepEqual(requests.map(r=>r.url),['/api/project/version'],'opening About only requests the local version');
   run("showMihomoTab('overview')"); await settle();
   run("showMihomoTab('about')"); await settle();
   assert.equal(requests.filter(r=>r.url==='/api/project/version').length,1,'local version is cached');
-  assert.equal(requests.filter(r=>r.url==='/api/project/releases/latest').length,0,'navigation must not check GitHub releases');
+  assert.equal(requests.filter(r=>r.url.startsWith('/api/project/releases/latest')).length,0,'navigation must not check GitHub releases');
   requests.length = 0;
   let finishRelease;
   releaseWait = new Promise(resolve=>{finishRelease=resolve;});
@@ -213,20 +214,23 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   await run('checkProjectUpdates()');
   assert.equal(requests.length,1,'concurrent update checks are deduplicated');
   finishRelease(); await firstCheck; releaseWait=null;
-  assert.equal(requests[0].url,'/api/project/releases/latest');
+  assert.equal(requests[0].url,'/api/project/releases/latest?proxy=true');
   assert.equal(requests[0].options.credentials,'same-origin');
-  assert.equal(element('project-update-status').textContent,'新版本 1.1 已发布。');
+  assert.equal(element('project-update-status').textContent,'新版本 1.2 已发布。');
+  assert.equal(element('project-download-update').hidden,false);
   assert.equal(element('project-release-link').href,releaseData.release_url);
   assert.equal(element('project-release-link').hidden,false);
   assert.equal(element('project-check-updates').disabled,false);
-  releaseData={...releaseData,latest_version:'1.0',update_available:false};
+  releaseData={...releaseData,latest_version:'1.1',update_available:false};
   await run('checkProjectUpdates()');
   assert(element('project-update-status').textContent.includes('无需更新'));
+  assert.equal(element('project-download-update').hidden,true);
   releaseData={...releaseData,latest_version:null,no_release:true,release_url:null};
   await run('checkProjectUpdates()');
-  assert.equal(element('project-update-status').textContent,'暂无发布版本。');
+  assert.equal(element('project-update-status').textContent,'暂无正式版本。');
   assert.equal(element('project-release-link').hidden,true);
-  releaseData={ok:true,current_version:'1.0',latest_version:'<img src=x onerror=alert(1)>',update_available:true,release_url:'https://example.invalid/releases/tag/v2'};
+  assert.equal(element('project-download-update').hidden,true);
+  releaseData={ok:true,current_version:'1.1',latest_version:'<img src=x onerror=alert(1)>',update_available:true,release_url:'https://example.invalid/releases/tag/v2'};
   await run('checkProjectUpdates()');
   assert.equal(element('project-update-status').htmlWrites,0,'release text is never interpreted as HTML');
   assert.equal(element('project-release-link').hidden,true,'release links must remain inside the official GitHub repository');
@@ -234,13 +238,25 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   await run('checkProjectUpdates()');
   assert.equal(element('project-update-status').textContent,'GitHub 暂不可用');
   assert.equal(element('project-check-updates').disabled,false);
+  assert.equal(element('project-download-update').hidden,true);
   assert.equal(requests.some(r=>!r.url.startsWith('/api/')),false,'the browser only uses authenticated local APIs');
   const html=fs.readFileSync(path.join(root,'src/ui.html'),'utf8');
   assert.match(html,/<button[^>]*data-mh-tab="about"/);
   const footer=html.slice(html.indexOf('<footer class="project-footer">'),html.indexOf('</footer>'));
   assert(footer.includes('<a href="https://github.com/Havesten/meridian" target="_blank" rel="noopener noreferrer">'));
   assert.match(html,/<a id="project-release-link"[^>]*rel="noopener noreferrer"[^>]*hidden>/);
+  assert.match(html,/<input id="project-update-proxy"[^>]*checked>/);
   console.log('PASS About: local version, manual-only release check, deduplication, release/no-release/error states, safe text and links');
+
+  releaseStatus=200;releaseData={ok:true,current_version:'1.1',latest_version:'1.2',update_available:true,download_available:false,asset_name:null,transport:'direct',release_url:'https://github.com/Havesten/meridian/releases/tag/v1.2'};
+  element('project-update-proxy').checked=false;run('projectProxyChanged()');requests.length=0;await run('checkProjectUpdates()');
+  assert.equal(requests[0].url,'/api/project/releases/latest?proxy=false');assert.equal(element('project-download-update').hidden,true);assert.match(element('project-update-status').textContent,/暂无兼容更新文件/);
+  const beforeUnavailableDownload=requests.length;await run('downloadProjectUpdate()');assert.equal(requests.length,beforeUnavailableDownload,'no compatible asset cannot start a download');
+  releaseData={...releaseData,download_available:true,asset_name:'meridian-aarch64',download_size:6000000};await run('checkProjectUpdates()');assert.equal(element('project-download-update').hidden,false);
+  element('project-update-proxy').checked=true;run('projectProxyChanged()');assert.equal(element('project-download-update').hidden,true,'changing transport invalidates the previous check');assert.equal(element('project-release-link').hidden,true);
+  releaseWait=new Promise(resolve=>{finishRelease=resolve;});const staleCheck=run('checkProjectUpdates()');await settle();element('project-update-proxy').checked=false;run('projectProxyChanged()');finishRelease();await staleCheck;releaseWait=null;
+  assert.equal(element('project-download-update').hidden,true,'a stale response cannot restore the old transport result');assert.match(element('project-update-status').textContent,/重新检查/);
+  console.log('PASS release transport: explicit proxy choice, compatible-asset gating, changed selection and stale response invalidation');
 
   assert.equal(run("sameMihomoSettingValue({dns:{a:1,b:[1,{a:true,b:null}]}},{dns:{b:[1,{b:null,a:true}],a:1}})"),true,'nested object key order must not change equality');
   assert.equal(run("sameMihomoSettingValue({members:['first','second']},{members:['second','first']})"),false,'array order remains significant');
@@ -371,7 +387,7 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   fetchHook=async(url,options)=>{if(url==='/api/unit-hang')return new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}));};
   const hanging=run("apiFetch('/api/unit-hang')");await settle();
   assert.equal(pendingTimeouts.size,1);[...pendingTimeouts.values()][0]();
-  await assert.rejects(hanging,/读取超时/);
+  await assert.rejects(hanging,/请求超时/);
   assert.equal(run("readRetryReady('/api/unit-hang')"),false);
   assert.equal(run("readHealth.get('/api/unit-hang').failures"),1);
   assert.equal(pendingTimeouts.size,0);
@@ -383,7 +399,7 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   console.log('PASS GET reliability: bounded reads abort on timeout, backoff resets after recovery, old-data message and timer cleanup');
 
   fetchHook=async(url,options)=>url==='/api/unit-body-hang'?{...response({}),text:()=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}))}:undefined;
-  const bodyHang=run("apiFetch('/api/unit-body-hang')");await settle();[...pendingTimeouts.values()][0]();await assert.rejects(bodyHang,/读取超时/);assert.equal(pendingTimeouts.size,0);
+  const bodyHang=run("apiFetch('/api/unit-body-hang')");await settle();[...pendingTimeouts.values()][0]();await assert.rejects(bodyHang,/请求超时/);assert.equal(pendingTimeouts.size,0);
   let finishPost;fetchHook=async url=>url==='/api/unit-post'?new Promise(resolve=>{finishPost=()=>resolve(response({ok:true}));}):undefined;
   const slowPost=run("apiFetch('/api/unit-post',{method:'POST'})");await settle();assert.equal(pendingTimeouts.size,0,'write operations have no browser cancellation timer');finishPost();await slowPost;
   fetchHook=null;console.log('PASS request boundaries: GET body reads remain timed, POST is neither timed out nor retried');
@@ -402,7 +418,7 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   fetchHook=async url=>url==='/api/mihomo/settings/patch'?response({ok:true,result_omitted:true,refresh_required:true}):url==='/api/mihomo'?response({ok:true,settings:settingsFixture,status:{running:true}}):undefined;requests.length=0;
   const recovered=await run("apiFetch('/api/mihomo/settings/patch',{method:'POST',body:JSON.stringify({enabled:true})})");const hydrated=await recovered.json();assert.equal(hydrated.settings.lan_interface,'br-lan');assert.equal(hydrated.result_omitted,true);assert.deepEqual(requests.map(r=>r.url),['/api/mihomo/settings/patch','/api/mihomo']);
   run("pendingOperations.set('cccccccccccccccccccccccccccccccc',{id:'cccccccccccccccccccccccccccccccc',kind:'settings',createdAt:Date.now()})");
-  fetchHook=async url=>url.includes('operations?id=cccc')?response({ok:false,error:'temporary'},503):undefined;await assert.rejects(run("waitManagementOperation('cccccccccccccccccccccccccccccccc')"),/暂不可用/);assert.equal(run('pendingOperations.size'),1,'server read failure preserves the accepted operation ID');run('clearPendingOperations()');fetchHook=null;
+  fetchHook=async url=>url.includes('operations?id=cccc')?response({ok:false,error:'temporary'},503):undefined;await assert.rejects(run("waitManagementOperation('cccccccccccccccccccccccccccccccc')"),/暂无法获取/);assert.equal(run('pendingOperations.size'),1,'server read failure preserves the accepted operation ID');run('clearPendingOperations()');fetchHook=null;
   console.log('PASS operation results: omitted output triggers GET refresh, transient polling failures retain IDs, core recovery preserves local errors');
 
   const providers=[{name:"Rules ' one",kind:'extra',enabled:true,rule_count:42,updated_at:'2026-12-01T00:00:00Z',error:'',refreshable:true},{name:'disabled',kind:'ad',enabled:false,rule_count:7,error:'',refreshable:false}];
@@ -413,13 +429,13 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   element('rule-inspect-domain').value='example.com';await run('inspectDomainRules()');assert.equal(element('rule-inspect-results').children[0].children[0].textContent,'<script>safe text</script>');assert.equal(element('rule-inspect-results').children[0].children[0].htmlWrites,0);assert.match(element('rule-inspect-status').textContent,/未确定/);assert.match(element('rule-inspect-status').textContent,/未执行 DNS/);fetchHook=null;
   console.log('PASS rule tools: independent source state and authenticated refresh, safe names, domain-only configuration inference with limits');
 
-  const diagnosticText='Meridian 1.0\nLAN capture active\nNo identifiers';
-  fetchHook=async url=>url==='/api/diagnostics'?response({ok:true,report:{version:'1.0',architecture:'aarch64',uptime_secs:120,processes:{manager:{rss_kb:2048,cpu_percent:1.2},core:null},core:{version:'unit',compact_summary:true,rule_inspection:true},lan:{interface:'br-lan',state:'up',ipv4_configured:true},capture:{configured:true,active:true,scope:'IPv4 TCP、DNS；UDP/443 拒绝'},memory:{available_kb:100000},tls:{configured:true,days_remaining:30},checks:[{name:'core',ok:true,detail:'ready'}]},text:diagnosticText}):undefined;
+  const diagnosticText='Meridian 1.1\nLAN capture active\nNo identifiers';
+  fetchHook=async url=>url==='/api/diagnostics'?response({ok:true,report:{version:'1.1',architecture:'aarch64',uptime_secs:120,processes:{manager:{rss_kb:2048,cpu_percent:1.2},core:null},core:{version:'unit',compact_summary:true,rule_inspection:true},lan:{interface:'br-lan',state:'up',ipv4_configured:true},capture:{configured:true,active:true,scope:'IPv4 TCP、DNS；UDP/443 拒绝'},memory:{available_kb:100000},tls:{configured:true,days_remaining:30},checks:[{name:'core',ok:true,detail:'ready'}]},text:diagnosticText}):undefined;
   requests.length=0;await run('loadDiagnostics()');assert.deepEqual(requests.map(r=>r.url),['/api/diagnostics']);assert.equal(element('diagnostics-report').value,diagnosticText);assert.equal(element('diagnostics-result').hidden,false);await run('copyDiagnostics()');assert.equal(context.copiedText,diagnosticText);fetchHook=null;
   console.log('PASS diagnostics: explicit authenticated read, allowlisted response display and plain-text copying');
 
   const updateBytes=new Uint8Array(400000);updateBytes.set([0x7f,69,76,70]);const updateHash=require('node:crypto').createHash('sha256').update(updateBytes).digest('hex');
-  const updateId='d'.repeat(32),candidate={id:updateId,name:'meridian-aarch64',size:updateBytes.length,sha256:updateHash,architecture:'aarch64',version:'1.0',validated:true};let updateOffset=0;
+  const updateId='d'.repeat(32),candidate={id:updateId,name:'meridian-aarch64',size:updateBytes.length,sha256:updateHash,architecture:'aarch64',version:'1.1',validated:true};let updateOffset=0;
   fetchHook=async(url,options)=>{if(url==='/api/project/update/status')return response({ok:true,supported:true,phase:'idle',can_rollback:true});if(url==='/api/project/update/begin'){const body=JSON.parse(options.body);assert.equal(body.sha256,updateHash);assert.equal(body.size,400000);updateOffset=0;return response({ok:true,id:updateId,offset:0,chunk_size:196608});}if(url==='/api/project/update/chunk'){const body=JSON.parse(options.body),bytes=Buffer.from(body.data_base64,'base64');assert.equal(body.offset,updateOffset);assert(bytes.length<=196608);updateOffset+=bytes.length;return response({ok:true,offset:updateOffset});}if(url==='/api/project/update/validate')return response({ok:true,candidate});if(url==='/api/project/update/install'||url==='/api/project/update/rollback')return response({ok:true,phase:'scheduled'});};
   await run('loadPackageUpdate()');assert.equal(element('package-update-file').disabled,false);element('package-update-file').files=[{name:candidate.name,size:updateBytes.length,arrayBuffer:async()=>updateBytes.buffer}];element('package-update-sha256').value='0'.repeat(64);requests.length=0;await run('uploadPackageUpdate()');assert.equal(requests.length,0,'hash mismatch must stop before any upload');assert.match(element('package-update-status').textContent,/不一致/);
   element('package-update-sha256').value=updateHash;await run('uploadPackageUpdate()');assert.equal(updateOffset,400000);assert.equal(requests.filter(r=>r.url==='/api/project/update/chunk').length,3);assert.equal(element('package-update-install').disabled,false);assert.equal(element('package-update-candidate').children.length,5);
@@ -428,4 +444,31 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true,candidate:{id:'dddddddddddddddddddddddddddddddd',validated:true}})");fetchHook=async url=>{if(url==='/api/project/update/install')throw new Error('synthetic disconnect');};requests.length=0;await run('installPackageUpdate()');assert.match(element('package-update-status').textContent,/勿重复提交/);assert.equal(element('package-update-install').disabled,true);assert.equal(element('package-update-upload').disabled,true);await run('installPackageUpdate()');assert.equal(requests.length,1,'uncertain install cannot be submitted again before a status read');
   run("renderPackageUpdate({ok:true,supported:false,reason:'not integrated',phase:'unavailable',can_rollback:false})");requests.length=0;await run('uploadPackageUpdate()');await run('installPackageUpdate()');assert.equal(requests.length,0);assert.equal(element('package-update-file').disabled,true);fetchHook=null;
   console.log('PASS package update: support gating, local SHA-256 mismatch blocks writes, 192 KiB sequential chunks, validation, explicit scheduled install/rollback');
+
+  const downloadedCandidate={...candidate,version:'1.2'};const downloadJob='e'.repeat(32),downloadPoll='/api/mihomo/operations?id='+downloadJob;
+  element('project-update-proxy').checked=true;run('projectProxyChanged()');releaseData={ok:true,current_version:'1.1',latest_version:'1.2',update_available:true,download_available:true,asset_name:'meridian-aarch64',download_size:400000,transport:'proxy'};await run('checkProjectUpdates()');
+  run('updatePackageState=null;updatePackageUncertain=false');
+  fetchHook=async(url,options)=>url==='/api/project/update/status'?response({ok:true,supported:true,phase:'idle',can_rollback:true}):url==='/api/project/update/download'?response({ok:true,candidate:downloadedCandidate}):url==='/api/project/update/install'?response({ok:true,phase:'scheduled'}):undefined;
+  requests.length=0;await run('downloadProjectUpdate()');
+  assert.deepEqual(requests.map(r=>r.url),['/api/project/update/status','/api/project/update/download']);assert.deepEqual(JSON.parse(requests[1].options.body),{proxy:true});assert.equal(requests[1].options.headers['X-Management-Token'],csrf);
+  assert.equal(run('updateCandidate.version'),'1.2');assert.equal(element('package-update-install').disabled,false);assert.equal(element('package-update-candidate').children.length,5);assert.match(element('package-update-status').textContent,/核对版本/);
+  assert.equal(requests.filter(r=>r.url.endsWith('/install')).length,0,'download never installs automatically');
+  context.window.confirm=()=>false;await run('installPackageUpdate()');assert.equal(requests.filter(r=>r.url.endsWith('/install')).length,0);context.window.confirm=()=>true;await run('installPackageUpdate()');assert.equal(requests.filter(r=>r.url.endsWith('/install')).length,1,'downloaded candidates still require explicit install confirmation');
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true})");
+  let finishDownload;let downloadPolls=0;fetchHook=async(url,options)=>{if(url==='/api/project/update/download')return new Promise(resolve=>{finishDownload=()=>resolve(response({ok:true,pending:true,operation_id:downloadJob},202));});if(url===downloadPoll){downloadPolls++;return downloadPolls===1?response({ok:true,pending:true,operation_id:downloadJob},202):response({ok:true,candidate:downloadedCandidate});}};
+  requests.length=0;const downloading=run('downloadProjectUpdate()');await settle();assert.equal(element('package-update-upload').disabled,true);assert.equal(element('package-update-file').disabled,true);assert.equal(element('project-update-proxy').disabled,true);
+  await run('downloadProjectUpdate()');await run('uploadPackageUpdate()');await run('installPackageUpdate()');await run('checkProjectUpdates()');assert.equal(requests.length,1,'download, upload, install and checks are mutually exclusive while a download writes');
+  finishDownload();await downloading;assert.equal(downloadPolls,2);assert.equal(requests.filter(r=>r.options.method==='POST').length,1);assert.equal(element('package-update-install').disabled,false);
+  fetchHook=async url=>{if(url==='/api/project/update/download')throw new Error('synthetic disconnect');};requests.length=0;await run('downloadProjectUpdate()');await run('downloadProjectUpdate()');assert.equal(requests.length,1,'a disconnected download POST is never repeated');assert.match(element('package-update-status').textContent,/勿重复提交/);
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true,downloading:true})");assert.equal(element('package-update-upload').disabled,true);assert.equal(element('project-download-update').disabled,true);assert.equal(element('package-update-refresh').disabled,false,'remote download state can always be re-read');
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true,downloading:false})");
+  fetchHook=async url=>url==='/api/project/update/download'?response({ok:false,error:'download unavailable'},502):undefined;requests.length=0;await run('downloadProjectUpdate()');await run('downloadProjectUpdate()');assert.equal(requests.length,1);assert.match(element('package-update-status').textContent,/download unavailable/);
+  run("renderPackageUpdate({ok:true,supported:true,phase:'idle',can_rollback:true})");
+  fetchHook=async url=>{if(url==='/api/project/update/download')return response({ok:true,pending:true,operation_id:downloadJob},202);if(url===downloadPoll)throw new Error('synthetic polling disconnect');};requests.length=0;await run('downloadProjectUpdate()');
+  const savedDownload=JSON.parse(sessionValues.get('meridian.operations.v1'));assert.equal(savedDownload[0].kind,'project-download');assert.equal(savedDownload[0].id,downloadJob);
+  run('pendingOperations.clear();updatePackageState=null;updateCandidate=null;restoreOperationRecords()');assert.equal(element('package-update-upload').disabled,true);
+  fetchHook=async url=>url===downloadPoll?response({ok:true,candidate:downloadedCandidate}):undefined;requests.length=0;await run('resumeManagementOperations()');assert.equal(requests.filter(r=>r.options.method==='POST').length,0);assert.equal(run('updateCandidate.version'),'1.2');assert.equal(element('package-update-install').disabled,false);assert.equal(run('pendingOperations.size'),0);
+  fetchHook=async url=>url==='/api/project/update/download'?response({ok:true,result_omitted:true,refresh_required:true}):url==='/api/project/update/status'?response({ok:true,supported:true,phase:'validated',candidate:downloadedCandidate}):undefined;requests.length=0;await run('downloadProjectUpdate()');assert.deepEqual(requests.map(r=>r.url),['/api/project/update/download','/api/project/update/status']);assert.equal(run('updateCandidate.id'),updateId);
+  element('project-update-proxy').checked=false;run('projectProxyChanged()');fetchHook=null;await run('checkProjectUpdates()');fetchHook=async(url,options)=>url==='/api/project/update/download'?(assert.deepEqual(JSON.parse(options.body),{proxy:false}),response({ok:true,candidate:downloadedCandidate})):undefined;requests.length=0;await run('downloadProjectUpdate()');assert.equal(requests.length,1);fetchHook=null;
+  console.log('PASS GitHub candidate download: proxy-only request payload, status gating, async operation recovery, no repeated writes, upload exclusion and manual install confirmation');
 })().catch(error => {console.error(error);process.exitCode=1;});

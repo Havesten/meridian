@@ -1,31 +1,34 @@
-# Meridian 1.0
+# Meridian 1.1
 
-Meridian 是面向 Linux AArch64 路由器的网络管理面板。集中管理代理、分流规则与设备访问，查看连接和流量。
+Meridian 是面向 Linux AArch64 路由器的网络管理工具，提供代理服务、分流策略、流量统计与访问控制。
 
-使用 Rust 构建，以 musl 目标发布。通过本机控制接口管理独立安装的 Mihomo 核心。
+采用 Rust 构建，以静态 musl 程序发布，通过本机控制接口管理独立部署的 Mihomo 核心。
 
 项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)。
 
 ## 功能
 
-- 管理核心启停、订阅节点、策略组、DNS 与分流规则。
-- 导入 Quantumult X 分流配置。Quantumult X、广告策略和每个额外规则源可独立启停。
-- 选择 LAN 接管接口，配置 IPv4 透明接管与域名拦截，查看活动连接和流量历史。
-- 设置 HTTPS、登录保护与访问控制，使用本机 Web SSH 终端。
-- 查看规则源状态，刷新单个规则源，按域名推演分流配置。
-- 按需查看资源、接口与证书诊断，复制脱敏报告。
-- 通过 SQLite 保存设置，支持定时更新、日志维护和断线后恢复管理任务。
-- 校验并安装本地程序文件，支持更新失败恢复与回退。
+- 代理服务：核心管理、订阅节点、策略组与 DNS 配置。
+- 策略管理：Quantumult X 配置导入、规则源刷新与域名分流推演。Quantumult X、广告策略及各额外规则源可独立启停。
+- 网络接管：选择 LAN 接口，配置 IPv4 TCP、DNS 接管与域名拦截。
+- 运行监测：活动连接、流量历史、规则源状态与脱敏诊断。
+- 访问控制：HTTPS、登录保护、设备访问策略与 Web SSH。
+- 系统维护：SQLite 配置存储、定时更新、日志维护与任务恢复。
+- 版本更新：通过代理或直连获取 GitHub Release，支持程序校验、安装及回退。
 
-LAN 透明接管覆盖 IPv4 TCP 和 DNS，其他 UDP 与 IPv6 暂不接管。独立代理流量累计需要核心提供相应统计字段，见 [核心扩展说明](tools/mihomo-traffic/README.md)。
+## 使用说明
 
-域名推演依据配置评估规则，不发起测试连接。依赖 IP、端口或进程等条件的规则会标注为未评估，结果不代表实际连接命中。
+LAN 透明接管仅支持 IPv4 TCP 与 DNS。其他 UDP 和 IPv6 不在接管范围。独立代理流量累计需配套核心支持，见 [核心扩展说明](tools/mihomo-traffic/README.md)。
 
-网页更新仅接受与设备架构一致的静态 Meridian 程序，校验大小、SHA-256 与格式；需要服务脚本启用更新支持。更新过程保留原程序并备份数据库，失败时尝试恢复。核心扩展与服务脚本需单独部署。
+域名分流推演基于当前配置，不发起测试连接。IP、端口及进程等条件标记为未评估，结果不代表实际连接命中。
+
+网页更新从官方 GitHub Release 获取匹配架构的程序，校验大小、SHA-256、格式及版本，完成后由管理员确认安装。默认使用已配置的下载代理；未配置时使用本机 Mihomo。可切换直连，代理失败时不自动改用直连。
+
+更新需配套服务脚本支持。安装前保留原程序并备份数据库，失败时尝试恢复。网页更新仅替换 Meridian，核心扩展与服务脚本需单独部署。
 
 ## 运行要求
 
-需要 root 权限、iptables 及对应的内核网络功能。Web SSH、访问控制和服务管理还依赖目标设备的本机服务与固件。SR7410 是已适配设备，其他 Linux AArch64 路由器需验证接口、防火墙和服务配置，不保证所有型号均可直接使用。
+需要 root 权限、iptables 及相应内核网络功能。Web SSH、访问控制和服务管理依赖设备固件与本机服务。SR7410 已完成适配；其他 Linux AArch64 路由器需验证接口、防火墙和服务配置。
 
 ## 构建
 
@@ -37,7 +40,7 @@ sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 sh ./scripts/build-router-release.sh "$PWD/target/router-release"
 ```
 
-输出目录包含 `meridian` 和 SHA-256 校验清单。脚本仅生成本地产物。Mihomo 核心需单独安装，并在管理页面设置可执行文件和数据目录。
+产物包括 `meridian`、发布资产 `meridian-linux-arm64` 与校验清单 `SHA256SUMS`。将发布资产和校验清单上传至正式 GitHub Release 后，可通过网页检查和下载。Mihomo 核心需单独部署，并配置可执行文件路径与数据目录。
 
 ## 许可证
 

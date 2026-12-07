@@ -339,7 +339,7 @@ mod security_tests {
         assert!(version.starts_with("HTTP/1.1 200"));
         let metadata: serde_json::Value =
             serde_json::from_str(version.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(metadata["version"], "1.0");
+        assert_eq!(metadata["version"], "1.1");
         assert_eq!(metadata["repository_url"], crate::project::REPOSITORY_URL);
         let settings = f
             .request("GET", &f.path("/api/security/settings"), "", &header, true)
@@ -1625,6 +1625,26 @@ async fn handle_http(
             let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), "status".into(), Vec::new(), mihomo.settings().binary_path).await;
             terminal_json(&mut stream, result).await
         }
+        ("POST", "/api/project/update/download") => {
+            let proxy = match crate::project_update::download_proxy(body) {
+                Ok(proxy) => proxy, Err(error) => return terminal_json(&mut stream, Err(error)).await,
+            };
+            let settings = mihomo.settings();
+            let profile = match crate::project::DownloadProfile::from_settings(&settings, proxy) {
+                Ok(profile) => profile, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
+            };
+            let owner = sid.as_ref().unwrap().clone();
+            let worker_owner = owner.clone();
+            let state_path = state.state_path.clone();
+            let response = match management_operations::operations().start(&owner, async move {
+                let result = crate::project_update::download_candidate(state_path, worker_owner, settings.binary_path, profile).await;
+                match result { Ok(value) => (200, value), Err((code, error)) => (code, serde_json::json!({"ok":false,"error":error})) }
+            }) {
+                Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
+                Err(response) => response.into(),
+            };
+            operation_json(&mut stream, response).await
+        }
         ("POST", "/api/project/update/begin" | "/api/project/update/chunk" | "/api/project/update/validate" | "/api/project/update/install" | "/api/project/update/rollback") => {
             let action = path.rsplit('/').next().unwrap().to_owned();
             let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), action, body.to_vec(), mihomo.settings().binary_path).await;
@@ -1634,11 +1654,14 @@ async fn handle_http(
             terminal_json(&mut stream, Ok(serde_json::json!({"ok":true,"version":crate::project::version(),"repository_url":crate::project::REPOSITORY_URL}))).await
         }
         ("GET", "/api/project/releases/latest") => {
-            let result = match crate::project::release_checker() {
-                Ok(checker) => checker.latest().await.map(|status| serde_json::to_value(status).unwrap()),
-                Err(error) => Err(error),
+            let proxy = match crate::project::proxy_query(raw_path) {
+                Ok(proxy) => proxy, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
             };
-            terminal_json(&mut stream, result.map_err(|error| (502, error.to_owned()))).await
+            let profile = match crate::project::DownloadProfile::from_settings(&mihomo.settings(), proxy) {
+                Ok(profile) => profile, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
+            };
+            let result = crate::project::release_checker().latest(&profile).await.map(|status| serde_json::to_value(status).unwrap());
+            terminal_json(&mut stream, result.map_err(|error| (502, error.into()))).await
         }
         ("GET", "/api/session") => {
             terminal_json(

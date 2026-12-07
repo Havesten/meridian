@@ -10,7 +10,7 @@ const mhRenderKeys = new Map();
 const mhLabels = {Selector:'手动选择', URLTest:'自动测速', Fallback:'故障切换', LoadBalance:'负载均衡'};
 
 function showMihomoTab(name) {
-  const descriptions = {overview:['概览','查看设备与网络状态。'],policies:['分流策略','管理策略组与代理出口。'],subscriptions:['订阅节点','管理订阅，查看节点连接状态。'],dns:['DNS','配置解析模式与上游服务。'],rules:['规则','管理分流配置与规则源。'],blocking:['拦截列表','管理域名拦截与 DNS 归零规则。'],traffic:['流量统计','查看用量与上传、下载占比。'],settings:['运行设置','设置服务、端口与定时任务。'],access:['访问控制','管理远程入口与登录保护。'],terminal:['SSH 终端','管理设备终端会话。'],ads:['广告拦截','管理广告域名策略。'],about:['关于','了解 Meridian，查看版本更新。']};
+  const descriptions = {overview:['概览','设备与网络运行状态。'],policies:['分流策略','管理策略组与代理出口。'],subscriptions:['订阅节点','管理订阅及节点状态。'],dns:['DNS','配置解析模式与上游服务。'],rules:['规则','管理分流配置与规则源。'],blocking:['拦截列表','管理域名拦截与 DNS 归零规则。'],traffic:['流量统计','查看用量与上传、下载占比。'],settings:['运行设置','配置服务、端口与定时任务。'],access:['访问控制','管理远程入口与登录保护。'],terminal:['SSH 终端','管理设备终端会话。'],ads:['广告拦截','管理广告域名策略。'],about:['关于','版本信息与软件更新。']};
   if (!descriptions[name]) return;
   mhCurrentTab = name;
   const terminalPane = document.querySelector('[data-mh-pane="terminal"]');
@@ -63,10 +63,10 @@ async function loadAdRulesStatus(){
   try{
     const r=await apiFetch('/api/mihomo');
     const d=await r.json();
-    if(!r.ok||d.ok===false)throw new Error(d.error||'策略状态读取失败');
+    if(!r.ok||d.ok===false)throw new Error(d.error||'获取策略状态失败');
     if(request!==adRulesStatusRequest||adRulesBusy)return;
     renderAdRulesState(d.ad_rules||{});
-  }catch(e){if(request!==adRulesStatusRequest||adRulesBusy)return;badge.textContent='状态读取失败';badge.className='badge warn';document.getElementById('ad-rules-enabled').disabled=true;document.getElementById('ad-rules-error').textContent=e.message;}
+  }catch(e){if(request!==adRulesStatusRequest||adRulesBusy)return;badge.textContent='获取状态失败';badge.className='badge warn';document.getElementById('ad-rules-enabled').disabled=true;document.getElementById('ad-rules-error').textContent=e.message;}
 }
 
 async function toggleAdRules(){
@@ -83,8 +83,8 @@ async function toggleAdRules(){
     if(!r.ok||d.ok===false)throw new Error(d.error||'广告策略开关保存失败');
     renderAdRulesState(d.ad_rules||{});
     for(const settings of [mihomoSettings,mhSavedSettings])if(settings)settings.ad_rules_enabled=adRulesState.enabled;
-    toast(adRulesState.enabled?'广告策略已开启':'广告策略已关闭，规则与记录已保留');
-  }catch(e){renderAdRulesState(previous);error.textContent=e.message||'广告策略开关保存失败，已恢复原状态。';}
+    toast(adRulesState.enabled?'广告策略已启用':'广告策略已关闭，保留规则及记录');
+  }catch(e){renderAdRulesState(previous);error.textContent=e.message||'广告策略保存失败，已恢复原状态。';}
   finally{adRulesBusy=false;updateAdRulesControls();}
 }
 document.addEventListener('change',event=>{if(event.target.id==='ad-rules-enabled')toggleAdRules();});
@@ -102,15 +102,15 @@ async function runAdRules(operation){
     const r=await apiFetch(endpoint,{method:'POST',body:JSON.stringify({url})});
     const d=await r.json();
     if(!r.ok||d.ok===false)throw new Error(d.error||'策略校验失败');
-    if(d.result_omitted){if(d.ad_rules)renderAdRulesState(d.ad_rules);preview.textContent=operation==='import'?'导入操作已完成，策略状态已刷新。':'校验操作已完成。详细结果未保留，请按需重新验证。';return;}
+    if(d.result_omitted){if(d.ad_rules)renderAdRulesState(d.ad_rules);preview.textContent=operation==='import'?'导入完成，策略状态已刷新。':'校验完成，详细结果未保留，可重新验证。';return;}
     const count=Number(d.rule_count)||0;
     const sample=Array.isArray(d.preview)?d.preview.slice(0,8):[];
     preview.textContent='校验通过：'+count.toLocaleString()+' 条规则'+(sample.length?'。示例：'+sample.join('、'):'。');
     if(operation==='import'){
       renderAdRulesState(d.ad_rules||{});
-      toast(adRulesState.enabled?'广告拦截策略已导入并启用':'广告拦截策略已导入，当前保持关闭');
-    }else toast('策略校验通过，尚未应用');
-  }catch(e){error.textContent=e.message||'策略校验失败；当前策略未变更。';}
+      toast(adRulesState.enabled?'广告策略已导入并启用':'广告策略已导入，保持关闭');
+    }else toast('策略校验通过，尚未导入');
+  }catch(e){error.textContent=e.message||'策略校验失败，当前策略未变更。';}
   finally{adRulesBusy=false;updateAdRulesControls();}
 }
 function validateAdRules(){return runAdRules('validate');}
@@ -138,22 +138,22 @@ async function loadAdBlockRecords(force=false){
   try{
     const r=await apiFetch('/api/mihomo/ad-block-records');
     const d=await r.json();
-    if(!r.ok||d.ok===false)throw new Error(d.error||'拦截记录读取失败');
+    if(!r.ok||d.ok===false)throw new Error(d.error||'获取拦截记录失败');
     renderAdBlockRecords(d.records);
     status.textContent=(d.records||[]).length?'共 '+d.records.length+' 条记录（按时间倒序）':'尚无广告策略拦截记录。';
     if(d.storage){
       const storage=d.storage;
       if(storage.pending)status.textContent+=' · '+storage.pending+' 条等待保存';
       if(storage.dropped)status.textContent+=' · 队列已丢弃 '+storage.dropped+' 条';
-      if(storage.clear_pending)status.textContent+=' · 正在重试清除';
+      if(storage.clear_pending)status.textContent+=' · 正在重试清除记录';
       if(storage.last_error)status.textContent+=' · 存储暂不可用，正在重试';
     }
-  }catch(e){status.textContent=e.message||'拦截记录读取失败。';}
+  }catch(e){status.textContent=e.message||'获取拦截记录失败。';}
   finally{adRecordsLoading=false;pane.setAttribute('aria-busy','false');}
 }
 
 async function clearAdBlockRecords(){
-  if(!window.confirm('确定清除已保存的广告拦截记录？'))return;
+  if(!window.confirm('确认清除已保存的广告拦截记录？'))return;
   const status=document.getElementById('ad-records-status');
   try{
     const r=await apiFetch('/api/mihomo/ad-block-records/clear',{method:'POST'});
@@ -186,13 +186,13 @@ function updateMihomoOverview(status) {
   const active = !!status.redirect_enabled;
   const button = document.getElementById('mh-transparent-btn');
   button.disabled = false;
-  button.textContent = active ? '关闭 LAN 代理' : '开启 LAN 代理';
+  button.textContent = active ? '关闭 LAN 接管' : '启用 LAN 接管';
   button.className = active ? '' : 'sec';
   const lan = validMihomoLanInterface(status.lan_interface) ? ' · ' + status.lan_interface : '';
-  document.getElementById('mh-routing-state').textContent = (active ? 'LAN 接管 · 已开启 IPv4 TCP / DNS' : 'LAN 接管 · 关闭') + lan;
+  document.getElementById('mh-routing-state').textContent = (active ? 'LAN 接管 · 已启用 IPv4 TCP / DNS' : 'LAN 接管 · 已关闭') + lan;
   document.getElementById('mh-entry-help').textContent = active
     ? 'IPv4 TCP 与 DNS 已按分流规则处理。'
-    : 'LAN 接管已关闭，仍可使用已配置的手动代理入口。';
+    : 'LAN 接管已关闭，手动代理仍可用。';
   document.getElementById('overview-core-state').textContent=status.running?'核心运行中':'核心未运行';
   document.getElementById('core-dot').classList.toggle('running',!!status.running);
   document.getElementById('overview-rule-state').textContent=status.quanx_enabled===false?'QX 分流已关闭':status.quanx_last_error?'最近更新未完成':status.quanx_last_update_unix?'分流规则已加载':'尚无更新记录';
@@ -219,7 +219,7 @@ async function toggleMihomoRedirect() {
     document.getElementById('mh-redirect-enabled').checked = d.settings.redirect_enabled;
     renderMihomoStatus(d.status);
     await loadMihomoRuntime();
-    toast(d.status.redirect_enabled ? 'LAN 代理已开启' : 'LAN 代理已关闭');
+    toast(d.status.redirect_enabled ? 'LAN 接管已启用' : 'LAN 接管已关闭');
   } catch (error) { toast(error.message); }
   finally { mhBusy = false; button.disabled = false; }
 }
@@ -241,7 +241,7 @@ async function loadMihomoRuntime(showError=false, forceFull=false) {
     if(full&&d.runtime.topology_unchanged&&(!version||d.runtime.topology_version!==version)){refreshTopology=true;return;}
     acceptMihomoRuntime(d.runtime, !full);
     refreshTopology = !full && d.runtime.running && (d.runtime.node_count == null || d.runtime.group_count == null);
-    document.getElementById('mh-runtime-error').textContent = d.runtime.running ? '' : '核心已停止。请到运行设置启动核心。';
+    document.getElementById('mh-runtime-error').textContent = d.runtime.running ? '' : '核心已停止，请在运行设置中启动。';
   } catch (error) {
     document.getElementById('mh-runtime-error').textContent = error.message+'。'+staleReadMessage(url);
     if (showError) toast(error.message);
@@ -317,7 +317,7 @@ function renderMihomoCandidates() {
   document.getElementById('mh-policy-title').textContent = group?.name || '选择策略组';
   document.getElementById('mh-test-group').disabled = !group || mhBusy;
   document.getElementById('mh-policy-current').textContent = group
-    ? empty ? '没有匹配节点，已阻止连接。请检查订阅或编辑该组的筛选条件。'
+    ? empty ? '无匹配节点，已阻止连接。请检查订阅或筛选条件。'
       : (mhLabels[group.group_type] || group.group_type) + ' · 当前 ' + (group.selected || '由核心选路') + ' · ' + group.members.length + ' 个候选'
     : '';
   const query = document.getElementById('mh-policy-search').value.trim().toLowerCase();
@@ -330,7 +330,7 @@ function renderMihomoCandidates() {
     return '<button class="mh-candidate ' + (name === group.selected ? 'on' : '') + '" data-name="' + esc(name) + '" ' +
       (group.group_type !== 'Selector' || mhBusy ? 'disabled' : '') + ' data-command="selectMihomoNode(this.dataset.name)"><strong>' +
       esc(name) + '</strong><span>' + esc(info) + '</span></button>';
-  }).join('') + (members.length > 200 ? '<p class="muted mh-caption">仅显示前 200 项。可通过搜索查找其他节点。</p>' : '') || '<p class="muted">没有匹配节点，请检查订阅或筛选条件。</p>';
+  }).join('') + (members.length > 200 ? '<p class="muted mh-caption">显示前 200 项，可搜索其他节点。</p>' : '') || '<p class="muted">无匹配节点，请检查订阅或筛选条件。</p>';
 }
 
 async function selectMihomoNode(name) {
@@ -352,8 +352,8 @@ function renderMihomoNodes() {
     '<tr><td>' + esc(n.name) + '</td><td>' + esc(n.node_type) + '</td><td>' + esc(n.provider) + '</td><td>' +
     (n.delay_ms ? n.delay_ms + ' ms' : n.alive === false ? '未通过' : '未测速') + '</td><td><button class="sec sm" data-name="' +
     esc(n.name) + '" data-command="testMihomoNode(this)">测试</button></td></tr>'
-  ).join('') || '<tr><td colspan="5" class="muted">暂无匹配节点。保存订阅后，请选择“立即更新”。</td></tr>';
-  if (nodes.length > 300) document.getElementById('mh-nodes').innerHTML += '<tr><td colspan="5">共 ' + nodes.length + ' 项，显示前 300 项；搜索可定位其他节点。</td></tr>';
+  ).join('') || '<tr><td colspan="5" class="muted">暂无匹配节点。保存订阅后选择“立即更新”。</td></tr>';
+  if (nodes.length > 300) document.getElementById('mh-nodes').innerHTML += '<tr><td colspan="5">共 ' + nodes.length + ' 项，显示前 300 项，可搜索其他节点。</td></tr>';
 }
 
 async function mihomoControl(path, body) {
@@ -382,7 +382,7 @@ async function testMihomoNode(button) {
   button.textContent = '测试中…';
   try {
     const d = await mihomoControl('/api/mihomo/delay', {name:button.dataset.name});
-    if(d.result_omitted){if(d.runtime)acceptMihomoRuntime(d.runtime);toast('测试已完成，详细结果未保留。节点状态已刷新');return;}
+    if(d.result_omitted){if(d.runtime)acceptMihomoRuntime(d.runtime);toast('测试完成，节点状态已刷新，详细结果未保留');return;}
     toast(button.dataset.name + ' · HTTPS 连通 ' + d.delay_ms + ' ms');
     const node = mhRuntime.nodes.find(n => n.name === button.dataset.name);
     if (node) { node.delay_ms = d.delay_ms; node.alive = true; }
@@ -426,7 +426,7 @@ function renderMihomoBlocking(settings) {
   mhBlockingDraft = structuredClone(settings.blocking || {enabled:false, entries:[]});
   mhBlockingDraft.entries = mhBlockingDraft.entries || [];
   document.getElementById('mh-blocking-enabled').checked = !!mhBlockingDraft.enabled;
-  document.getElementById('blocking-draft-status').textContent = '设置已同步';
+  document.getElementById('blocking-draft-status').textContent = '配置已同步';
   document.getElementById('blocking-error').textContent = '';
   cancelBlockingEdit();
   renderBlockingEntries();
@@ -437,15 +437,15 @@ function readMihomoBlockingSettings() {
 }
 
 function markBlockingDraft() {
-  document.getElementById('blocking-draft-status').textContent = '有未保存的变更';
+  document.getElementById('blocking-draft-status').textContent = '存在未保存变更';
 }
 
 function updateBlockingMatchHelp() {
   const wildcard = document.getElementById('blocking-match-type').value === 'wildcard_domain';
   document.getElementById('blocking-target').placeholder = wildcard ? '*.example.com' : 'example.com';
   document.getElementById('blocking-match-help').textContent = wildcard
-    ? '填写 *.example.com，匹配任意层级子域名，不包含 example.com 本身。需要拦截主域名时请另加一条精确域名规则。'
-    : '精确域名仅匹配该域名，不含子域名。';
+    ? '*.example.com 匹配任意层级子域名，不含 example.com。拦截主域名须另建精确规则。'
+    : '精确匹配不含子域名。';
 }
 
 function cancelBlockingEdit() {
@@ -531,7 +531,7 @@ function submitBlockingEntry(event) {
     if(match_type==='wildcard_domain'&&!target.startsWith('*.'))throw new Error('泛域名请使用 *.example.com 格式。');
     if(!host||target.length>253||!host.includes('.')||!host.split('.').every(part=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)))throw new Error('请输入有效域名，不含协议、端口、路径或空格；中文域名请先转为 Punycode。');
     if(label.length>120||/[\u0000-\u001f\u007f]/.test(label))throw new Error('备注不能超过 120 个字符或含控制字符。');
-    if(mhBlockingDraft.entries.some(entry=>entry.id!==mhBlockingEditingId&&entry.match_type===match_type&&entry.target===target))throw new Error('列表中已有相同域名和匹配类型，请编辑现有条目。');
+    if(mhBlockingDraft.entries.some(entry=>entry.id!==mhBlockingEditingId&&entry.match_type===match_type&&entry.target===target))throw new Error('已存在相同域名及匹配类型，请编辑原条目。');
     const existing=mhBlockingDraft.entries.find(entry=>entry.id===mhBlockingEditingId);
     if(!existing&&mhBlockingDraft.entries.length>=512)throw new Error('最多可保存 512 条拦截规则。');
     const random=new Uint8Array(16);if(!existing)crypto.getRandomValues(random);
@@ -586,8 +586,8 @@ function updateTrafficMonths(months,selected) {
 
 function renderTrafficSummary(data) {
   data=data&&typeof data==='object'?data:{};
-  document.getElementById('traffic-error').textContent=data.storage_error?'统计记录保存失败，重启后可能丢失。'+(typeof data.storage_error==='string'?' '+data.storage_error.slice(0,240):''):'';
-  document.getElementById('traffic-proxy-scope').textContent=typeof data.proxy_description==='string'?data.proxy_description:'仅统计经过代理节点的连接，不含 DIRECT。';
+  document.getElementById('traffic-error').textContent=data.storage_error?'统计保存失败，重启后可能丢失。'+(typeof data.storage_error==='string'?' '+data.storage_error.slice(0,240):''):'';
+  document.getElementById('traffic-proxy-scope').textContent=typeof data.proxy_description==='string'?data.proxy_description:'统计代理节点连接，不含 DIRECT。';
   const unavailable=data.proxy_counter_available===false;
   document.getElementById('traffic-proxy-availability').hidden=!unavailable;
   document.getElementById('traffic-proxy-availability').textContent=unavailable?'代理计数暂不可用，保留已采集数据。':'';
@@ -609,8 +609,8 @@ function renderTrafficSummary(data) {
     chart.setAttribute('aria-label',valid?'上传 '+up.toFixed(1)+'%，下载 '+down.toFixed(1)+'%':'暂无采样数据');
   }
   document.getElementById('traffic-range').textContent=data.start_unix&&data.end_unix?trafficDate(data.start_unix)+' — '+trafficDate(Math.max(data.start_unix,data.end_unix-1)):'等待采样';
-  document.getElementById('traffic-status').textContent=!data.last_sample_unix?'等待首次采样。':(data.partial?'此周期记录不完整，当前显示已记录用量。':'显示此周期已记录用量。')+' 最近采样 '+trafficDate(data.last_sample_unix,true)+'。';
-  document.getElementById('traffic-since').textContent=data.observed_since_unix?'开始统计于 '+trafficDate(data.observed_since_unix,true)+'；历史数据保存在设备存储中。':'暂无历史记录。';
+  document.getElementById('traffic-status').textContent=!data.last_sample_unix?'等待首次采样。':(data.partial?'本周期记录不完整，仅显示已记录用量。':'显示本周期已记录用量。')+' 最近采样 '+trafficDate(data.last_sample_unix,true)+'。';
+  document.getElementById('traffic-since').textContent=data.observed_since_unix?'统计始于 '+trafficDate(data.observed_since_unix,true)+'；历史记录保存在设备中。':'暂无历史记录。';
 }
 
 async function loadTrafficStats(force=false) {
@@ -627,10 +627,10 @@ async function loadTrafficStats(force=false) {
   try {
     const r=await apiFetch('/api/traffic?period='+encodeURIComponent(period)+(period==='month'?'&month='+encodeURIComponent(month):''));
     const raw=await r.json();
-    if(!r.ok||raw?.ok===false)throw new Error(raw?.error||'流量统计读取失败');
+    if(!r.ok||raw?.ok===false)throw new Error(raw?.error||'获取流量统计失败');
     if(request!==mhTrafficRequest)return;
     renderTrafficSummary(raw&&typeof raw==='object'&&Object.prototype.hasOwnProperty.call(raw,'traffic')?{...(raw.traffic||{}),storage_error:raw.storage_error??raw.traffic?.storage_error}:raw);
-  } catch(e) {if(request===mhTrafficRequest){document.getElementById('traffic-error').textContent=e.message;document.getElementById('traffic-status').textContent='读取失败。当前显示上次读取结果。';}}
+  } catch(e) {if(request===mhTrafficRequest){document.getElementById('traffic-error').textContent=e.message;document.getElementById('traffic-status').textContent='获取失败，当前显示上次获取结果。';}}
   finally {if(request===mhTrafficRequest){mhTrafficLoading=false;pane.setAttribute('aria-busy','false');}}
 }
 
@@ -656,9 +656,9 @@ function readMihomoPolicyEditor() {
 
 function removeMihomoPolicy(index) {
   const original = mhPolicyBase[index];
-  if (original.imported) { toast('模板组会随规则更新；修改类型或筛选后保存即可自定义'); return; }
+  if (original.imported) { toast('模板组随规则更新，修改类型或筛选后保存为本地配置'); return; }
   const settings = readMihomoSettings();
   settings.proxy_groups = settings.proxy_groups.filter(g => g.name !== original.name);
   renderMihomoSettings(settings);
-  toast('本地组已移除，保存后生效；同名模板组将自动恢复');
+  toast('本地组已移除，保存后恢复同名模板组');
 }

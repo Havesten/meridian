@@ -15,6 +15,9 @@ let lastCoreTraffic = null;
 let projectVersion = null;
 let projectVersionLoading = null;
 let projectReleaseLoading = false;
+let projectReleaseState = null;
+let projectReleaseProxy = null;
+let projectReleaseGeneration = 0;
 let mihomoSavePromise = null;
 let restoringOperations = false;
 let operationNotice = '';
@@ -23,7 +26,7 @@ const readHealth = new Map();
 const pendingOperations = new Map();
 const operationWaiters = new Map();
 const operationStorageKey = 'meridian.operations.v1';
-const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules'};
+const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules','/api/project/update/download':'project-download'};
 const element = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSpeed = value => { if (!Number.isFinite(value)) return '—'; const n=Math.max(0,value);return n<1024?Math.round(n)+' B/s':n<1048576?(n/1024).toFixed(1)+' KB/s':(n/1048576).toFixed(2)+' MB/s'; };
@@ -46,7 +49,7 @@ async function readApiResponse(url,options={},timeoutMs=12000){
     const buffered=new Response(body||null,{status:response.status,statusText:response.statusText,headers:response.headers});
     if(response.status>=500||response.status===429)readFailed(url);else if(response.ok)readSucceeded(url);
     return buffered;
-  }catch(error){readFailed(url);throw new Error(timedOut?'读取超时，请稍后重试':source?.aborted?'读取已取消':'连接中断，请稍后重试');}
+  }catch(error){readFailed(url);throw new Error(timedOut?'请求超时，请稍后重试':source?.aborted?'请求已取消':'连接中断，请稍后重试');}
   finally{clearTimeout(timer);if(source)source.removeEventListener('abort',abort);}
 }
 function persistOperations(){try{sessionStorage.setItem(operationStorageKey,JSON.stringify([...pendingOperations.values()]));}catch(_){}}
@@ -58,8 +61,9 @@ function restoreOperationRecords(){
 function renderOperationState(){
   const box=element('operation-state'),text=element('operation-status'),button=element('operation-resume');if(!box||!text||!button)return;
   box.hidden=!pendingOperations.size&&!operationNotice;
-  text.textContent=pendingOperations.size?(operationWaiters.size?'操作正在后台执行，请等待完成。':'后台操作尚未确认完成，请继续查看，勿重复提交。'):operationNotice;
+  text.textContent=pendingOperations.size?(operationWaiters.size?'操作正在执行，请稍候。':'操作结果待确认，请查询进度，勿重复提交。'):operationNotice;
   button.hidden=!pendingOperations.size;button.disabled=operationWaiters.size>0||restoringOperations;
+  updatePackageControls();
 }
 function waitManagementOperation(id){
   if(operationWaiters.has(id))return operationWaiters.get(id);
@@ -70,11 +74,11 @@ function waitManagementOperation(id){
       if(document.hidden)continue;
       const response=await readApiResponse('/api/mihomo/operations?id='+id,{credentials:'same-origin',cache:'no-store'});
       if(response.status===401){clearPendingOperations();managementToken='';showLogin();throw new Error('登录已过期，请重新登录');}
-      if(response.status>=500||response.status===429)throw new Error('后台操作状态暂不可用。请继续查看，勿重复提交');
+      if(response.status>=500||response.status===429)throw new Error('暂无法获取操作状态，请查询进度，勿重复提交');
       if(response.status!==202){pendingOperations.delete(id);persistOperations();return response;}
-      const progress=await response.json();if(!progress.pending||progress.operation_id!==id)throw new Error('后台操作状态无效，请刷新状态');
+      const progress=await response.json();if(!progress.pending||progress.operation_id!==id)throw new Error('操作状态无效，请获取状态');
     }
-    throw new Error('操作仍在后台执行。请继续查看，勿重复提交');
+    throw new Error('操作仍在执行，请查询进度，勿重复提交');
   })().catch(error=>{operationNotice=error.message;throw error;}).finally(()=>{operationWaiters.delete(id);renderOperationState();});
   operationWaiters.set(id,work);renderOperationState();return work;
 }
@@ -83,12 +87,13 @@ async function resumeManagementOperations(){
   try{
     await Promise.all([...pendingOperations.keys()].map(async id=>{
       try{const kind=pendingOperations.get(id)?.kind,response=await waitManagementOperation(id);let data=await response.json();
-        if(!response.ok||!data.ok)throw new Error(data.error||'后台操作未完成，请检查当前状态');
+        if(!response.ok||!data.ok)throw new Error(data.error||'操作未完成，请获取状态');
         data=await refreshOperationResult(kind,data);
         if(data.settings)acceptSavedMihomoSettings(data,mhSavedSettings||{},new Map());else if(data.status)renderMihomoStatus(data.status);
         if(data.runtime)acceptMihomoRuntime(data.runtime);if(data.ad_rules)renderAdRulesState(data.ad_rules);
         if(data.providers&&kind==='rules')renderRuleProviders(data.providers,data.error);
-        operationNotice='后台操作已完成。';
+        if(kind==='project-download')acceptDownloadedPackage(data);
+        operationNotice='操作已完成。';
       }catch(error){operationNotice=error.message;}
     }));
   }finally{restoringOperations=false;renderOperationState();}
@@ -105,7 +110,7 @@ async function apiFetch(url,options={}){
   }
   let response;
   try{response=await(read?readApiResponse(url,opts):fetch(url,opts));}
-  catch(error){if(read)throw error;throw new Error('连接中断，操作结果尚未确认。请刷新状态，勿重复提交');}
+  catch(error){if(read)throw error;throw new Error('连接中断，操作结果待确认。请获取状态，勿重复提交');}
   if(response.status===202){
     const progress=await response.clone().json();
     if(progress.pending&&/^[a-f0-9]{32}$/.test(progress.operation_id||'')){
@@ -123,9 +128,9 @@ async function apiFetch(url,options={}){
 }
 async function refreshOperationResult(kind,data){
   if(!data.refresh_required)return data;
-  const url=kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
+  const url=kind==='project-download'?'/api/project/update/status':kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
   try{const response=await apiFetch(url),current=await response.json();if(!response.ok||current.ok===false)throw new Error();return {...data,...current,refresh_required:true,result_omitted:true};}
-  catch(_){throw new Error('后台操作已完成，最新状态尚未取得。请刷新状态，勿重复提交');}
+  catch(_){throw new Error('操作已完成，最新状态待确认。请获取状态，勿重复提交');}
 }
 function renderProjectVersion(version){
   if(typeof version!=='string'||!version.trim()||version.length>48||/[\x00-\x1f\x7f]/.test(version))throw new Error('版本信息无效');
@@ -140,10 +145,10 @@ async function loadProjectVersion(){
     try{
       const r=await apiFetch('/api/project/version');
       const d=await r.json();
-      if(!r.ok||d.ok===false)throw new Error(d.error||'版本信息读取失败');
+      if(!r.ok||d.ok===false)throw new Error(d.error||'获取版本信息失败');
       renderProjectVersion(d.version);
       element('project-version-error').textContent='';
-    }catch(e){element('project-version-error').textContent=e.message||'版本信息读取失败';}
+    }catch(e){element('project-version-error').textContent=e.message||'获取版本信息失败';}
   })().finally(()=>{projectVersionLoading=null;});
   return projectVersionLoading;
 }
@@ -155,27 +160,49 @@ function projectReleaseUrl(value){
   }catch(_){return null;}
 }
 async function checkProjectUpdates(){
-  if(projectReleaseLoading)return;
+  if(projectReleaseLoading||updatePackageBusy||updatePackageLoading||pendingPackageDownload())return;
   projectReleaseLoading=true;
+  const generation=++projectReleaseGeneration,proxy=element('project-update-proxy').checked;
+  projectReleaseState=null;projectReleaseProxy=null;
   const button=element('project-check-updates'),status=element('project-update-status'),link=element('project-release-link');
-  button.disabled=true;button.textContent='检查中…';
+  updateProjectReleaseControls();button.textContent='检查中…';
   status.textContent='正在检查更新…';
-  element('project-update-checked').textContent='';link.hidden=true;link.removeAttribute('href');
+  element('project-update-checked').textContent='';element('project-download-details').textContent='';link.hidden=true;link.removeAttribute('href');
   try{
-    const r=await apiFetch('/api/project/releases/latest');
+    const r=await apiFetch('/api/project/releases/latest?proxy='+proxy);
     const d=await r.json();
+    if(generation!==projectReleaseGeneration||proxy!==element('project-update-proxy').checked)return;
     if(!r.ok||d.ok===false)throw new Error(d.error||'更新检查失败，请稍后重试');
     if(d.current_version)renderProjectVersion(d.current_version);
-    if(d.latest_version===null||d.no_release){status.textContent='暂无发布版本。';}
+    if(d.latest_version===null||d.no_release){status.textContent='暂无正式版本。';}
     else if(typeof d.latest_version==='string'&&d.latest_version.length<=80){
-      status.textContent=d.update_available?'新版本 '+d.latest_version+' 已发布。':'当前无需更新。GitHub 最新版本：'+d.latest_version+'。';
+      status.textContent=d.update_available?'新版本 '+d.latest_version+' 已发布。'+(d.download_available?'':'暂无兼容更新文件。'):'无需更新。最新发布：'+d.latest_version+'。';
       const releaseUrl=projectReleaseUrl(d.release_url);
       if(releaseUrl){link.href=releaseUrl;link.hidden=false;}
     }else{throw new Error('发布信息无效');}
+    projectReleaseState=d;projectReleaseProxy=proxy;
+    element('project-download-details').textContent=d.update_available&&d.download_available&&typeof d.asset_name==='string'?d.asset_name+' · '+displaySize(d.download_size):'';
     const checked=Number(d.checked_at);
     if(Number.isFinite(checked)&&checked>0)element('project-update-checked').textContent='上次检查：'+new Date(checked*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'});
-  }catch(e){status.textContent=e.message||'更新检查失败，请稍后重试';}
-  finally{projectReleaseLoading=false;button.disabled=false;button.textContent='检查更新';}
+  }catch(e){if(generation===projectReleaseGeneration){projectReleaseState=null;status.textContent=e.message||'更新检查失败，请稍后重试';}}
+  finally{projectReleaseLoading=false;button.textContent='检查更新';updateProjectReleaseControls();}
+}
+function projectProxyChanged(){
+  ++projectReleaseGeneration;projectReleaseState=null;projectReleaseProxy=null;
+  element('project-update-status').textContent='下载方式已更改，请重新检查。';
+  element('project-update-checked').textContent='';element('project-download-details').textContent='';
+  element('project-release-link').hidden=true;element('project-release-link').removeAttribute('href');
+  updateProjectReleaseControls();
+}
+function pendingPackageDownload(){return [...pendingOperations.values()].some(operation=>operation.kind==='project-download');}
+function packageUpdateScheduled(){return ['scheduled','stopping','backing_up','installing','starting','recovering','restarting','rolling_back'].includes(updatePackageState?.phase);}
+function projectDownloadAvailable(){return !!projectReleaseState&&!projectReleaseState.no_release&&projectReleaseState.update_available===true&&projectReleaseState.download_available===true&&typeof projectReleaseState.latest_version==='string'&&projectReleaseProxy===element('project-update-proxy').checked;}
+function updateProjectReleaseControls(){
+  const busy=updatePackageBusy||updatePackageLoading||pendingPackageDownload()||updatePackageState?.downloading===true;
+  element('project-check-updates').disabled=projectReleaseLoading||busy;
+  element('project-update-proxy').disabled=busy;
+  const download=element('project-download-update');download.hidden=!projectDownloadAvailable();
+  download.disabled=!projectDownloadAvailable()||projectReleaseLoading||busy||updatePackageUncertain||packageUpdateScheduled()||updatePackageState?.supported===false;
 }
 let ruleProvidersLoading=false;
 let ruleProvidersState=[];
@@ -201,12 +228,12 @@ function renderRuleProviders(providers,error=''){
     if(provider.error){const failure=document.createElement('p');failure.className='error-text mh-caption';failure.textContent=String(provider.error);detail.append(failure);}
     const button=document.createElement('button');button.className='sec sm';button.textContent=ruleProviderJobs.has(provider.name)?'刷新中…':'刷新此源';button.disabled=!provider.refreshable||!provider.enabled||ruleProviderJobs.has(provider.name);button.dataset.name=String(provider.name||'');button.dataset.command='refreshRuleSource(this.dataset.name)';item.append(detail,button);list.append(item);
   }
-  if(!ruleProvidersState.length){const empty=document.createElement('p');empty.className='muted mh-caption';empty.textContent='尚无已配置的额外规则源或广告规则。';list.append(empty);}
-  element('rule-source-status').textContent=error||'仅显示已配置的额外规则源与广告规则。QX 分流由配置编译。';
+  if(!ruleProvidersState.length){const empty=document.createElement('p');empty.className='muted mh-caption';empty.textContent='未配置额外规则源或广告规则。';list.append(empty);}
+  element('rule-source-status').textContent=error||'显示额外规则源及广告规则，不含 QX 分流。';
 }
 async function loadRuleProviders(){
   if(ruleProvidersLoading)return;ruleProvidersLoading=true;element('rule-source-refresh').disabled=true;
-  try{const r=await apiFetch('/api/rules/providers'),d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'规则源状态读取失败');renderRuleProviders(d.providers,d.error);}
+  try{const r=await apiFetch('/api/rules/providers'),d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'获取规则源状态失败');renderRuleProviders(d.providers,d.error);}
   catch(error){element('rule-source-status').textContent=error.message+'。'+staleReadMessage('/api/rules/providers');}
   finally{ruleProvidersLoading=false;element('rule-source-refresh').disabled=false;}
 }
@@ -223,70 +250,88 @@ async function inspectDomainRules(){
   if(!domain||domain.length>253||/[\s/:?#@]/.test(domain)){status.textContent='请填写域名，不含协议、端口或路径。';return;}
   ruleInspectionLoading=true;element('rule-inspect-submit').disabled=true;status.textContent='正在推演域名配置…';results.replaceChildren();
   try{const r=await apiFetch('/api/rules/inspect',{method:'POST',body:JSON.stringify({domain})}),d=await r.json();if(!r.ok||!d.ok||d.mode!=='configuration')throw new Error(d.error||'域名配置推演失败');
-    for(const match of Array.isArray(d.matches)?d.matches:[]){const row=document.createElement('div');row.className='rule-match';const title=document.createElement('strong'),detail=document.createElement('p');title.textContent=String(match.policy||'—');detail.className='muted mh-caption';detail.textContent=[Number.isInteger(match.index)?'规则 '+(match.index+1):'',match.rule,match.source,match.unresolved_before?'此前存在未参与推演的规则':''].filter(Boolean).join(' · ');row.append(title,detail);results.append(row);}
-    if(!results.children.length){const empty=document.createElement('p');empty.className='muted mh-caption';empty.textContent='参与推演的规则中未找到匹配项。';results.append(empty);}
-    status.textContent=(d.complete?'配置推演已完成。':'配置推演包含未确定项。')+(Number(d.skipped_count)>0?' '+d.skipped_count+' 条规则未参与。':'')+(d.note?' '+d.note:'');
+    for(const match of Array.isArray(d.matches)?d.matches:[]){const row=document.createElement('div');row.className='rule-match';const title=document.createElement('strong'),detail=document.createElement('p');title.textContent=String(match.policy||'—');detail.className='muted mh-caption';detail.textContent=[Number.isInteger(match.index)?'规则 '+(match.index+1):'',match.rule,match.source,match.unresolved_before?'此前存在未推演规则':''].filter(Boolean).join(' · ');row.append(title,detail);results.append(row);}
+    if(!results.children.length){const empty=document.createElement('p');empty.className='muted mh-caption';empty.textContent='参与推演的规则无匹配项。';results.append(empty);}
+    status.textContent=(d.complete?'配置推演已完成。':'配置推演存在未确定项。')+(Number(d.skipped_count)>0?' '+d.skipped_count+' 条规则未参与。':'')+(d.note?' '+d.note:'');
   }catch(error){status.textContent=error.message;}finally{ruleInspectionLoading=false;element('rule-inspect-submit').disabled=false;}
 }
 function diagnosticRow(label,value){const row=document.createElement('div'),term=document.createElement('dt'),detail=document.createElement('dd');term.textContent=label;detail.textContent=String(value);row.append(term,detail);return row;}
 async function loadDiagnostics(){
   if(diagnosticsLoading)return;diagnosticsLoading=true;element('diagnostics-load').disabled=true;element('diagnostics-status').textContent='正在生成诊断报告…';
-  try{const r=await apiFetch('/api/diagnostics'),d=await r.json();if(!r.ok||!d.ok||!d.report||typeof d.text!=='string')throw new Error(d.error||'诊断报告读取失败');
+  try{const r=await apiFetch('/api/diagnostics'),d=await r.json();if(!r.ok||!d.ok||!d.report||typeof d.text!=='string')throw new Error(d.error||'获取诊断报告失败');
     const report=d.report,list=element('diagnostics-summary'),checks=element('diagnostics-checks');list.replaceChildren();checks.replaceChildren();
     const process=value=>value?displaySize(Number(value.rss_kb)*1024)+' · CPU '+(Number(value.cpu_percent)||0).toFixed(1)+'%':'未运行';
     const rows=[['Meridian',String(report.version||'—')+' · '+String(report.architecture||'—')],['运行时间',fmtTime(report.uptime_secs)],['管理服务',process(report.processes?.manager)],['Mihomo',process(report.processes?.core)],['核心版本',report.core?.version||'—'],['LAN 接管接口',report.lan?.interface||'—'],['接口状态',String(report.lan?.state||'—')+' · '+(report.lan?.ipv4_configured?'已配置 IPv4':'未配置 IPv4')],['透明接管',report.capture?.active?'已生效':report.capture?.configured?'已配置，未生效':'已关闭'],['接管范围',report.capture?.scope||'—'],['可用内存',displaySize(Number(report.memory?.available_kb)*1024)],['证书有效期',report.tls?.configured?(Number.isFinite(report.tls.days_remaining)?report.tls.days_remaining+' 天':'已配置'):'未配置']];
     list.replaceChildren(...rows.map(([label,value])=>diagnosticRow(label,value)));
     for(const check of Array.isArray(report.checks)?report.checks:[]){const line=document.createElement('p');line.className='mh-caption'+(check.ok?'':' error-text');line.textContent=(check.ok?'通过 · ':'注意 · ')+String(check.name||'检查')+(check.detail?' · '+check.detail:'');checks.append(line);}
-    element('diagnostics-report').value=d.text;element('diagnostics-result').hidden=false;element('diagnostics-copy').disabled=false;element('diagnostics-status').textContent='报告已生成。仅包含脱敏的运行信息。';
+    element('diagnostics-report').value=d.text;element('diagnostics-result').hidden=false;element('diagnostics-copy').disabled=false;element('diagnostics-status').textContent='诊断报告已生成。';
   }catch(error){element('diagnostics-status').textContent=error.message;}finally{diagnosticsLoading=false;element('diagnostics-load').disabled=false;}
 }
-async function copyDiagnostics(){const input=element('diagnostics-report');if(!input.value)return;try{if(!navigator.clipboard?.writeText)throw new Error();await navigator.clipboard.writeText(input.value);element('diagnostics-status').textContent='诊断报告已复制。';}catch(_){const details=input.closest?.('details');if(details)details.open=true;input.focus();input.select();element('diagnostics-status').textContent='请复制下方已选中的诊断报告。';}}
+async function copyDiagnostics(){const input=element('diagnostics-report');if(!input.value)return;try{if(!navigator.clipboard?.writeText)throw new Error();await navigator.clipboard.writeText(input.value);element('diagnostics-status').textContent='诊断报告已复制。';}catch(_){const details=input.closest?.('details');if(details)details.open=true;input.focus();input.select();element('diagnostics-status').textContent='请手动复制已选中的报告。';}}
 function renderPackageUpdate(state){
   updatePackageState=state;updateCandidate=state.candidate||null;updatePackageUncertain=false;
-  const phaseNames={idle:'等待更新',uploading:'正在上传',uploaded:'上传完成，等待校验',validated:'更新文件已校验',scheduled:'更新已安排，服务将重启',stopping:'正在停止管理服务',backing_up:'正在备份上一版本',installing:'正在安装',starting:'正在启动新版本',recovering:'正在恢复上一版本',recovered:'更新未通过检查，已恢复上一版本',committed:'更新已安装',installed:'更新已安装',completed:'操作已完成',rolled_back:'已回退',failed:'更新未完成'};
-  element('package-update-status').textContent=(state.supported===false?(state.reason||'当前设备未启用受信任的服务更新集成。'):state.phase==='idle'&&updateCandidate?.validated?'更新文件已校验':phaseNames[state.phase]||String(state.phase||'等待更新'))+(state.error?' · '+state.error:'');
+  const phaseNames={idle:'等待更新',uploading:'正在上传',uploaded:'上传完成，待校验',validated:'更新文件已校验',scheduled:'更新已安排，服务将重启',stopping:'正在停止管理服务',backing_up:'正在备份上一版本',installing:'正在安装',starting:'正在启动新版本',recovering:'正在恢复上一版本',recovered:'更新检查未通过，已恢复上一版本',committed:'更新已安装',installed:'更新已安装',completed:'操作已完成',rolled_back:'已回退',failed:'更新未完成'};
+  element('package-update-status').textContent=(state.supported===false?(state.reason||'当前设备不支持网页更新。'):state.downloading?'正在下载并校验更新文件':state.phase==='idle'&&updateCandidate?.validated?'更新文件已校验':phaseNames[state.phase]||String(state.phase||'等待更新'))+(state.error?' · '+state.error:'');
   const candidate=element('package-update-candidate');candidate.replaceChildren();
   if(updateCandidate)candidate.replaceChildren(...[['文件',updateCandidate.name||'—'],['版本',updateCandidate.version||'—'],['架构',updateCandidate.architecture||'—'],['大小',displaySize(updateCandidate.size)],['SHA-256',updateCandidate.sha256||'—']].map(([name,value])=>diagnosticRow(name,value)));
   updatePackageControls();
 }
 function updatePackageControls(){
-  const ready=updatePackageState?.supported===true&&!updatePackageUncertain,busy=updatePackageBusy||updatePackageLoading,scheduled=['scheduled','stopping','backing_up','installing','starting','recovering','restarting','rolling_back'].includes(updatePackageState?.phase);
-  element('package-update-refresh').disabled=busy;element('package-update-file').disabled=busy||!ready||scheduled;element('package-update-sha256').disabled=busy||!ready||scheduled;
+  const ready=updatePackageState?.supported===true&&!updatePackageUncertain,busy=updatePackageBusy||updatePackageLoading||pendingPackageDownload()||updatePackageState?.downloading===true,scheduled=packageUpdateScheduled();
+  element('package-update-refresh').disabled=updatePackageBusy||updatePackageLoading;element('package-update-file').disabled=busy||!ready||scheduled;element('package-update-sha256').disabled=busy||!ready||scheduled;
   element('package-update-upload').disabled=busy||!ready||scheduled;element('package-update-install').disabled=busy||!ready||scheduled||!updateCandidate?.id||!(updateCandidate.validated===true||['validated','ready'].includes(updatePackageState?.phase));
   element('package-update-rollback').disabled=busy||!ready||scheduled||!updatePackageState?.can_rollback;
+  updateProjectReleaseControls();
 }
 async function loadPackageUpdate(){
   if(updatePackageLoading||updatePackageBusy)return;updatePackageLoading=true;updatePackageControls();
-  try{const r=await apiFetch('/api/project/update/status'),d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'更新状态读取失败');renderPackageUpdate(d);}
-  catch(error){updatePackageUncertain=true;element('package-update-status').textContent=error.message+'。请重新读取设备状态后继续。';}finally{updatePackageLoading=false;updatePackageControls();}
+  try{const r=await apiFetch('/api/project/update/status'),d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||'获取更新状态失败');renderPackageUpdate(d);}
+  catch(error){updatePackageUncertain=true;element('package-update-status').textContent=error.message+'。请获取状态后继续。';}finally{updatePackageLoading=false;updatePackageControls();}
 }
-function packageFileChanged(){if(updatePackageBusy)return;updateCandidate=null;if(updatePackageState)updatePackageState={...updatePackageState,candidate:null,phase:'idle'};element('package-update-candidate').replaceChildren();element('package-update-progress').textContent='';updatePackageControls();}
+function packageFileChanged(){if(updatePackageBusy||pendingPackageDownload()||updatePackageState?.downloading)return;updateCandidate=null;if(updatePackageState)updatePackageState={...updatePackageState,candidate:null,phase:'idle'};element('package-update-candidate').replaceChildren();element('package-update-progress').textContent='';updatePackageControls();}
 function encodeUpdateChunk(bytes){let value='';for(let start=0;start<bytes.length;start+=32768)value+=String.fromCharCode(...bytes.subarray(start,start+32768));return btoa(value);}
 async function packageWrite(path,payload){const response=await apiFetch('/api/project/update/'+path,{method:'POST',body:JSON.stringify(payload)}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.error||'更新操作失败');return data;}
+function acceptDownloadedPackage(data){
+  if(data.candidate?.validated!==true||!/^[a-f0-9]{32}$/.test(data.candidate.id||''))throw new Error('下载校验结果待确认，请获取状态');
+  renderPackageUpdate({...updatePackageState,supported:true,downloading:false,phase:'validated',candidate:data.candidate,error:''});
+  element('package-update-file').value='';
+  element('package-update-progress').textContent='下载完成。';
+  element('package-update-status').textContent='更新文件已校验，请核对版本后安装。';
+}
+async function downloadProjectUpdate(){
+  if(!projectDownloadAvailable()||projectReleaseLoading||updatePackageBusy||updatePackageLoading||updatePackageUncertain||pendingPackageDownload()||updatePackageState?.downloading||packageUpdateScheduled()||updatePackageState?.supported===false)return;
+  const proxy=element('project-update-proxy').checked,generation=projectReleaseGeneration,status=element('package-update-status');
+  if(!updatePackageState){await loadPackageUpdate();if(generation!==projectReleaseGeneration||!projectDownloadAvailable()||updatePackageState?.supported!==true||updatePackageUncertain||updatePackageBusy||pendingPackageDownload()||updatePackageState?.downloading||packageUpdateScheduled())return;}
+  updatePackageBusy=true;updateCandidate=null;updatePackageState={...updatePackageState,candidate:null};element('package-update-candidate').replaceChildren();element('package-update-progress').textContent='';updatePackageControls();
+  status.textContent=proxy?'正在通过代理下载并校验…':'正在直连下载并校验…';
+  try{acceptDownloadedPackage(await packageWrite('download',{proxy}));}
+  catch(error){updatePackageUncertain=true;status.textContent=error.message+'。请获取状态或查询进度，勿重复提交。';}
+  finally{updatePackageBusy=false;updatePackageControls();}
+}
 async function uploadPackageUpdate(){
-  if(updatePackageBusy||updatePackageLoading||updatePackageUncertain||updatePackageState?.supported!==true)return;
+  if(updatePackageBusy||updatePackageLoading||updatePackageUncertain||pendingPackageDownload()||updatePackageState?.downloading||packageUpdateScheduled()||updatePackageState?.supported!==true)return;
   const file=element('package-update-file').files?.[0],expected=element('package-update-sha256').value.trim().toLowerCase(),status=element('package-update-status'),progress=element('package-update-progress');
-  if(!file||file.size<=0||file.size>32*1048576){status.textContent='请选择不超过 32 MiB 的 Meridian ELF 程序。';return;}
-  if(expected&&!/^[a-f0-9]{64}$/.test(expected)){status.textContent='官方 SHA-256 应为 64 位十六进制字符。';return;}
+  if(!file||file.size<=0||file.size>32*1048576){status.textContent='请选择不超过 32 MiB 的 ELF 文件。';return;}
+  if(expected&&!/^[a-f0-9]{64}$/.test(expected)){status.textContent='SHA-256 须为 64 位十六进制字符。';return;}
   updatePackageBusy=true;updateCandidate=null;element('package-update-candidate').replaceChildren();updatePackageControls();let wrote=false;
-  try{if(!globalThis.crypto?.subtle)throw new Error('当前浏览器无法计算 SHA-256，请使用受信任的 HTTPS 连接');
+  try{if(!globalThis.crypto?.subtle)throw new Error('无法计算 SHA-256，请使用受信任的 HTTPS 连接');
     status.textContent='正在计算 SHA-256…';progress.textContent='';const buffer=await file.arrayBuffer(),bytes=new Uint8Array(buffer),hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',buffer))].map(value=>value.toString(16).padStart(2,'0')).join('');
-    if(expected&&hash!==expected)throw new Error('SHA-256 与提供的官方校验值不一致，文件未上传');
+    if(expected&&hash!==expected)throw new Error('SHA-256 不一致，文件未上传');
     wrote=true;const begin=await packageWrite('begin',{name:file.name,size:file.size,sha256:hash});
-    if(typeof begin.id!=='string'||!begin.id||begin.offset!==0||!Number.isInteger(begin.chunk_size)||begin.chunk_size<=0||begin.chunk_size>196608)throw new Error('上传会话响应无效，请重新读取更新状态');
-    for(let offset=0;offset<bytes.length;){const chunk=bytes.subarray(offset,Math.min(offset+begin.chunk_size,bytes.length)),next=offset+chunk.length;status.textContent='正在上传更新文件…';const reply=await packageWrite('chunk',{id:begin.id,offset,data_base64:encodeUpdateChunk(chunk)});if(reply.offset!==next)throw new Error('上传进度不一致，请重新读取更新状态');offset=next;progress.textContent=Math.floor(offset/bytes.length*100)+'% · '+displaySize(offset)+' / '+displaySize(bytes.length);}
-    status.textContent='正在校验架构与程序…';const validated=await packageWrite('validate',{id:begin.id});if(!validated.candidate?.id)throw new Error('校验结果无效，请重新读取更新状态');
-    renderPackageUpdate({...updatePackageState,phase:'validated',candidate:validated.candidate,error:''});status.textContent='文件校验通过。请核对版本后安装。';
-  }catch(error){updatePackageUncertain=wrote;status.textContent=error.message;progress.textContent=wrote?'上传或校验尚未确认完成。请读取设备状态后继续。':'文件未上传。';}
+    if(typeof begin.id!=='string'||!begin.id||begin.offset!==0||!Number.isInteger(begin.chunk_size)||begin.chunk_size<=0||begin.chunk_size>196608)throw new Error('上传会话响应无效，请获取更新状态');
+    for(let offset=0;offset<bytes.length;){const chunk=bytes.subarray(offset,Math.min(offset+begin.chunk_size,bytes.length)),next=offset+chunk.length;status.textContent='正在上传更新文件…';const reply=await packageWrite('chunk',{id:begin.id,offset,data_base64:encodeUpdateChunk(chunk)});if(reply.offset!==next)throw new Error('上传进度不一致，请获取更新状态');offset=next;progress.textContent=Math.floor(offset/bytes.length*100)+'% · '+displaySize(offset)+' / '+displaySize(bytes.length);}
+    status.textContent='正在校验架构与程序…';const validated=await packageWrite('validate',{id:begin.id});if(!validated.candidate?.id)throw new Error('校验结果无效，请获取更新状态');
+    renderPackageUpdate({...updatePackageState,phase:'validated',candidate:validated.candidate,error:''});status.textContent='文件已校验，请核对版本后安装。';
+  }catch(error){updatePackageUncertain=wrote;status.textContent=error.message;progress.textContent=wrote?'上传或校验结果待确认，请获取状态。':'文件未上传。';}
   finally{updatePackageBusy=false;updatePackageControls();}
 }
 async function schedulePackageUpdate(rollback=false){
-  if(updatePackageBusy||updatePackageLoading||updatePackageUncertain||updatePackageState?.supported!==true)return;
+  if(updatePackageBusy||updatePackageLoading||updatePackageUncertain||pendingPackageDownload()||updatePackageState?.downloading||updatePackageState?.supported!==true)return;
   if(rollback?!updatePackageState.can_rollback:!updateCandidate?.id||!(updateCandidate.validated===true||['validated','ready'].includes(updatePackageState.phase)))return;
-  if(!window.confirm(rollback?'回退到上一个 Meridian 版本并重启管理服务？':'安装已校验的 Meridian 更新并重启管理服务？当前会话将断开。'))return;
+  if(!window.confirm(rollback?'确认回退上一版本并重启管理服务？当前会话将断开。':'确认安装已校验更新并重启管理服务？当前会话将断开。'))return;
   updatePackageBusy=true;updatePackageControls();
-  try{const data=await packageWrite(rollback?'rollback':'install',rollback?{}:{id:updateCandidate.id});if(data.phase!=='scheduled')throw new Error('安装状态尚未确认，请读取设备状态');renderPackageUpdate({...updatePackageState,phase:'scheduled',error:''});element('package-update-status').textContent=(rollback?'回退':'更新')+'已安排。服务重启后请重新登录，读取设备状态确认结果。';}
-  catch(error){updatePackageUncertain=true;element('package-update-status').textContent=error.message+'。请读取设备状态，勿重复提交。';}finally{updatePackageBusy=false;updatePackageControls();}
+  try{const data=await packageWrite(rollback?'rollback':'install',rollback?{}:{id:updateCandidate.id});if(data.phase!=='scheduled')throw new Error('安装状态待确认，请获取状态');renderPackageUpdate({...updatePackageState,phase:'scheduled',error:''});element('package-update-status').textContent=(rollback?'回退':'更新')+'已安排。服务重启后重新登录，获取状态确认结果。';}
+  catch(error){updatePackageUncertain=true;element('package-update-status').textContent=error.message+'。请获取状态，勿重复提交。';}finally{updatePackageBusy=false;updatePackageControls();}
 }
 function installPackageUpdate(){return schedulePackageUpdate(false);}
 function rollbackPackageUpdate(){return schedulePackageUpdate(true);}
@@ -315,7 +360,7 @@ function renderMihomoStatus(status) {
   const qxStatus = document.getElementById('mh-quanx-status');
   if (qxStatus && !quanxUpdating) {
     if (status.quanx_enabled === false) {
-      qxStatus.textContent = 'QX 分流已关闭，配置与导入内容已保留。';
+      qxStatus.textContent = 'QX 分流已关闭，配置及已导入内容保留。';
       qxStatus.style.color = '';
     } else if (status.quanx_last_error) {
       qxStatus.textContent = '规则更新失败：' + status.quanx_last_error;
@@ -398,11 +443,11 @@ async function loadMihomoSettings() {
   try {
     const r = await apiFetch('/api/mihomo');
     const d = await r.json();
-    if (!r.ok || !d.ok) throw new Error(d.error || '读取代理设置失败');
+    if (!r.ok || !d.ok) throw new Error(d.error || '获取代理设置失败');
     acceptSavedMihomoSettings(d,mhSavedSettings||{},new Map());
     loadMihomoRuntime();
   } catch (e) {
-    document.getElementById('mihomo-error').textContent = e.message || '读取代理设置失败';
+    document.getElementById('mihomo-error').textContent = e.message || '获取代理设置失败';
   }
 }
 
@@ -493,7 +538,7 @@ function saveMihomoSettings(silent=false) {
   return mihomoSavePromise;
 }
 async function performMihomoSettingsSave(silent=false) {
-  if([...pendingOperations.values()].some(operation=>['settings','quanx','core'].includes(operation.kind))){const message='后台配置操作尚未确认完成，请先继续查看。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
+  if([...pendingOperations.values()].some(operation=>['settings','quanx','core'].includes(operation.kind))){const message='配置操作结果待确认，请查询进度。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
   const settings = readMihomoSettings();
   if (settings.lan_interface !== undefined && !validMihomoLanInterface(settings.lan_interface)) {
     const message = '请填写有效的 LAN 接管接口（1–15 位字母、数字、下划线、连字符或点，且以字母、数字或下划线开头，不能为 lo）';
@@ -504,7 +549,7 @@ async function performMihomoSettingsSave(silent=false) {
     return false;
   }
   const patch = mihomoSettingsPatch(settings,mhSavedSettings),inputs=snapshotMihomoInputs();
-  if (!Object.keys(patch).length) { element('settings-save-state').textContent='设置没有变化。';if (!silent) toast('设置没有变化'); return true; }
+  if (!Object.keys(patch).length) { element('settings-save-state').textContent='配置未变更。';if (!silent) toast('配置未变更'); return true; }
   element('mihomo-error').textContent='';
   try{const r = await apiFetch('/api/mihomo/settings/patch', {
     method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(patch)
@@ -512,16 +557,16 @@ async function performMihomoSettingsSave(silent=false) {
   const d = await r.json();
   if (r.ok && d.ok) {
     const draftCount=acceptSavedMihomoSettings(d,settings,inputs);
-    element('settings-save-state').textContent=draftCount?'配置已保存。保存期间的新修改仍待保存。':'配置已保存。';
+    element('settings-save-state').textContent=draftCount?'配置已保存，最新修改仍待保存。':'配置已保存。';
     loadMihomoRuntime();
-    if (!silent) toast(d.status && d.status.binary_found ? '设置已保存，配置校验通过' : '设置已保存。配置 Mihomo 程序路径后即可校验并启动');
+    if (!silent) toast(d.status && d.status.binary_found ? '配置已保存并通过校验' : '配置已保存，请设置 Mihomo 程序路径后校验并启动');
     return true;
   }
-  document.getElementById('mihomo-error').textContent = d.error || '保存代理设置失败';
-  element('settings-save-state').textContent='保存失败，修改仍保留在当前页面。';
-  if (!silent) toast(d.error || '保存代理设置失败');
+  document.getElementById('mihomo-error').textContent = d.error || '保存配置失败';
+  element('settings-save-state').textContent='保存失败，当前修改已保留。';
+  if (!silent) toast(d.error || '保存配置失败');
   return false;
-  }catch(error){element('mihomo-error').textContent=error.message;element('settings-save-state').textContent='保存结果尚未确认，当前草稿已保留。';if(!silent)toast(error.message);return false;}
+  }catch(error){element('mihomo-error').textContent=error.message;element('settings-save-state').textContent='保存结果待确认，当前修改已保留。';if(!silent)toast(error.message);return false;}
 }
 
 async function updateQuanxRules() {
@@ -620,7 +665,7 @@ async function refresh(force=false) {
   try {
     const r=await apiFetch('/api/status');
     const s=await r.json();
-    if(!r.ok)throw new Error(s.error||'状态读取失败');
+    if(!r.ok)throw new Error(s.error||'获取状态失败');
     const cpu=Number(s.sys_cpu_percent),memory=Number(s.sys_mem_percent);
     element('s-cpu').textContent=Number.isFinite(cpu)?cpu.toFixed(1)+'%':'—';
     element('s-mem').textContent=Number.isFinite(memory)?memory.toFixed(1)+'%':'—';
@@ -674,8 +719,8 @@ function renderAccessSettings(data){
   element('access-ssh-status').textContent='端口 '+(s.ssh_port||22)+' · '+(unavailable?'状态不可用':ssh?'公网已开启':'公网已关闭');
   element('access-proxy-status').textContent='端口 '+(s.proxy_port||mihomoSettings?.mixed_port||2335)+' · '+(unavailable?'状态不可用':proxy?'公网已开启':'公网已关闭');
   const publicState=s.https_public_enabled ?? securitySettings?.public_enabled;
-  element('access-https-status').textContent=publicState===undefined?'HTTPS 面板独立配置；查看安全设置。':(publicState?'公网已开启':'公网已关闭')+' · HTTPS '+(s.https_port||securitySettings?.https_port||location.port||443);
-  element('access-status').textContent=s.warning||s.message||(!(s.proxy_auth_ready??s.proxy_password_configured)?'开启公网代理前，会确认代理认证已生效。':'公网代理认证已就绪。');
+  element('access-https-status').textContent=publicState===undefined?'请在安全设置中配置 HTTPS 面板。':(publicState?'公网已开启':'公网已关闭')+' · HTTPS '+(s.https_port||securitySettings?.https_port||location.port||443);
+  element('access-status').textContent=s.warning||s.message||(!(s.proxy_auth_ready??s.proxy_password_configured)?'启用公网代理前须确认代理认证生效。':'公网代理认证已就绪。');
   if(s.last_error)element('access-error').textContent=s.last_error;
 }
 async function loadAccessSettings(){
@@ -683,14 +728,14 @@ async function loadAccessSettings(){
   try{
     const [response,authResponse,securityResponse]=await Promise.all([apiFetch('/api/access'),apiFetch('/api/auth/config'),apiFetch('/api/security/settings')]);
     const [data,auth,security]=await Promise.all([response.json(),authResponse.json(),securityResponse.json()]);
-    if(!response.ok||data.ok===false)throw new Error(data.error||'公网状态读取失败');
+    if(!response.ok||data.ok===false)throw new Error(data.error||'获取公网状态失败');
     accessAuth=auth;if(securityResponse.ok)securitySettings=security;
     renderAccessSettings(data);renderProxyAuth(mihomoSettings||{});
   }catch(error){element('access-error').textContent=error.message;element('access-save').disabled=true;}
 }
 function renderProxyAuth(s){
   const user=element('proxy-auth-username');if(document.activeElement!==user)user.value=s.proxy_username||'';
-  element('proxy-auth-state').textContent=s.proxy_password_configured?'已配置代理密码；留空保留原密码。':'尚未配置代理认证。';
+  element('proxy-auth-state').textContent=s.proxy_password_configured?'代理密码已配置，留空保留。':'尚未配置代理认证。';
 }
 async function saveProxyAuth(event){
   event.preventDefault();const error=element('proxy-auth-error'),button=element('proxy-auth-save');error.textContent='';
@@ -712,7 +757,7 @@ async function prepareAccessCaptcha(){
   });
 }
 async function managementProof(){
-  const r=await apiFetch('/api/auth/config');if(!r.ok)throw new Error('验证配置读取失败');accessAuth=await r.json();
+  const r=await apiFetch('/api/auth/config');if(!r.ok)throw new Error('获取验证配置失败');accessAuth=await r.json();
   if(!accessAuth.captcha_enabled)return null;
   const captcha=await prepareAccessCaptcha();
   if(pendingCaptchaResult)throw new Error('请先完成当前验证');
@@ -731,7 +776,7 @@ async function submitAccess(payload,captcha){
 }
 
 // Only fixed, named actions are dispatched. Attribute contents are never evaluated as code.
-const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate};
+const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate};
 function dispatchCommand(target){
   const match=/^([A-Za-z][A-Za-z0-9]*)\((.*)\)$/.exec(target.dataset.command||'');if(!match||!Object.prototype.hasOwnProperty.call(actions,match[1]))return;
   const parts=match[2].trim()?match[2].split(/,\s*/):[];const args=[];
@@ -740,7 +785,7 @@ function dispatchCommand(target){
 }
 document.addEventListener('click',event=>{const target=event.target.closest('[data-command]');if(target&&!target.disabled)dispatchCommand(target);});
 document.addEventListener('input',event=>{if(event.target.dataset.input==='renderMihomoCandidates')renderMihomoCandidates();if(event.target.dataset.input==='renderMihomoNodes')renderMihomoNodes();if(event.target.id==='blocking-search')renderBlockingEntries();if(event.target.id==='mh-binary'){const unset=!event.target.value.trim();element('mh-binary-repository').hidden=!unset;element('mh-binary-help').hidden=!unset;}});
-document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='package-update-file')packageFileChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);});
+document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='package-update-file')packageFileChanged();if(event.target.id==='project-update-proxy')projectProxyChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePwModal();closeSecuritySettings();toggleSidebar(false);}if(event.key==='Enter'&&event.target.id==='pw-new2')submitChangePw();});
 element('access-form').addEventListener('submit',requestAccessSave);
 element('proxy-auth-form').addEventListener('submit',saveProxyAuth);

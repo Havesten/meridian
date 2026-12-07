@@ -6,7 +6,7 @@ bounded connection summaries, and domain rule inspection.
 The upstream is https://github.com/MetaCubeX/mihomo/tree/v1.19.34 and retains its
 GNU GPL v3 license (see LICENSE). This is a locally modified core, identified as
 **`v1.19.34-meridian.3`**; it is not an unmodified official release. The
-management application's 1.0 version is independent of this core version.
+management application's version is independent of this core version.
 [verified-build.json](verified-build.json) records compiler, source and artifact
 SHA256 values, and completed verification for this modified build.
 

@@ -1,14 +1,17 @@
-//! Public project metadata and bounded, read-only GitHub release checks.
+//! Fixed official release metadata and explicitly selected download transport.
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 pub const REPOSITORY_URL: &str = "https://github.com/Havesten/meridian";
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Havesten/meridian/releases/latest";
 const MAX_RELEASE_BYTES: usize = 256 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const ERROR_TTL: Duration = Duration::from_secs(30);
+const MAX_PROFILES: usize = 8;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -26,92 +29,290 @@ pub struct ReleaseStatus {
     pub release_url: Option<String>,
     pub published_at: Option<String>,
     pub checked_at: u64,
+    pub download_available: bool,
+    pub asset_name: Option<String>,
+    pub download_size: Option<u64>,
+    pub transport: &'static str,
 }
 
+// Never serialize or log a profile: it may contain proxy authentication.
+#[derive(Clone)]
+pub struct DownloadProfile {
+    proxy: Option<String>,
+    credentials: Option<(String, String)>,
+    identity: String,
+    pub transport: &'static str,
+}
+impl DownloadProfile {
+    pub fn from_settings(
+        settings: &crate::mihomo::MihomoSettings,
+        proxy: bool,
+    ) -> Result<Self, &'static str> {
+        let (endpoint, credentials) = if !proxy {
+            (None, None)
+        } else if !settings.download_proxy.trim().is_empty() {
+            let parsed = reqwest::Url::parse(settings.download_proxy.trim())
+                .map_err(|_| "下载代理配置无效")?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none()
+                || parsed.fragment().is_some()
+            {
+                return Err("下载代理配置无效");
+            }
+            (Some(parsed.to_string()), None)
+        } else {
+            if settings.mixed_port == 0 {
+                return Err("本机代理端口无效");
+            }
+            let credentials =
+                if settings.proxy_username.is_empty() && settings.proxy_password.is_empty() {
+                    None
+                } else {
+                    Some((
+                        settings.proxy_username.clone(),
+                        settings.proxy_password.clone(),
+                    ))
+                };
+            (
+                Some(format!("http://127.0.0.1:{}", settings.mixed_port)),
+                credentials,
+            )
+        };
+        let identity =
+            serde_json::to_vec(&(&endpoint, &credentials)).map_err(|_| "下载代理配置无效")?;
+        let identity = crate::web_security::hex(
+            ring::digest::digest(&ring::digest::SHA256, &identity).as_ref(),
+        );
+        Ok(Self {
+            proxy: endpoint,
+            credentials,
+            identity,
+            transport: if proxy { "proxy" } else { "direct" },
+        })
+    }
+    pub(crate) fn client(&self, download: bool) -> Result<reqwest::Client, &'static str> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(if download { 120 } else { 15 }))
+            .user_agent(concat!("Meridian/", env!("CARGO_PKG_VERSION")));
+        if let Some(endpoint) = &self.proxy {
+            let mut proxy = reqwest::Proxy::all(endpoint).map_err(|_| "下载代理配置无效")?;
+            if let Some((username, password)) = &self.credentials {
+                proxy = proxy.basic_auth(username, password);
+            }
+            builder = builder.proxy(proxy);
+        }
+        builder = builder.redirect(if download {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 || !allowed_download_url(attempt.url()) {
+                    attempt.error("release redirect rejected")
+                } else {
+                    attempt.follow()
+                }
+            })
+        } else {
+            reqwest::redirect::Policy::none()
+        });
+        builder.build().map_err(|_| "无法初始化官方版本连接")
+    }
+}
+
+pub fn proxy_query(raw_path: &str) -> Result<bool, &'static str> {
+    match raw_path.split_once('?').map(|(_, query)| query) {
+        None | Some("") | Some("proxy=true") => Ok(true),
+        Some("proxy=false") => Ok(false),
+        _ => Err("版本检查参数无效"),
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct GithubAsset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
 #[derive(Deserialize)]
 struct GithubRelease {
     tag_name: String,
     draft: bool,
     prerelease: bool,
     published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
-
-type CheckResult = Result<ReleaseStatus, &'static str>;
+#[derive(Clone)]
+pub(crate) struct ReleaseAsset {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+    pub version: String,
+    digest: Option<String>,
+    checksums: Option<String>,
+}
+#[derive(Clone)]
+struct CheckedRelease {
+    status: ReleaseStatus,
+    asset: Option<ReleaseAsset>,
+}
+type CheckResult = Result<CheckedRelease, &'static str>;
 struct CachedCheck {
     created: Instant,
     result: CheckResult,
 }
-
-pub struct ReleaseChecker {
-    client: reqwest::Client,
-    cache: Mutex<Option<CachedCheck>>,
+struct ProfileCache {
+    identity: String,
+    entry: Mutex<Option<CachedCheck>>,
 }
-
+pub struct ReleaseChecker {
+    profiles: Mutex<VecDeque<Arc<ProfileCache>>>,
+}
 impl ReleaseChecker {
-    fn new() -> Result<Self, &'static str> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(10))
-            .user_agent(concat!("Meridian/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "无法初始化版本检查")?;
-        Ok(Self {
-            client,
-            cache: Mutex::new(None),
-        })
+    fn new() -> Self {
+        Self {
+            profiles: Mutex::new(VecDeque::new()),
+        }
     }
-
-    pub async fn latest(&self) -> CheckResult {
-        self.check(LATEST_RELEASE_API).await
-    }
-
-    async fn check(&self, endpoint: &str) -> CheckResult {
-        // The public route never accepts a caller-supplied URL or token. One
-        // in-flight request also serves concurrent clicks; failures are brief.
-        let mut cache = self.cache.lock().await;
-        if let Some(cached) = cache.as_ref() {
-            let ttl = if cached.result.is_ok() {
-                CACHE_TTL
+    async fn checked(&self, profile: &DownloadProfile) -> CheckResult {
+        let entry = {
+            let mut profiles = self.profiles.lock().await;
+            if let Some(entry) = profiles
+                .iter()
+                .find(|entry| entry.identity == profile.identity)
+            {
+                Arc::clone(entry)
             } else {
-                ERROR_TTL
-            };
-            if cached.created.elapsed() < ttl {
+                if profiles.len() >= MAX_PROFILES {
+                    profiles.pop_front();
+                }
+                let entry = Arc::new(ProfileCache {
+                    identity: profile.identity.clone(),
+                    entry: Mutex::new(None),
+                });
+                profiles.push_back(Arc::clone(&entry));
+                entry
+            }
+        };
+        let mut cache = entry.entry.lock().await;
+        if let Some(cached) = cache.as_ref() {
+            if cached.created.elapsed()
+                < if cached.result.is_ok() {
+                    CACHE_TTL
+                } else {
+                    ERROR_TTL
+                }
+            {
                 return cached.result.clone();
             }
         }
-        let result = fetch_release(&self.client, endpoint).await;
+        let result = match profile.client(false) {
+            Ok(client) => fetch_release(&client, LATEST_RELEASE_API, profile.transport).await,
+            Err(error) => Err(error),
+        };
         *cache = Some(CachedCheck {
             created: Instant::now(),
             result: result.clone(),
         });
         result
     }
+    pub async fn latest(&self, profile: &DownloadProfile) -> Result<ReleaseStatus, &'static str> {
+        self.checked(profile).await.map(|release| release.status)
+    }
+    pub(crate) async fn candidate(
+        &self,
+        profile: &DownloadProfile,
+    ) -> Result<ReleaseAsset, &'static str> {
+        self.checked(profile)
+            .await?
+            .asset
+            .ok_or("最新版本暂无适用于本机的可验证文件")
+    }
 }
-
-pub fn release_checker() -> Result<&'static ReleaseChecker, &'static str> {
-    static CHECKER: OnceLock<Result<ReleaseChecker, &'static str>> = OnceLock::new();
-    CHECKER
-        .get_or_init(ReleaseChecker::new)
-        .as_ref()
-        .map_err(|error| *error)
+pub fn release_checker() -> &'static ReleaseChecker {
+    static CHECKER: OnceLock<ReleaseChecker> = OnceLock::new();
+    CHECKER.get_or_init(ReleaseChecker::new)
 }
-
-async fn fetch_release(client: &reqwest::Client, endpoint: &str) -> CheckResult {
-    let mut response = client
+pub(crate) fn asset_name(architecture: &str) -> Option<&'static str> {
+    match architecture {
+        "aarch64" => Some("meridian-linux-arm64"),
+        "x86_64" => Some("meridian-linux-amd64"),
+        _ => None,
+    }
+}
+fn official_asset_url(tag: &str, name: &str) -> String {
+    format!("{REPOSITORY_URL}/releases/download/{tag}/{name}")
+}
+fn valid_asset(asset: &GithubAsset, tag: &str, name: &str, maximum: u64) -> bool {
+    asset.name == name
+        && asset.size > 0
+        && asset.size <= maximum
+        && asset.browser_download_url == official_asset_url(tag, name)
+}
+pub(crate) fn allowed_download_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default() == Some(443)
+        && url.fragment().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+        && (url.host_str() != Some("github.com")
+            || url
+                .path()
+                .starts_with("/Havesten/meridian/releases/download/"))
+}
+fn digest_sha256(digest: &str) -> Option<String> {
+    let digest = digest.strip_prefix("sha256:")?;
+    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| digest.to_ascii_lowercase())
+}
+async fn bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+    error: &'static str,
+) -> Result<Vec<u8>, &'static str> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(error);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "官方版本数据读取失败")? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(error);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+async fn fetch_release(
+    client: &reqwest::Client,
+    endpoint: &str,
+    transport: &'static str,
+) -> CheckResult {
+    let response = client
         .get(endpoint)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .await
-        .map_err(|_| "无法连接 GitHub，请稍后重试")?;
+        .map_err(|_| "GitHub 连接失败，请检查连接设置")?;
     let checked_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut status = ReleaseStatus {
+    let status = ReleaseStatus {
         ok: true,
         current_version: version(),
         latest_version: None,
@@ -120,46 +321,140 @@ async fn fetch_release(client: &reqwest::Client, endpoint: &str) -> CheckResult 
         release_url: None,
         published_at: None,
         checked_at,
+        download_available: false,
+        asset_name: None,
+        download_size: None,
+        transport,
     };
     match response.status().as_u16() {
         404 => {
-            status.no_release = true;
-            return Ok(status);
+            return Ok(CheckedRelease {
+                status: ReleaseStatus {
+                    no_release: true,
+                    ..status
+                },
+                asset: None,
+            })
         }
         403 | 429 => return Err("GitHub 请求受限，请稍后重试"),
         200 => {}
-        _ => return Err("GitHub 暂时无法提供版本信息"),
+        _ => return Err("版本信息暂不可用"),
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "版本信息读取失败")? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_RELEASE_BYTES {
-            return Err("版本信息超过大小限制");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = bounded_body(response, MAX_RELEASE_BYTES, "版本信息超过大小限制").await?;
     let release: GithubRelease =
         serde_json::from_slice(&bytes).map_err(|_| "GitHub 版本信息无效")?;
+    release_metadata(release, status, std::env::consts::ARCH)
+}
+fn release_metadata(
+    release: GithubRelease,
+    mut status: ReleaseStatus,
+    architecture: &str,
+) -> CheckResult {
+    status.download_available = false;
+    status.asset_name = None;
+    status.download_size = None;
     if release.draft || release.prerelease {
         return Err("GitHub 尚无有效的正式版本");
     }
     let latest = numeric_version(&release.tag_name).ok_or("GitHub 版本号格式无效")?;
     let current = numeric_version(env!("CARGO_PKG_VERSION")).ok_or("当前版本号无效")?;
-    // Construct the destination from the fixed repository, not untrusted HTML
-    // or an upstream URL field. Tags are strictly numeric stable versions.
-    let mut url = reqwest::Url::parse(REPOSITORY_URL).unwrap();
-    url.path_segments_mut()
-        .unwrap()
-        .extend(["releases", "tag", &release.tag_name]);
-    status.latest_version = Some(release.tag_name.trim_start_matches(['v', 'V']).to_owned());
+    let version = release.tag_name.trim_start_matches(['v', 'V']).to_owned();
+    status.latest_version = Some(version.clone());
     status.update_available = latest > current;
-    status.release_url = Some(url.into());
+    status.release_url = Some(format!(
+        "{REPOSITORY_URL}/releases/tag/{}",
+        release.tag_name
+    ));
     status.published_at = release
         .published_at
         .filter(|date| date.len() <= 32 && date.is_ascii());
-    Ok(status)
+    let asset = asset_name(architecture).and_then(|name| {
+        let mut matching = release.assets.iter().filter(|asset| {
+            valid_asset(
+                asset,
+                &release.tag_name,
+                name,
+                crate::project_update::MAX_BYTES,
+            ) && asset.size >= 65536
+        });
+        let asset = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let digest = asset.digest.as_deref().and_then(digest_sha256);
+        let checksums = release
+            .assets
+            .iter()
+            .find(|asset| {
+                valid_asset(
+                    asset,
+                    &release.tag_name,
+                    "SHA256SUMS",
+                    MAX_CHECKSUM_BYTES as u64,
+                )
+            })
+            .map(|asset| asset.browser_download_url.clone());
+        if digest.is_none() && checksums.is_none() {
+            return None;
+        }
+        Some(ReleaseAsset {
+            name: name.into(),
+            size: asset.size,
+            url: asset.browser_download_url.clone(),
+            version,
+            digest,
+            checksums,
+        })
+    });
+    if let Some(asset) = &asset {
+        status.download_available = true;
+        status.asset_name = Some(asset.name.clone());
+        status.download_size = Some(asset.size);
+    }
+    Ok(CheckedRelease { status, asset })
 }
-
-fn numeric_version(tag: &str) -> Option<[u64; 3]> {
+pub(crate) async fn verified_asset_sha(
+    client: &reqwest::Client,
+    asset: &ReleaseAsset,
+) -> Result<String, &'static str> {
+    if let Some(digest) = &asset.digest {
+        return Ok(digest.clone());
+    }
+    let url = asset
+        .checksums
+        .as_deref()
+        .ok_or("官方版本未提供 SHA-256 校验值")?;
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| "无法下载官方校验文件")?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("官方校验文件不可用");
+    }
+    let bytes = bounded_body(response, MAX_CHECKSUM_BYTES, "官方校验文件超过大小限制").await?;
+    checksum_for(&bytes, &asset.name).ok_or("官方程序校验值缺失、重复或无效")
+}
+fn checksum_for(bytes: &[u8], name: &str) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(hash) = fields.next() else { continue };
+        let Some(file) = fields.next() else { continue };
+        if file.strip_prefix('*').unwrap_or(file) != name {
+            continue;
+        }
+        if fields.next().is_some() || found.is_some() {
+            return None;
+        }
+        found = digest_sha256(&format!("sha256:{hash}"));
+        found.as_ref()?;
+    }
+    found
+}
+pub(crate) fn numeric_version(tag: &str) -> Option<[u64; 3]> {
     if tag.is_empty() || tag.len() > 64 {
         return None;
     }
@@ -179,99 +474,5 @@ fn numeric_version(tag: &str) -> Option<[u64; 3]> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    async fn fixture(status: u16, body: String) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/latest", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let n = stream.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..n]).to_lowercase();
-            assert!(request.contains("accept: application/vnd.github+json"));
-            assert!(!request.contains("authorization:"));
-            let header = format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            let _ = stream.write_all(header.as_bytes()).await;
-            let _ = stream.write_all(body.as_bytes()).await;
-        });
-        (endpoint, task)
-    }
-    fn client() -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap()
-    }
-    #[test]
-    fn stable_versions_compare_numerically() {
-        assert_eq!(version(), "1.0");
-        assert_eq!(numeric_version("v1.0.0"), numeric_version("1.0"));
-        assert!(numeric_version("v1.10.0") > numeric_version("1.9"));
-        for tag in [
-            "1",
-            "v",
-            "1.0-beta",
-            "1.0.1.2", // public-check: version-test
-            "../1.1",
-            "1.-1",
-            "1.18446744073709551616",
-        ] {
-            assert!(numeric_version(tag).is_none());
-        }
-    }
-    #[tokio::test]
-    async fn valid_release_is_cached_and_link_stays_in_repository() {
-        let (url, task) = fixture(200, r#"{"tag_name":"v1.10.0","draft":false,"prerelease":false,"html_url":"https://untrusted.invalid","published_at":"2026-12-07T00:00:00Z"}"#.into()).await;
-        let checker = ReleaseChecker {
-            client: client(),
-            cache: Mutex::new(None),
-        };
-        let (first, second) = tokio::join!(checker.check(&url), checker.check(&url));
-        let first = first.unwrap();
-        assert!(first.update_available);
-        assert_eq!(first.latest_version.as_deref(), Some("1.10.0"));
-        assert_eq!(
-            first.release_url.as_deref(),
-            Some("https://github.com/Havesten/meridian/releases/tag/v1.10.0")
-        );
-        assert_eq!(first.checked_at, second.unwrap().checked_at);
-        task.await.unwrap();
-    }
-    #[tokio::test]
-    async fn no_release_is_distinct_from_rate_limit_and_invalid_response() {
-        for (code, body, no_release) in [
-            (404, "{}", true),
-            (429, "{}", false),
-            (200, "not json", false),
-            (
-                200,
-                r#"{"tag_name":"v2.0","draft":false,"prerelease":true}"#,
-                false,
-            ),
-        ] {
-            let (url, task) = fixture(code, body.into()).await;
-            let result = fetch_release(&client(), &url).await;
-            if no_release {
-                let status = result.unwrap();
-                assert!(status.no_release);
-                assert!(!status.update_available);
-                assert!(status.latest_version.is_none());
-            } else {
-                assert!(result.is_err());
-            }
-            task.await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn oversized_response_is_rejected() {
-        let (url, task) = fixture(200, "x".repeat(MAX_RELEASE_BYTES + 1)).await;
-        assert_eq!(
-            fetch_release(&client(), &url).await.unwrap_err(),
-            "版本信息超过大小限制"
-        );
-        task.await.unwrap();
-    }
-}
+#[path = "project_release_tests.rs"]
+mod tests;

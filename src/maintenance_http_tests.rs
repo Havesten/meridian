@@ -41,6 +41,7 @@ const MAINTENANCE_POST_PATHS: &[&str] = &[
     "/api/project/update/validate",
     "/api/project/update/install",
     "/api/project/update/rollback",
+    "/api/project/update/download",
 ];
 
 #[tokio::test]
@@ -167,6 +168,13 @@ async fn maintenance_http_invalid_requests_do_not_start_core_or_change_settings(
         ("/api/project/update/install", r#"{"id":"../candidate"}"#),
         ("/api/project/update/rollback", r#"{"unexpected":true}"#),
         ("/api/project/update/rollback", "not-json"),
+        (
+            "/api/project/update/download",
+            r#"{"proxy":true,"url":"https://untrusted.invalid/program"}"#,
+        ),
+        ("/api/project/update/download", r#"{"proxy":"false"}"#),
+        ("/api/project/update/download", "null"),
+        ("/api/project/update/download", "[]"),
     ];
     for (path, body) in requests {
         let response = fixture
@@ -189,4 +197,27 @@ async fn maintenance_http_invalid_requests_do_not_start_core_or_change_settings(
     let status = fixture.mihomo.status().await;
     assert!(!status.running);
     assert!(!status.redirect_enabled);
+}
+
+#[tokio::test]
+async fn maintenance_http_release_options_reject_unknown_or_duplicate_query_before_network() {
+    let fixture = Fixture::new();
+    let (headers, _) = maintenance_login_headers(&fixture).await;
+    for query in [
+        "proxy=true&proxy=false",
+        "proxy=1",
+        "url=https://untrusted.invalid",
+    ] {
+        let response = fixture
+            .request(
+                "GET",
+                &fixture.path(&format!("/api/project/releases/latest?{query}")),
+                "",
+                &headers,
+                true,
+            )
+            .await;
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(maintenance_response_json(&response)["error"].is_string());
+    }
 }

@@ -99,6 +99,351 @@ impl Drop for Fixture {
     }
 }
 
+fn download_paths(fixture: &Fixture) -> Paths {
+    Paths {
+        target: fixture.transaction.target.clone(),
+        service: fixture.transaction.service.clone(),
+        core: None,
+        dir: fixture.dir.clone(),
+        database: None,
+        global_lock: fixture.transaction.global_lock.clone(),
+    }
+}
+async fn download_work(
+    fixture: &Fixture,
+    owner: &str,
+) -> (Arc<DownloadWork>, Arc<tokio::sync::Mutex<()>>) {
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let lease = Arc::new(DownloadLease {
+        _guard: Arc::clone(&gate).lock_owned().await,
+        advertised: false,
+    });
+    (
+        prepare_download_at(download_paths(fixture), owner, lease).unwrap(),
+        gate,
+    )
+}
+fn elf_version(version: &str) -> Vec<u8> {
+    let mut bytes = super::tests::elf();
+    bytes[65520..65700].fill(0);
+    let marker = format!("Meridian release {version}; update-format=1");
+    bytes[65520..65520 + marker.len()].copy_from_slice(marker.as_bytes());
+    bytes
+}
+async fn download_response(
+    body: Vec<u8>,
+    declared: Option<u64>,
+) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/program", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = stream.read(&mut request).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            declared.unwrap_or(body.len() as u64)
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .await
+        .unwrap();
+    (response, task)
+}
+fn old_candidate(fixture: &Fixture, owner: &str) -> Upload {
+    let bytes = elf_version("1.0");
+    fs::write(fixture.dir.join("candidate.bin"), &bytes).unwrap();
+    let upload = Upload {
+        id: "b".repeat(32),
+        owner: sha_bytes(owner.as_bytes()),
+        name: "meridian".into(),
+        size: bytes.len() as u64,
+        sha256: sha_bytes(&bytes),
+        created: now(),
+        validated: true,
+        source_version: Some("1.0".into()),
+        source_file: None,
+    };
+    write_json(&fixture.dir.join("upload.json"), &upload).unwrap();
+    upload
+}
+
+#[test]
+fn format_one_markers_accept_future_versions_and_legacy_rollback() {
+    let fixture = Fixture::new();
+    let file = fixture.dir.join("marker.bin");
+    for version in ["1.0", "1.1", "2.30.4"] {
+        let bytes = elf_version(version);
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            validate_binary(&file, bytes.len() as u64, &sha_bytes(&bytes)).unwrap(),
+            version
+        );
+    }
+    for marker in [
+        "Meridian release 1.2; update-format=2",
+        "Meridian release 1.2; update-format=10",
+        "Meridian release 1.2; update-format=1x",
+        "Meridian release ../2.0; update-format=1",
+    ] {
+        let mut bytes = elf_version("1.2");
+        bytes[65520..65700].fill(0);
+        bytes[65520..65520 + marker.len()].copy_from_slice(marker.as_bytes());
+        fs::write(&file, &bytes).unwrap();
+        assert!(validate_binary(&file, bytes.len() as u64, &sha_bytes(&bytes)).is_err());
+    }
+    let marker = b"Meridian release 2.3; update-format=1";
+    let mut bytes = elf_version("2.3");
+    bytes[65500..65700].fill(0);
+    bytes[65536 - marker.len()..65536].copy_from_slice(marker);
+    bytes[65536] = b'0';
+    fs::write(&file, &bytes).unwrap();
+    assert!(validate_binary(&file, bytes.len() as u64, &sha_bytes(&bytes)).is_err());
+    bytes[65500..65700].fill(0);
+    let end = bytes.len();
+    bytes[end - marker.len()..].copy_from_slice(marker);
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(
+        validate_binary(&file, bytes.len() as u64, &sha_bytes(&bytes)).unwrap(),
+        "2.3"
+    );
+}
+#[test]
+fn legacy_upload_metadata_has_unknown_version_until_actual_validation() {
+    let fixture = Fixture::new();
+    let old = old_candidate(&fixture, "owner");
+    let mut value = serde_json::to_value(&old).unwrap();
+    value.as_object_mut().unwrap().remove("source_version");
+    value.as_object_mut().unwrap().remove("source_file");
+    let legacy: Upload = serde_json::from_value(value).unwrap();
+    assert!(legacy.view()["version"].is_null());
+    write_json(&fixture.dir.join("upload.json"), &legacy).unwrap();
+    let result = request_at(
+        &download_paths(&fixture),
+        "owner",
+        "validate",
+        &serde_json::to_vec(&json!({"id":old.id})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["candidate"]["version"], "1.0");
+}
+#[tokio::test]
+async fn official_stream_becomes_session_owned_verified_candidate_without_installing() {
+    let fixture = Fixture::new();
+    let previous = old_candidate(&fixture, "owner");
+    let bytes = elf_version("2.3");
+    let expected = sha_bytes(&bytes);
+    let (work, gate) = download_work(&fixture, "owner").await;
+    let part = work.part.clone();
+    assert_eq!(
+        read_json::<Upload>(&fixture.dir.join("upload.json"))
+            .unwrap()
+            .id,
+        previous.id
+    );
+    let (response, server) = download_response(bytes.clone(), None).await;
+    let mut candidate = receive_candidate(
+        work,
+        response,
+        DownloadSpec {
+            name: "meridian-linux-amd64".into(),
+            size: bytes.len() as u64,
+            version: "2.3.0".into(),
+            sha256: expected.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert!(candidate.validated);
+    assert_eq!(candidate.source_version.as_deref(), Some("2.3.0"));
+    assert_eq!(candidate.sha256, expected);
+    assert_eq!(
+        fs::read(upload_path(&download_paths(&fixture), &candidate).unwrap()).unwrap(),
+        bytes
+    );
+    assert!(upload(&download_paths(&fixture), "foreign-owner", &candidate.id).is_err());
+    assert!(upload(&download_paths(&fixture), "owner", &candidate.id).is_ok());
+    assert!(!part.exists());
+    assert!(!fixture.dir.join("transaction.lock").exists());
+    assert!(!fixture.transaction.global_lock.exists());
+    assert_eq!(
+        fs::read(&fixture.transaction.target).unwrap(),
+        b"old fixture program"
+    );
+    assert!(gate.try_lock_owned().is_ok());
+    let downloaded = upload_path(&download_paths(&fixture), &candidate).unwrap();
+    prepare_install_candidate(&download_paths(&fixture), &mut candidate).unwrap();
+    assert!(candidate.source_file.is_none());
+    assert!(!downloaded.exists());
+    assert_eq!(
+        sha_file(&fixture.dir.join("candidate.bin")).unwrap(),
+        expected
+    );
+    assert!(read_json::<Upload>(&fixture.dir.join("upload.json"))
+        .unwrap()
+        .source_file
+        .is_none());
+    assert!(!fixture.dir.join("transaction.lock").exists());
+}
+#[tokio::test]
+async fn failed_official_download_preserves_verified_candidate_and_cleans_parts() {
+    for failure in [
+        "hash",
+        "version",
+        "size",
+        "architecture",
+        "dynamic",
+        "truncated",
+    ] {
+        let fixture = Fixture::new();
+        let old = old_candidate(&fixture, "owner");
+        let old_bytes = fs::read(fixture.dir.join("candidate.bin")).unwrap();
+        let mut bytes = elf_version("2.3");
+        if failure == "architecture" {
+            bytes[18] = 0;
+        }
+        if failure == "dynamic" {
+            bytes[64] = 3;
+        }
+        let size = bytes.len() as u64;
+        let sha256 = if failure == "hash" {
+            "0".repeat(64)
+        } else {
+            sha_bytes(&bytes)
+        };
+        let declared = if failure == "size" {
+            Some(size + 1)
+        } else if failure == "truncated" {
+            bytes.truncate(bytes.len() / 2);
+            Some(size)
+        } else {
+            None
+        };
+        let (work, gate) = download_work(&fixture, "owner").await;
+        let part = work.part.clone();
+        let (response, server) = download_response(bytes, declared).await;
+        assert!(
+            receive_candidate(
+                work,
+                response,
+                DownloadSpec {
+                    name: "meridian-linux-amd64".into(),
+                    size,
+                    version: if failure == "version" {
+                        "9.9".into()
+                    } else {
+                        "2.3".into()
+                    },
+                    sha256
+                }
+            )
+            .await
+            .is_err(),
+            "{failure}"
+        );
+        server.await.unwrap();
+        assert!(!part.exists(), "{failure}");
+        assert_eq!(
+            read_json::<Upload>(&fixture.dir.join("upload.json"))
+                .unwrap()
+                .id,
+            old.id
+        );
+        assert_eq!(
+            fs::read(fixture.dir.join("candidate.bin")).unwrap(),
+            old_bytes
+        );
+        assert!(gate.try_lock_owned().is_ok());
+    }
+}
+#[tokio::test]
+async fn download_reservation_rejects_other_sessions_and_existing_transactions() {
+    let fixture = Fixture::new();
+    old_candidate(&fixture, "owner");
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let lease = Arc::new(DownloadLease {
+        _guard: Arc::clone(&gate).lock_owned().await,
+        advertised: false,
+    });
+    assert!(prepare_download_at(download_paths(&fixture), "foreign", lease).is_err());
+    fs::write(fixture.dir.join("transaction.lock"), b"fixture").unwrap();
+    let lease = Arc::new(DownloadLease {
+        _guard: Arc::clone(&gate).lock_owned().await,
+        advertised: false,
+    });
+    assert!(prepare_download_at(download_paths(&fixture), "owner", lease).is_err());
+    for body in [
+        r#"{"proxy":true,"url":"https://untrusted.invalid"}"#,
+        r#"{"proxy":"true"}"#,
+        "null",
+        "[]",
+    ] {
+        assert!(download_proxy(body.as_bytes()).is_err());
+    }
+    assert!(download_proxy(b"{}").unwrap());
+    assert!(!download_proxy(br#"{"proxy":false}"#).unwrap());
+}
+#[tokio::test]
+async fn cancelling_stream_keeps_download_lease_until_blocking_writer_exits() {
+    let fixture = Fixture::new();
+    let bytes = elf_version("2.3");
+    let size = bytes.len() as u64;
+    let sha256 = sha_bytes(&bytes);
+    let (work, gate) = download_work(&fixture, "owner").await;
+    let part = work.part.clone();
+    let blocker = Arc::clone(&work);
+    let (release_send, release_receive) = std::sync::mpsc::channel();
+    let (started_send, started_receive) = tokio::sync::oneshot::channel();
+    let holding = tokio::task::spawn_blocking(move || {
+        let _file = blocker.file.lock().unwrap();
+        started_send.send(()).unwrap();
+        release_receive.recv().unwrap();
+    });
+    started_receive.await.unwrap();
+    let (response, server) = download_response(bytes, None).await;
+    let task = tokio::spawn(receive_candidate(
+        work,
+        response,
+        DownloadSpec {
+            name: "meridian-linux-amd64".into(),
+            size,
+            version: "2.3".into(),
+            sha256,
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    task.abort();
+    let _ = task.await;
+    assert!(Arc::clone(&gate).try_lock_owned().is_err());
+    assert!(part.exists());
+    release_send.send(()).unwrap();
+    holding.await.unwrap();
+    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(guard) = Arc::clone(&gate).try_lock_owned() {
+                drop(guard);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!part.exists());
+    assert!(!fixture.dir.join("upload.json").exists());
+}
+
 fn set_database(path: &Path, value: i64) {
     let database = rusqlite::Connection::open(path).unwrap();
     database

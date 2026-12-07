@@ -11,11 +11,11 @@ async function openSecuritySettings() {
     document.getElementById('sec-next').hidden=true;
     document.getElementById('sec-error').textContent='';
     document.getElementById('sec-state').textContent=s.listener_status;
-    document.getElementById('sec-key-state').textContent=s.captcha_key_configured?'Key 已保存。留空保留原值。':'尚未配置 GeeTest Key。';
+    document.getElementById('sec-key-state').textContent=s.captcha_key_configured?'Key 已保存，留空保留。':'尚未配置 GeeTest Key。';
     document.getElementById('sec-cert-state').textContent=(s.certificate_auto?'10 年自签证书':'自定义证书')+' · SHA-256: '+s.certificate_sha256;
-    document.getElementById('sec-password-state').textContent=s.public_password_ready?'已设置强密码。':'开启公网访问前，请设置至少 12 位、包含两类字符的密码。';
+    document.getElementById('sec-password-state').textContent=s.public_password_ready?'已设置强密码。':'公网访问须设置至少 12 位、包含两类字符的密码。';
     document.getElementById('security-modal').classList.add('open');
-  } catch(e) { toast('读取安全设置失败'); }
+  } catch(e) { toast('获取安全设置失败'); }
 }
 function closeSecuritySettings(){document.getElementById('security-modal').classList.remove('open');for(const key of ['current_password','captcha_key','certificate_pem','private_key_pem'])document.getElementById('sec-'+key).value='';}
 function randomSecurityPath(){const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);document.getElementById('sec-entry_path').value=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');}
@@ -26,7 +26,7 @@ async function saveSecuritySettings(){
   for(const key of ['max_failures','lock_minutes','https_port']) p[key]=Number(document.getElementById('sec-'+key).value);
   for(const key of ['disguise_login','high_risk_command_guard','captcha_enabled','public_enabled','regenerate_certificate']) p[key]=document.getElementById('sec-'+key).checked;
   p.clear_captcha_key=false;
-  if(!p.current_password){error.textContent='请输入当前管理密码，确认保存';return;}
+  if(!p.current_password){error.textContent='请输入当前管理密码以确认保存';return;}
   const domain=p.bound_domain.trim()||location.hostname;
   const next='https://'+domain+':'+p.https_port+'/'+p.entry_path.trim().split('/').filter(Boolean).join('/')+'/';
   button.disabled=true;
@@ -35,7 +35,7 @@ async function saveSecuritySettings(){
     // Domain/path changes invalidate this address and all existing sessions.
     document.getElementById('sec-current_password').value='';document.getElementById('sec-captcha_key').value='';document.getElementById('sec-private_key_pem').value='';
     const link=document.getElementById('sec-next');link.href=next;link.textContent=next;link.hidden=false;
-    document.getElementById('sec-state').textContent='设置已保存。请通过下方入口重新登录。证书或端口变更约需 1 秒生效。';
+    document.getElementById('sec-state').textContent='设置已保存，请通过下方入口重新登录。证书或端口变更约 1 秒后生效。';
     if(refreshTimer){clearInterval(refreshTimer);refreshTimer=null;}
   }catch(e){window.securityNavigationPending=false;error.textContent=e.message||'保存失败，请检查连接';}finally{button.disabled=false;}
 }
