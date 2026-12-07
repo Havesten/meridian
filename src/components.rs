@@ -43,6 +43,28 @@ fn artifact(id: &str) -> Result<Artifact, String> {
     }
     Ok(a)
 }
+fn component_download_urls(item: &Artifact) -> (String, String) {
+    let version = crate::project::version();
+    (format!("{DOWNLOAD_BASE}/components/{version}/{}", item.file),
+     format!("{}/releases/download/v{version}/{}", crate::project::REPOSITORY_URL, item.file))
+}
+async fn fetch_component_response(
+    primary: &reqwest::Client, primary_url: &str,
+    release: &reqwest::Client, release_url: &str,
+) -> Result<reqwest::Response, String> {
+    let response = primary.get(primary_url).header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send().await.map_err(|_| "组件下载连接失败，请检查所选网络方式")?;
+    let response = if matches!(response.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE) {
+        // Only a missing OSS artifact selects the official release. Both
+        // clients use the same explicit transport; connection and integrity
+        // failures never retry through another route or source.
+        drop(response);
+        release.get(release_url).header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send().await.map_err(|_| "官方组件下载连接失败，请检查所选网络方式")?
+    } else { response };
+    if !response.status().is_success() { return Err("组件尚未发布或下载服务不可用，未修改现有安装".into()); }
+    Ok(response)
+}
 fn valid_id(id: &str) -> Result<(), String> {
     if IDS.contains(&id) { Ok(()) } else { Err("组件名称无效".into()) }
 }
@@ -326,9 +348,9 @@ impl MihomoManager {
             if destination.exists() { return Err("组件目标文件已存在且校验不符，请选择其他目录".into()); }
             let profile = crate::project::DownloadProfile::from_settings(&self.settings(), proxy).map_err(str::to_string)?;
             let client = profile.component_client().map_err(str::to_string)?;
-            let url = format!("{DOWNLOAD_BASE}/components/{}/{}", crate::project::version(),item.file);
-            let mut response = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity").send().await.map_err(|_|"组件下载连接失败，请检查所选网络方式")?;
-            if !response.status().is_success() { return Err("组件尚未发布或下载服务不可用，未修改现有安装".into()); }
+            let release_client = profile.client(true).map_err(str::to_string)?;
+            let (url, release_url) = component_download_urls(&item);
+            let mut response = fetch_component_response(&client, &url, &release_client, &release_url).await?;
             if response.content_length().is_some_and(|n|n!=item.size_bytes) { return Err("下载文件大小与组件目录不符".into()); }
             let result = async {
                 let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)

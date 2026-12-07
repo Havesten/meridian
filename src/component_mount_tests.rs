@@ -1,5 +1,83 @@
 use super::*;
 
+#[test]
+fn audit_component_download_sources_are_fixed_to_the_catalog_release() {
+    for item in catalog().unwrap().artifacts {
+        let (primary, release) = component_download_urls(&item);
+        assert_eq!(primary, format!("{DOWNLOAD_BASE}/components/{}/{}", crate::project::version(), item.file));
+        assert_eq!(release, format!("https://github.com/Havesten/meridian/releases/download/v{}/{}", crate::project::version(), item.file));
+        assert!(crate::project::allowed_download_url(&reqwest::Url::parse(&release).unwrap()));
+    }
+}
+
+async fn audit_component_download_fixture(primary_status: u16, release_status: u16) -> (
+    String, std::sync::Arc<tokio::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                if stream.read_exact(&mut byte).await.is_err() { break; }
+                request.push(byte[0]);
+                assert!(request.len() <= 8192);
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.contains("accept-encoding: identity\r\n"));
+            assert!(!request.contains("authorization:"));
+            let route = request.lines().next().unwrap().split_whitespace().nth(1).unwrap().to_string();
+            let status = match route.as_str() { "/oss" => primary_status, "/release" => release_status, _ => panic!("unexpected fixture route") };
+            observed.lock().await.push(route);
+            let body = b"verified-fixture";
+            let header = format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(header.as_bytes()).await.unwrap();
+            let _ = stream.write_all(body).await;
+        }
+    });
+    (url, requests, task)
+}
+
+fn audit_component_fixture_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2)).build().unwrap()
+}
+
+#[tokio::test]
+async fn audit_component_missing_oss_uses_release_only_for_404_or_410() {
+    let client = audit_component_fixture_client();
+    for status in [200, 404, 410, 302, 401, 403, 429, 500] {
+        let (url, requests, task) = audit_component_download_fixture(status, 200).await;
+        let result = fetch_component_response(&client, &format!("{url}/oss"), &client, &format!("{url}/release")).await;
+        if matches!(status, 200 | 404 | 410) {
+            assert_eq!(result.unwrap().bytes().await.unwrap().as_ref(), b"verified-fixture");
+        } else { assert!(result.is_err(), "status {status} must fail without another source"); }
+        let expected = if matches!(status, 404 | 410) { vec!["/oss", "/release"] } else { vec!["/oss"] };
+        assert_eq!(*requests.lock().await, expected);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn audit_component_release_failure_and_primary_connection_failure_do_not_retry() {
+    let client = audit_component_fixture_client();
+    let (url, requests, task) = audit_component_download_fixture(404, 500).await;
+    assert!(fetch_component_response(&client, &format!("{url}/oss"), &client, &format!("{url}/release")).await.is_err());
+    assert_eq!(*requests.lock().await, vec!["/oss", "/release"]);
+    requests.lock().await.clear();
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable_url = format!("http://{}/oss", unavailable.local_addr().unwrap());
+    drop(unavailable);
+    assert!(fetch_component_response(&client, &unavailable_url, &client, &format!("{url}/release")).await.is_err());
+    assert!(requests.lock().await.is_empty());
+    task.abort();
+}
+
 struct AuditTemp(PathBuf);
 impl AuditTemp {
     fn new() -> Self {
