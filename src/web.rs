@@ -547,6 +547,9 @@ struct StatusResponse {
     uptime_secs: u64,
     rss_kb: u64,
     cpu_affinity: String,
+    sys_cpu_realtime_percent: Option<f64>,
+    sys_cpu_average_24h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sys_cpu_percent: Option<f64>,
     sys_cpu_coverage_secs: u64,
     sys_temperature_celsius: Option<f64>,
@@ -1827,14 +1830,17 @@ async fn handle_http(
         }
         ("GET", "/api/status") => {
             let (rss_kb, cpu_affinity) = read_proc_status();
-            let sys_cpu_percent = state.system_metrics.cpu_average_24h();
+            let sys_cpu_realtime_percent = state.system_metrics.cpu_realtime_percent();
+            let sys_cpu_average_24h = state.system_metrics.cpu_average_24h();
             let sys_temperature_celsius = crate::system_metrics::cpu_temperature_celsius();
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let resp = StatusResponse {
                 uptime_secs: state.started_at.elapsed().as_secs(),
                 rss_kb,
                 cpu_affinity,
-                sys_cpu_percent,
+                sys_cpu_realtime_percent,
+                sys_cpu_average_24h,
+                sys_cpu_percent: sys_cpu_average_24h,
                 sys_cpu_coverage_secs: state.system_metrics.cpu_coverage_seconds_24h(),
                 sys_temperature_celsius,
                 sys_mem_total_kb,

@@ -685,9 +685,11 @@ async function refresh(force=false) {
     const r=await apiFetch('/api/status');
     const s=await r.json();
     if(!r.ok)throw new Error(s.error||'获取状态失败');
-    const cpu=typeof s.sys_cpu_percent==='number'&&Number.isFinite(s.sys_cpu_percent)?s.sys_cpu_percent:null;
+    const cpu=typeof s.sys_cpu_realtime_percent==='number'&&Number.isFinite(s.sys_cpu_realtime_percent)?s.sys_cpu_realtime_percent:null;
+    const cpuAverage=typeof s.sys_cpu_average_24h==='number'&&Number.isFinite(s.sys_cpu_average_24h)?s.sys_cpu_average_24h:(typeof s.sys_cpu_percent==='number'&&Number.isFinite(s.sys_cpu_percent)?s.sys_cpu_percent:null);
     const memory=Number.isFinite(Number(s.sys_mem_percent))?Number(s.sys_mem_percent):null;
     element('s-cpu').textContent=cpu===null?'—':cpu.toFixed(1)+'%';
+    const cpuAverageElement=element('s-cpu-average');if(cpuAverageElement)cpuAverageElement.textContent=cpuAverage===null?'—':cpuAverage.toFixed(1)+'%';
     element('s-mem').textContent=formatMemoryCompact(s.sys_mem_used_kb)+' / '+formatMemoryCompact(s.sys_mem_total_kb);
     element('bar-cpu').style.width=Math.max(0,Math.min(100,cpu??0))+'%';
     element('bar-mem').style.width=Math.max(0,Math.min(100,memory??0))+'%';

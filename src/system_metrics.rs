@@ -19,6 +19,7 @@ struct CpuSample {
 pub(crate) struct SystemMetrics {
     database_path: Option<PathBuf>,
     cpu_samples: Mutex<VecDeque<CpuSample>>,
+    cpu_realtime_sample: Mutex<Option<(Instant, u64, u64)>>,
     last_persisted_at: Mutex<Option<u64>>,
 }
 
@@ -33,6 +34,7 @@ impl SystemMetrics {
         Self {
             database_path,
             cpu_samples: Mutex::new(samples),
+            cpu_realtime_sample: Mutex::new(None),
             last_persisted_at: Mutex::new(None),
         }
     }
@@ -127,6 +129,17 @@ impl SystemMetrics {
         (covered_seconds > 0.0).then(|| (weighted_usage / covered_seconds * 1000.0).round() / 10.0)
     }
 
+    /// Return the CPU utilization since the previous status request.
+    pub(crate) fn cpu_realtime_percent(&self) -> Option<f64> {
+        let raw = fs::read_to_string("/proc/stat").ok()?;
+        let (total, idle) = parse_cpu_counters(&raw)?;
+        let now = Instant::now();
+        let mut previous = self.cpu_realtime_sample.lock().unwrap();
+        let last = previous.replace((now, total, idle));
+        let (at, previous_total, previous_idle) = last?;
+        cpu_percent_between(previous_total, previous_idle, total, idle, now.duration_since(at))
+    }
+
     pub(crate) fn cpu_coverage_seconds_24h(&self) -> u64 {
         let now = unix_now();
         let cutoff = now.saturating_sub(CPU_HISTORY_WINDOW_SECS);
@@ -178,6 +191,24 @@ fn add_cpu_interval(
     let duration = overlap as f64;
     *weighted += ((total - idle) as f64 / total as f64) * duration;
     *covered += duration;
+}
+
+fn cpu_percent_between(
+    previous_total: u64,
+    previous_idle: u64,
+    total: u64,
+    idle: u64,
+    elapsed: Duration,
+) -> Option<f64> {
+    if elapsed.is_zero() || elapsed > Duration::from_secs(CPU_MAX_SAMPLE_GAP_SECS) {
+        return None;
+    }
+    let total = total.checked_sub(previous_total)?;
+    let idle = idle.checked_sub(previous_idle)?;
+    if total == 0 || idle > total {
+        return None;
+    }
+    Some((((total - idle) as f64 / total as f64) * 1000.0).round() / 10.0)
 }
 
 fn parse_cpu_counters(raw: &str) -> Option<(u64, u64)> {
@@ -384,6 +415,17 @@ mod tests {
         assert_eq!(covered, 10.0);
         let percent = (weighted / covered * 1000.0).round() / 10.0;
         assert!((percent - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn realtime_usage_uses_the_latest_sample_interval() {
+        let value = cpu_percent_between(1_000, 500, 1_100, 550, Duration::from_secs(10));
+        assert_eq!(value, Some(50.0));
+        assert_eq!(cpu_percent_between(1_000, 500, 1_100, 550, Duration::ZERO), None);
+        assert_eq!(
+            cpu_percent_between(1_000, 500, 1_100, 550, Duration::from_secs(181)),
+            None
+        );
     }
 
     #[test]
