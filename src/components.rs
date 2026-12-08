@@ -381,7 +381,7 @@ fn component_binary_path(directory: &Path, item: &Artifact) -> PathBuf {
         .join(format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16])).join(&item.file)
 }
 fn component_storage_sufficient(free_bytes: u64, size_bytes: u64, reusable_cache: bool) -> bool {
-    reusable_cache || free_bytes >= size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES)
+    reusable_cache || free_bytes >= size_bytes.saturating_add(RESERVE_BYTES)
 }
 fn cached_component_matches(guard: &DirectoryGuard, item: &Artifact) -> bool {
     let root = guard.anchored().join("meridian-components");
@@ -496,10 +496,10 @@ impl MihomoManager {
         let temp = version.join(format!(".download-{}.part",random_hex()?));
         let already = cached_component_matches(&guard, &item);
         // A complete, hash-verified cache is already the final artifact. Reuse
-        // it even when the storage no longer has room for a second copy plus
-        // the download reserve; only a real download needs that space.
+        // it even when the storage no longer has room for another download;
+        // only a real download needs the artifact size plus the safety reserve.
         if !component_storage_sufficient(guard.free, item.size_bytes, already) {
-            let required = item.size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES);
+            let required = item.size_bytes.saturating_add(RESERVE_BYTES);
             return Err(format!("存储空间不足，至少需要 {} MiB 可用空间", required.div_ceil(1024 * 1024)));
         }
         if !already {
@@ -702,7 +702,7 @@ impl MihomoManager {
             components.push(json!({"id":id,"name":name,"description":description,
                 "installed":installed,"enabled":cfg.enabled,"auto_start":cfg.auto_start,"running":running,"pid":pid,
                 "size_bytes":item.as_ref().map(|a| a.size_bytes),"installed_size_bytes":cfg.installed.as_ref().map(|i|i.size_bytes),
-                "required_space_bytes":item.as_ref().map(|a|a.size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES)),
+                "required_space_bytes":item.as_ref().map(|a|a.size_bytes.saturating_add(RESERVE_BYTES)),
                 "version":cfg.installed.as_ref().map(|i|i.version.as_str()).unwrap_or(""),
                 "directory":cfg.installed.as_ref().map(|i|i.directory.as_str()).unwrap_or(""),
                 "last_error":install_error.or_else(||errors.get(id).cloned()).unwrap_or_default(),

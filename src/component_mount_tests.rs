@@ -164,12 +164,15 @@ fn audit_component_mount_checks_are_bounded_by_bytes_and_time() {
 #[test]
 fn audit_verified_component_cache_does_not_require_download_headroom() {
     let size = 40 * 1024 * 1024;
-    let required_for_download = size * 2 + RESERVE_BYTES;
+    let required_for_download = size + RESERVE_BYTES;
     assert!(!component_storage_sufficient(RESERVE_BYTES, size, false),
-        "a fresh download still requires room for the temporary and final files");
+        "a fresh download requires room for the artifact and safety reserve");
     assert!(component_storage_sufficient(RESERVE_BYTES, size, true),
         "a verified cache is already the final component and should be reusable with little free space");
-    assert!(component_storage_sufficient(required_for_download, size, false));
+    assert!(!component_storage_sufficient(required_for_download - 1, size, false),
+        "a fresh download must retain the full artifact and reserve headroom");
+    assert!(component_storage_sufficient(required_for_download, size, false),
+        "the temporary file is renamed into place, so one artifact plus the reserve is sufficient");
 }
 
 #[test]

@@ -33,7 +33,7 @@ async function apiFetch(url,options={}){
   if(url==='/api/components/tun'){state.tun={...body};return response(state);}
   throw new Error('Unexpected request '+url);
 }
-const context=vm.createContext({console,document:{hidden:false,getElementById:element,createElement:()=>new Element(),querySelectorAll:selector=>selector==='[data-component-notice]'?notices:[],addEventListener:(type,listener)=>(listeners[type]??=[]).push(listener)},element,apiFetch,structuredClone,setTimeout:(callback,delay)=>{const id=++timerSerial;timers.set(id,{callback,delay});return id;},clearTimeout:id=>timers.delete(id),esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),toast:message=>messages.push(message)});
+const context=vm.createContext({console,window:{addEventListener(){}},document:{hidden:false,getElementById:element,createElement:()=>new Element(),querySelectorAll:selector=>selector==='[data-component-notice]'?notices:[],addEventListener:(type,listener)=>(listeners[type]??=[]).push(listener)},element,apiFetch,structuredClone,setTimeout:(callback,delay)=>{const id=++timerSerial;timers.set(id,{callback,delay});return id;},clearTimeout:id=>timers.delete(id),esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),toast:message=>messages.push(message)});
 const root=path.resolve(__dirname,'..');
 vm.runInContext(fs.readFileSync(path.join(root,'src/mihomo-ui.js'),'utf8'),context,{filename:'mihomo-ui.js'});
 vm.runInContext('const pendingOperations=new Map();let mihomoSavePromise=null,mihomoSettings=null;mhLastStatus={redirect_enabled:false};',context);
@@ -48,6 +48,7 @@ const flush=()=>new Promise(setImmediate);
 (async()=>{
   reset();
   for(const id of ['base','quic','tun']){assert(element('component-'+id+'-enabled').disabled);assert(element('component-'+id+'-autostart').disabled);assert.equal(element('component-'+id+'-size').textContent,'1.0 MiB');}
+  assert.equal(element('component-base-required-space').textContent,'9.0 MiB','required space is one artifact plus the safety reserve');
   assert.equal(run('componentBytes(null)'),'—');assert.equal(run('componentBytes(-1)'),'—');assert.equal(run('componentBytes(1073741824)'),'1.0 GiB');
   await run("changeComponentSetting('base','enabled',true)");assert.equal(requests.length,0);
   assert.equal(element('legacy-core-controls').hidden,false);

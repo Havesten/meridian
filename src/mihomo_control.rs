@@ -35,6 +35,7 @@ struct CachedConnections {
     identity: String,
     epoch: u64,
     created: Instant,
+    detailed: bool,
     value: Result<Arc<ConnectionsSnapshot>, String>,
 }
 
@@ -90,6 +91,7 @@ pub struct MihomoRuntime {
     #[serde(serialize_with = "serialize_shared_vec")]
     pub groups: Arc<Vec<RuntimeGroup>>,
     pub topology_version: String,
+    #[serde(skip_serializing)]
     pub connections: Vec<RuntimeConnection>,
     pub connection_count: usize,
     pub traffic: RuntimeTraffic,
@@ -124,7 +126,6 @@ impl Serialize for MihomoRuntimeReply {
             map.serialize_entry("nodes", runtime.nodes.as_ref())?;
             map.serialize_entry("groups", runtime.groups.as_ref())?;
         }
-        map.serialize_entry("connections", &runtime.connections)?;
         map.serialize_entry("connection_count", &runtime.connection_count)?;
         map.serialize_entry("traffic", &runtime.traffic)?;
         map.end()
@@ -167,8 +168,15 @@ pub struct MihomoOverview {
     pub node_count: Option<usize>,
     pub group_count: Option<usize>,
     pub connection_count: usize,
+    #[serde(skip_serializing)]
     pub connections: Vec<RuntimeConnection>,
     pub traffic: RuntimeTraffic,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MihomoConnections {
+    pub running: bool,
+    pub connections: Vec<RuntimeConnection>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,6 +283,47 @@ struct CoreConnections {
     #[serde(rename = "proxyDownloadTotal")]
     proxy_download_total: Option<u64>,
     connections: Option<ConnectionList>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CoreConnectionSummary {
+    #[serde(rename = "connectionCount")]
+    connection_count: Option<usize>,
+    #[serde(rename = "uploadTotal")]
+    upload_total: u64,
+    #[serde(rename = "downloadTotal")]
+    download_total: u64,
+    connections: Option<CountOnlyConnectionList>,
+}
+
+#[derive(Default)]
+struct CountOnlyConnectionList(usize);
+
+impl<'de> Deserialize<'de> for CountOnlyConnectionList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CountOnlyConnectionList;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a connections array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+                use serde::de::IgnoredAny;
+                let mut count = 0usize;
+                while sequence.next_element::<IgnoredAny>()?.is_some() { count = count.saturating_add(1); }
+                Ok(CountOnlyConnectionList(count))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
+
+impl CoreConnectionSummary {
+    fn traffic(self) -> RuntimeTraffic {
+        let count = self.connections.map_or(0, |list| list.0);
+        RuntimeTraffic { upload_total:self.upload_total, download_total:self.download_total, connections:self.connection_count.unwrap_or(count).max(count) }
+    }
 }
 
 impl ConnectionsSnapshot {
@@ -595,6 +644,21 @@ impl MihomoManager {
         &self,
         identity: &str,
     ) -> Result<Arc<ConnectionsSnapshot>, String> {
+        self.connections_snapshot_for(identity, true).await
+    }
+
+    async fn connections_summary_snapshot(
+        &self,
+        identity: &str,
+    ) -> Result<Arc<ConnectionsSnapshot>, String> {
+        self.connections_snapshot_for(identity, false).await
+    }
+
+    async fn connections_snapshot_for(
+        &self,
+        identity: &str,
+        detailed: bool,
+    ) -> Result<Arc<ConnectionsSnapshot>, String> {
         let mut cache = self.controller_state.connections.lock().await;
         let epoch = self.controller_state.epoch.load(Ordering::Acquire);
         if self.core_identity().await.as_deref() != Ok(identity) {
@@ -603,12 +667,13 @@ impl MihomoManager {
         if let Some(cached) = cache.as_ref() {
             if cached.identity == identity
                 && cached.epoch == epoch
+                && (!detailed || cached.detailed)
                 && cached.created.elapsed() < RUNTIME_CACHE_TTL
             {
                 return cached.value.clone();
             }
         }
-        let result = self.read_connections(identity).await.map(Arc::new);
+        let result = self.read_connections(identity, detailed).await.map(Arc::new);
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch
             || self.core_identity().await.as_deref() != Ok(identity)
         {
@@ -618,12 +683,13 @@ impl MihomoManager {
             identity: identity.into(),
             epoch,
             created: Instant::now(),
+            detailed,
             value: result.clone(),
         });
         result
     }
 
-    async fn read_connections(&self, identity: &str) -> Result<ConnectionsSnapshot, String> {
+    async fn read_connections(&self, identity: &str, detailed: bool) -> Result<ConnectionsSnapshot, String> {
         let use_summary = self
             .controller_state
             .summary_support
@@ -667,10 +733,11 @@ impl MihomoManager {
         }
         let (sender, chunks) = tokio::sync::mpsc::channel(2);
         let parser = tokio::task::spawn_blocking(move || {
-            ConnectionsSnapshot::from_reader(ControllerBodyReader {
-                chunks,
-                current: std::io::Cursor::new(Vec::new()),
-            })
+            let reader=ControllerBodyReader { chunks, current: std::io::Cursor::new(Vec::new()) };
+            if detailed { ConnectionsSnapshot::from_reader(reader) } else {
+                let core:CoreConnectionSummary=serde_json::from_reader(reader).map_err(|_|"Mihomo 返回了无效连接状态".to_string())?;
+                Ok(ConnectionsSnapshot { traffic:core.traffic(), ..Default::default() })
+            }
         });
         let mut total = 0usize;
         while let Some(chunk) = response
@@ -792,13 +859,30 @@ impl MihomoManager {
             .map_err(|_| "读取核心状态超时，请稍后重试".to_string())?
     }
 
+    pub async fn runtime_connections(&self) -> Result<MihomoConnections, String> {
+        tokio::time::timeout(RUNTIME_READ_BUDGET, async {
+            if !self.is_running().await {
+                return Ok(MihomoConnections::default());
+            }
+            let identity = self.core_identity().await?;
+            let epoch = self.controller_state.epoch.load(Ordering::Acquire);
+            let snapshot = self.connections_snapshot(&identity).await?;
+            if self.controller_state.epoch.load(Ordering::Acquire) != epoch {
+                return Err("核心状态已变化，请重试".to_string());
+            }
+            Ok(MihomoConnections { running: true, connections: snapshot.connections.clone() })
+        })
+        .await
+        .map_err(|_| "读取核心连接超时，请稍后重试".to_string())?
+    }
+
     async fn runtime_overview_unlocked(&self) -> Result<MihomoOverview, String> {
         if !self.is_running().await {
             return Ok(MihomoOverview::default());
         }
         let identity = self.core_identity().await?;
         let epoch = self.controller_state.epoch.load(Ordering::Acquire);
-        let snapshot = self.connections_snapshot(&identity).await?;
+        let snapshot = self.connections_summary_snapshot(&identity).await?;
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch {
             return Err("核心状态已变化，请重试".into());
         }
@@ -813,7 +897,7 @@ impl MihomoManager {
             node_count: known.map(|runtime| runtime.nodes.len()),
             group_count: known.map(|runtime| runtime.groups.len()),
             connection_count: snapshot.traffic.connections,
-            connections: snapshot.connections.clone(),
+            connections: Vec::new(),
             traffic: snapshot.traffic.clone(),
         })
     }
@@ -829,7 +913,7 @@ impl MihomoManager {
         let epoch = self.controller_state.epoch.load(Ordering::Acquire);
         let (topology, connections) = tokio::try_join!(
             self.runtime_topology(&identity),
-            self.connections_snapshot(&identity)
+            self.connections_summary_snapshot(&identity)
         )?;
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch {
             return Err("核心状态已变化，请重试".into());
@@ -837,7 +921,7 @@ impl MihomoManager {
         let mut runtime = (*topology).clone();
         runtime.traffic = connections.traffic.clone();
         runtime.connection_count = connections.traffic.connections;
-        runtime.connections = connections.connections.clone();
+        runtime.connections.clear();
         Ok(runtime)
     }
 
@@ -1165,6 +1249,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn summary_parsing_counts_connections_without_retaining_detail() {
+        let payload = json!({
+            "uploadTotal": 17,
+            "downloadTotal": 29,
+            "connections": (0..4).map(|index| json!({"metadata":{"host":format!("host-{index}.example")}})).collect::<Vec<_>>()
+        }).to_string();
+        let summary: CoreConnectionSummary = serde_json::from_str(&payload).unwrap();
+        let traffic = summary.traffic();
+        assert_eq!(traffic.upload_total, 17);
+        assert_eq!(traffic.download_total, 29);
+        assert_eq!(traffic.connections, 4);
+
+        let count_only: CoreConnectionSummary = serde_json::from_str(
+            r#"{"connectionCount":9,"uploadTotal":1,"downloadTotal":2}"#,
+        ).unwrap();
+        assert_eq!(count_only.traffic().connections, 9);
+    }
+
     #[cfg(unix)]
     struct FakeController {
         manager: Arc<MihomoManager>,
@@ -1282,7 +1385,8 @@ mod tests {
         let view = serde_json::to_value(reply).unwrap();
         assert_eq!(view["topology_unchanged"], true);
         assert_eq!(view["connection_count"], 45);
-        assert_eq!(view["connections"].as_array().unwrap().len(), 30);
+        assert!(view.get("connections").is_none());
+        assert!(first.connections.is_empty());
         for field in ["nodes", "providers", "groups"] {
             assert!(view.get(field).is_none());
         }
@@ -1306,7 +1410,7 @@ mod tests {
         fixture.compact_supported.store(false, Ordering::Release);
         let first = fixture.manager.runtime_overview().await.unwrap();
         assert_eq!(first.connection_count, 45);
-        assert_eq!(first.connections[0].host, "host-44.example");
+        assert!(first.connections.is_empty());
         assert_eq!(fixture.summary_requests.load(Ordering::Acquire), 1);
         fixture.manager.invalidate_runtime_cache();
         fixture.manager.runtime_overview().await.unwrap();
@@ -1342,8 +1446,12 @@ mod tests {
     async fn concurrent_runtime_reads_share_snapshots_and_overview_skips_topology_queries() {
         let fixture = FakeController::new().await;
         let (first, second) = tokio::join!(fixture.manager.runtime(), fixture.manager.runtime());
-        assert_eq!(first.unwrap().connection_count, 45);
-        assert_eq!(second.unwrap().connections.len(), 30);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.connection_count, 45);
+        assert_eq!(second.connection_count, 45);
+        assert!(first.connections.is_empty());
+        assert!(second.connections.is_empty());
         assert_eq!(fixture.requests.load(Ordering::Acquire), 3);
         let overview = fixture.manager.runtime_overview().await.unwrap();
         assert_eq!(overview.connection_count, 45);
@@ -1353,6 +1461,26 @@ mod tests {
         let overview = fixture.manager.runtime_overview().await.unwrap();
         assert_eq!(overview.group_count, None);
         assert_eq!(fixture.requests.load(Ordering::Acquire), 4);
+        fixture.finish().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overview_omits_connection_details_until_the_detail_read() {
+        let fixture = FakeController::new().await;
+        let overview = fixture.manager.runtime_overview().await.unwrap();
+        let view = serde_json::to_value(&overview).unwrap();
+        assert_eq!(overview.connection_count, 45);
+        assert_eq!(overview.traffic.upload_total, 100);
+        assert_eq!(overview.traffic.download_total, 200);
+        assert!(overview.connections.is_empty());
+        assert!(view.get("connections").is_none());
+        assert_eq!(fixture.requests.load(Ordering::Acquire), 1);
+
+        let details = fixture.manager.runtime_connections().await.unwrap();
+        assert_eq!(details.connections.len(), 30);
+        assert_eq!(details.connections[0].host, "host-44.example");
+        assert_eq!(fixture.requests.load(Ordering::Acquire), 2);
         fixture.finish().await;
     }
 

@@ -93,3 +93,48 @@ button:active:not(:disabled){transform:translateY(1px) scale(.985)}
 .component-confirmation{padding:12px;margin:12px 0;background:var(--card);border:1px solid var(--border);border-radius:7px}.component-confirmation p{margin:0 0 10px}.component-confirmation .btn-row{margin-top:0}.component-tun-settings{margin-top:22px}.component-tun-settings>.mh-dns-grid{margin-top:16px}.component-download-settings{margin-top:22px}.component-download-settings p{margin:5px 0}.component-download-settings a{color:var(--accent);overflow-wrap:anywhere}#components-status:empty{display:none}.component-unavailable{padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--card2);font-size:12px;color:var(--muted)}
 @media(max-width:1200px){.component-cards{grid-template-columns:1fr}.component-card{padding:18px}.component-metadata{grid-template-columns:repeat(4,minmax(0,1fr))}.component-restriction{min-height:0}.component-switches{display:flex;gap:28px;flex-wrap:wrap}.component-switches>div{min-width:145px}.component-download[open]{display:block}}
 @media(max-width:760px){.component-cards{gap:14px}.component-metadata{grid-template-columns:1fr 1fr}.component-card input[type=text],.component-card select{font-size:16px}.components-panel>.card-hd>button{flex-shrink:0}.components-panel{margin-bottom:25px;padding-bottom:24px}.component-switches{gap:12px 24px}.component-download .btn-row>button{flex:1}.component-tun-settings .btn-row{align-items:flex-start}}
+
+/* Unified control language: calm surfaces and consistent switch geometry. */
+:root{--bg:#f5f5f7;--card:#fff;--card2:#f8f8fa;--border:#e5e5ea;--text:#1d1d1f;--muted:#6e6e73;--accent:#0071e3;--accent-fg:#fff;--active-bg:#edf5ff;--input-bg:#fff;--ok:#248a62;--ok-bg:#e9f6ef;--err:#c9343d;--err-bg:#fff0f0;--warn:#946200;--warn-bg:#fff7e5;--dim-bg:#f0f0f2;--toggle-off:#d1d1d6;--shadow:0 2px 12px #1d1d1f0a}
+[data-theme=dark]{--bg:#111214;--card:#1c1c1e;--card2:#242426;--border:#38383a;--text:#f5f5f7;--muted:#a1a1a6;--accent:#0a84ff;--accent-fg:#fff;--active-bg:#1b2b3e;--input-bg:#242426;--ok:#53d18c;--ok-bg:#183528;--err:#ff6961;--err-bg:#3b2022;--warn:#f0c36a;--warn-bg:#382f1c;--dim-bg:#2c2c2e;--toggle-off:#48484a;--shadow:0 2px 12px #0003}
+body{font-size:14px;line-height:1.55}
+button{border-radius:9px;font-weight:550}
+button.sec{background:var(--card)}
+button.danger{border:1px solid color-mix(in srgb,var(--err) 18%,transparent)}
+.sidebar{box-shadow:1px 0 0 var(--border)}
+.brand-mark{border-radius:12px}
+.nav-item{border-radius:10px}
+.nav-item.on:before{display:none}
+.card,.page-pane:not([data-mh-pane=overview]):not([data-mh-pane=access]){border-radius:14px}
+.component-card,.traffic-summary,.blocking-editor{border-radius:12px}
+.badge,.pill{border-radius:999px;padding:4px 9px}
+.mh-field label,.field label{font-size:12px;color:var(--text);font-weight:550}
+.mh-caption{line-height:1.6}
+.chip{min-height:42px;gap:12px;padding:8px 12px;border-radius:10px;background:var(--card);font-size:12px;color:var(--text);flex-direction:row-reverse;justify-content:space-between}
+input[type=checkbox]:not(.switch input){appearance:none;-webkit-appearance:none;position:relative;display:inline-block;vertical-align:middle;flex:0 0 40px;width:40px;height:24px;margin:0;border:0;border-radius:999px;background:var(--toggle-off);cursor:pointer;transition:background-color .18s ease,opacity .18s ease}
+input[type=checkbox]:not(.switch input)::before{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0002;transition:transform .18s cubic-bezier(.2,.8,.2,1)}
+input[type=checkbox]:not(.switch input):checked{background:var(--accent)}
+input[type=checkbox]:not(.switch input):checked::before{transform:translateX(16px)}
+input[type=checkbox]:not(.switch input):focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 30%,transparent);outline-offset:2px}
+input[type=checkbox]:not(.switch input):disabled{opacity:.45;cursor:not-allowed}
+.switch>span:not(.sr-only){width:40px;height:24px;border-radius:999px;background:var(--toggle-off)}
+.switch>span:not(.sr-only):before{left:3px;top:3px;width:18px;height:18px}
+.switch{min-width:44px;min-height:44px;justify-content:center}
+.switch input:disabled{cursor:not-allowed}
+.switch input:checked+span{background:var(--accent)}
+.switch input:checked+span:before{transform:translateX(16px)}
+.switch input:disabled+span{opacity:.45}
+.setting-toggle-row{padding:12px 0;border-bottom:1px solid var(--border)}
+.setting-toggle-row:last-of-type{border-bottom:0}
+.setting-toggle{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;color:var(--text);font-size:13px;font-weight:550;cursor:pointer}
+.setting-toggle-row>p{margin:3px 0 0;color:var(--muted);font-size:12px;line-height:1.55}
+#security-modal .modal>h3{margin-top:24px;padding-top:20px}
+.component-switches>div{min-height:46px;border-bottom:1px solid var(--border)}
+.component-switches>div:last-child{border-bottom:0}
+.component-switch-row-copy{display:flex;flex-direction:column;gap:1px}
+.component-switch-row-copy>small{font-size:11px;color:var(--muted)}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+@media(max-width:760px){body{font-size:14px}.chip{min-height:44px}.setting-toggle-row{padding:10px 0}.component-switches>div{min-height:48px}}
+#s-mem{font-size:clamp(15px,1.5vw,21px);font-variant-numeric:tabular-nums;white-space:nowrap;letter-spacing:-.03em}
+.switch input:focus-visible+span{outline:3px solid color-mix(in srgb,var(--accent) 30%,transparent);outline-offset:2px}
+@media(forced-colors:active){input[type=checkbox]:not(.switch input){appearance:auto;-webkit-appearance:auto;accent-color:Highlight;background:Canvas;forced-color-adjust:auto}input[type=checkbox]:not(.switch input)::before{content:none}.chip{border:1px solid ButtonText}.switch>span:not(.sr-only){forced-color-adjust:none;border:1px solid ButtonText;background:Canvas}.switch>span:not(.sr-only):before{background:ButtonText;forced-color-adjust:auto}.switch input:checked+span{background:Highlight}.switch input:checked+span:before{background:HighlightText}.switch input:focus-visible+span{outline:2px solid Highlight;outline-offset:3px}.setting-toggle-row{border-color:ButtonText}}

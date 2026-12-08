@@ -218,6 +218,8 @@ let updatePackageUncertain=false;
 let updateCandidate=null;
 function displayStamp(value){if(value==null||value==='')return '—';const date=new Date(typeof value==='number'?value*1000:value);return Number.isNaN(date.getTime())?'—':date.toLocaleString();}
 function displaySize(bytes){const n=Number(bytes);return Number.isFinite(n)&&n>=0?(n/1048576).toFixed(2)+' MiB':'—';}
+function formatMemoryCompact(kib){const mib=Number(kib)/1024;if(!Number.isFinite(mib)||mib<0)return '—';if(mib>=1024){const gib=mib/1024;return gib.toFixed(gib>=10?0:1).replace(/\.0$/,'')+' GiB';}return Math.round(mib)+' MiB';}
+function formatSampleCoverage(seconds){const total=Math.max(0,Math.floor(Number(seconds)||0));if(total>=86400)return '24 小时';const hours=Math.floor(total/3600),minutes=Math.floor(total%3600/60);if(hours)return hours+' 小时'+(minutes?' '+minutes+' 分钟':'');return minutes?minutes+' 分钟':total+' 秒';}
 function renderRuleProviders(providers,error=''){
   ruleProvidersState=Array.isArray(providers)?providers:[];
   const list=element('rule-source-list');if(!list)return;list.replaceChildren();
@@ -683,14 +685,16 @@ async function refresh(force=false) {
     const r=await apiFetch('/api/status');
     const s=await r.json();
     if(!r.ok)throw new Error(s.error||'获取状态失败');
-    const cpu=Number(s.sys_cpu_percent),memory=Number(s.sys_mem_percent);
-    element('s-cpu').textContent=Number.isFinite(cpu)?cpu.toFixed(1)+'%':'—';
-    element('s-mem').textContent=Number.isFinite(memory)?memory.toFixed(1)+'%':'—';
-    element('bar-cpu').style.width=Math.max(0,Math.min(100,cpu||0))+'%';
-    element('bar-mem').style.width=Math.max(0,Math.min(100,memory||0))+'%';
-    element('s-mem-sub').textContent=s.sys_mem_total_kb?'已用 '+Math.round(s.sys_mem_used_kb/1024)+' / 系统总量 '+Math.round(s.sys_mem_total_kb/1024)+' MiB':'已用 / 系统总量';
-    const physical=Number(s.sys_mem_physical_kb),reserved=Number(s.sys_mem_reserved_kb);
-    element('s-mem-hardware').textContent=physical>0&&Number.isFinite(physical)?'硬件 '+(physical/1048576).toFixed(2)+' GiB'+(s.sys_mem_reserved_kb!=null&&reserved>=0&&Number.isFinite(reserved)?' · 预留 '+Math.round(reserved/1024)+' MiB':''):'硬件预留不计入系统总量';
+    const cpu=typeof s.sys_cpu_percent==='number'&&Number.isFinite(s.sys_cpu_percent)?s.sys_cpu_percent:null;
+    const memory=Number.isFinite(Number(s.sys_mem_percent))?Number(s.sys_mem_percent):null;
+    element('s-cpu').textContent=cpu===null?'—':cpu.toFixed(1)+'%';
+    element('s-mem').textContent=formatMemoryCompact(s.sys_mem_used_kb)+' / '+formatMemoryCompact(s.sys_mem_total_kb);
+    element('bar-cpu').style.width=Math.max(0,Math.min(100,cpu??0))+'%';
+    element('bar-mem').style.width=Math.max(0,Math.min(100,memory??0))+'%';
+    const cpuSub=element('s-cpu-sub');if(cpuSub)cpuSub.textContent=Number(s.sys_cpu_coverage_secs)>0?'有效采样 '+formatSampleCoverage(s.sys_cpu_coverage_secs)+' / 24 小时':'开始采样后显示平均值';
+    element('s-mem-sub').textContent=memory===null?'内存使用情况不可用':memory.toFixed(1)+'% 已用';
+    const temperature=typeof s.sys_temperature_celsius==='number'&&Number.isFinite(s.sys_temperature_celsius)?s.sys_temperature_celsius:null;
+    const temperatureCard=element('s-temperature-card');if(temperatureCard){temperatureCard.hidden=temperature===null;if(temperature!==null)element('s-temperature').textContent=Math.round(temperature)+' °C';}
     element('s-rss').textContent=s.rss_kb?(s.rss_kb/1024).toFixed(1)+' MiB':'—';
     element('s-up-time').textContent=fmtTime(s.uptime_secs);
     element('default-pw-warn').hidden=!s.is_default_password;
@@ -812,6 +816,6 @@ element('rule-inspect-form').addEventListener('submit',event=>{event.preventDefa
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh(true);loadMihomoRuntime(true);if(pendingOperations.size&&!operationWaiters.size)resumeManagementOperations();}});
 window.addEventListener('pagehide',()=>{if(pendingCaptchaResult){pendingCaptchaResult.reject(new Error('页面已离开'));pendingCaptchaResult=null;}for(const id of ['access-password','proxy-auth-password','sec-current_password','sec-captcha_key','sec-private_key_pem','pw-old','pw-new','pw-new2'])element(id).value='';});
 (async()=>{
-  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(mhCurrentTab==='settings'&&typeof loadComponents==='function')loadComponents();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
+  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
 })();
 

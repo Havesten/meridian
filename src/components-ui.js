@@ -70,7 +70,7 @@ async function pollComponentProgress(){
 }
 function componentRequiredSpace(item){
   const required=Number(item?.required_space_bytes),size=Number(item?.size_bytes);
-  return Number.isFinite(required)&&required>0?required:Number.isFinite(size)&&size>0?size*2+8*1048576:null;
+  return Number.isFinite(required)&&required>0?required:Number.isFinite(size)&&size>0?size+8*1048576:null;
 }
 function componentReusableCache(check,path){
   return check?.cache_available===true&&check.path===path;

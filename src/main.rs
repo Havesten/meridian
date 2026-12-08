@@ -15,6 +15,7 @@ mod reality;
 mod rule_tools;
 mod storage;
 mod sys;
+mod system_metrics;
 mod terminal;
 mod traffic;
 mod traffic_runtime;
@@ -175,6 +176,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let traffic_task = tokio::spawn(async move {
             traffic_runtime::run_sampler(traffic_manager).await;
         });
+        let system_metrics = Arc::clone(&state.system_metrics);
+        let metrics_task = tokio::spawn(async move {
+            system_metrics::run_sampler(system_metrics).await;
+        });
         let ad_block_log_manager = Arc::clone(&mihomo);
         let ad_block_log_task = tokio::spawn(async move {
             ad_block_log_manager.run_ad_block_log_capture().await;
@@ -201,12 +206,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mihomo_task.abort();
         mihomo_quanx_task.abort();
         traffic_task.abort();
+        metrics_task.abort();
         ad_block_log_task.abort();
         let _ = tokio::join!(
             web_task,
             mihomo_task,
             mihomo_quanx_task,
             traffic_task,
+            metrics_task,
             ad_block_log_task
         );
         // Accepted mutations own detached tasks so an HTTP timeout cannot

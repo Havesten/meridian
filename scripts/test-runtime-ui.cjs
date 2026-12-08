@@ -9,7 +9,7 @@ class Element {
   constructor(id = '') {
     this.id = id; this.value = ''; this.checked = false; this.hidden = false;
     this.disabled = false; this.dataset = {}; this.style = {}; this.attributes = new Map();
-    this.children = []; this.htmlWrites = 0; this.textContent = ''; this._html = '';
+    this.children = []; this.htmlWrites = 0; this.textContent = ''; this._html = ''; this.listeners = {};
     const classes = new Set();
     this.classList = {
       add: name => classes.add(name), remove: name => classes.delete(name),
@@ -22,28 +22,35 @@ class Element {
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   removeAttribute(name) { this.attributes.delete(name); if(name==='href')this.href=''; }
-  addEventListener() {}
+  addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); }
+  dispatch(type) { for (const listener of this.listeners[type] ?? []) listener({target:this}); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   focus() {}
   select() { this.selected=true; }
   querySelectorAll() { return []; }
-  querySelector() { return null; }
+  querySelector(selector) { if(selector==='tbody')return this.body||null; return null; }
+  closest(selector) { return selector==='[data-mh-pane]'?this.pane||null:null; }
 }
 const elements = new Map();
 const element = id => { if (!elements.has(id)) elements.set(id, new Element(id)); return elements.get(id); };
 const names = ['overview','policies','subscriptions','dns','rules','blocking','traffic','settings','access','terminal','ads','about'];
 const panes = names.map(name => { const e = new Element(); e.dataset.mhPane = name; e.hidden = name !== 'overview'; return e; });
 const tabs = names.map(name => { const e = new Element(); e.dataset.mhTab = name; return e; });
+const connectionDetails = Object.fromEntries(['overview','policies'].map(name=>{const detail=new Element();detail.open=false;detail.pane=panes.find(p=>p.dataset.mhPane===name);detail.body=element(name==='overview'?'overview-connections':'mh-connections');return [name,detail];}));
 const document = {
   hidden: false, activeElement: null, documentElement: new Element(), body: new Element(),
   getElementById: element, createElement: () => new Element(), addEventListener() {},
   querySelectorAll(selector) {
     if (selector === '[data-mh-pane]') return panes;
     if (selector === '[data-mh-tab]') return tabs;
+    if (selector === '[data-connections]') return Object.values(connectionDetails);
+    if (selector === '[data-connections] tbody') return Object.values(connectionDetails).map(detail=>detail.body);
     return [];
   },
   querySelector(selector) {
+    const connectionPane = /^\[data-mh-pane=["']?(overview|policies)["']?\] details(?:\.mh-details)?\[data-connections\]$/.exec(selector);
+    if(connectionPane)return connectionDetails[connectionPane[1]];
     const pane = /^\[data-mh-pane=["']?([^\]"']+)["']?\]$/.exec(selector);
     return pane ? panes.find(e => e.dataset.mhPane === pane[1]) : null;
   },
@@ -53,10 +60,11 @@ const runtime = {
   nodes: [{name:'HK example',node_type:'VLESS',provider:'Provider',alive:true,delay_ms:21}],
   groups: [{name:'PROXY',group_type:'Selector',selected:'HK example',members:['HK example']}],
   providers: [{name:'Provider',node_count:1,updated_at:'2026-12-06T00:00:00Z'}],
-  connections: Array.from({length:30}, (_, i) => ({host:'host'+i+'.example',source:'192.0.2.1',destination:'192.0.2.2:443',rule:'MATCH',rule_payload:'',chains:['HK example']})),
+  connections: [],
   traffic: {upload:1000,download:2000},
 };
-const overview = {running:true,node_count:1,group_count:1,connection_count:87,connections:runtime.connections,traffic:runtime.traffic};
+let connectionRows = Array.from({length:30}, (_, i) => ({host:'host'+i+'.example',source:'192.0.2.1',destination:'192.0.2.2:443',rule:'MATCH',rule_payload:'',chains:['HK example']}));
+const overview = {running:true,node_count:1,group_count:1,connection_count:87,connections:[],traffic:runtime.traffic};
 const requests = [];
 const csrf = 'a'.repeat(64);
 const operation = 'b'.repeat(32);
@@ -87,6 +95,7 @@ async function fetch(url, options = {}) {
   if (url.startsWith('/api/project/releases/latest?proxy=')) { if(releaseWait)await releaseWait; return response(releaseData,releaseStatus); }
   if (url === '/api/mihomo/overview') return response({ok:true,runtime:overview});
   if (url === '/api/mihomo/runtime') return response({ok:true,runtime});
+  if (url === '/api/mihomo/connections') return response({ok:true,runtime:{running:true,connections:connectionRows}});
   if (url === '/api/mihomo/settings/patch' && asyncMode) return response({pending:true,operation_id:operation},202);
   if (url === '/api/mihomo/settings/patch' && lanSettingsResponse) {
     if(saveWait)await saveWait;
@@ -122,24 +131,34 @@ for (const file of ['mihomo-ui.js','dashboard.js']) {
 const run = source => vm.runInContext(source, context);
 const settle = async () => {for(let i=0;i<12;i++) await new Promise(setImmediate);};
 const runtimeRequests = () => requests.filter(r => /^\/api\/mihomo\/(overview|runtime)$/.test(r.url));
+const connectionRequests = () => requests.filter(r=>r.url==='/api/mihomo/connections');
 const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates','mh-nodes','mh-provider-status','mh-connections','overview-connections'].map(id=>[id,element(id).htmlWrites]));
+const toggleConnections = (tab,open) => {connectionDetails[tab].open=open;connectionDetails[tab].dispatch('toggle');};
 
 (async () => {
   await settle(); // Let automatic anonymous boot finish without bypassing auth.
+  assert.equal(run('formatMemoryCompact(318*1024)'),'318 MiB');
+  assert.equal(run('formatMemoryCompact(1024*1024)'),'1 GiB');
+  assert.equal(run('formatSampleCoverage(3600+120)'),'1 小时 2 分钟');
   requests.length = 0;
   const beforeOverview = writes();
   run("showMihomoTab('overview')"); await settle();
   assert.deepEqual(runtimeRequests().map(r=>r.url), ['/api/mihomo/overview']);
   assert.equal(String(element('s-conns').textContent),'87','total is independent of the 30 detail rows');
-  assert.equal(element('overview-connections').innerHTML.match(/<tr>/g).length,30);
+  assert.equal(connectionRequests().length,0,'collapsed overview does not request connection details');
+  assert.equal(element('overview-connections').innerHTML.includes('host0.example'),false);
+  toggleConnections('overview',true);await settle();
+  const overviewRows=(element('overview-connections').innerHTML.match(/<tr>/g)||[]);
+  assert.equal(overviewRows.length,30,'expanded overview should render details; requests='+JSON.stringify(connectionRequests())+' html='+element('overview-connections').innerHTML);
+  assert.equal(connectionRequests().length,1,'expanding overview loads details on demand');
   assert.equal(element('mh-nodes').htmlWrites,beforeOverview['mh-nodes']);
   assert.equal(element('mh-policy-list').htmlWrites,beforeOverview['mh-policy-list']);
   assert.equal(element('mh-provider-status').htmlWrites,beforeOverview['mh-provider-status']);
   assert.equal(element('mh-connections').htmlWrites,beforeOverview['mh-connections'],'overview must not touch hidden policy connection table');
   const unchanged = element('overview-connections').htmlWrites;
   await run('loadMihomoRuntime()');
-  assert.equal(element('overview-connections').htmlWrites,unchanged,'unchanged connection data must not rebuild DOM');
-  console.log('PASS overview: lightweight endpoint, real total >30, bounded details, hidden panels and unchanged DOM untouched');
+  assert.equal(element('overview-connections').htmlWrites,unchanged,'summary polling leaves loaded detail rows untouched');
+  console.log('PASS overview: lightweight endpoint, collapsed details stay unloaded, expansion fetches on demand');
 
   requests.length = 0;
   overview.node_count = null; overview.group_count = null;
@@ -162,12 +181,23 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   assert(element('mh-policy-list').innerHTML.includes('PROXY'));
   assert.equal(element('mh-nodes').htmlWrites,beforePolicies['mh-nodes']);
   assert.equal(element('mh-provider-status').htmlWrites,beforePolicies['mh-provider-status']);
-  assert.equal(element('mh-connections').innerHTML.match(/<tr>/g).length,30,'policy connection table is populated on first visit');
+  assert.equal(connectionRequests().length,0,'collapsed policy details are not fetched on tab visit');
+  toggleConnections('policies',true);await settle();
+  assert.equal(element('mh-connections').innerHTML.match(/<tr>/g).length,30,'expanding policy details loads rows');
+  assert.equal(connectionRequests().length,1);
   assert.equal(element('overview-connections').htmlWrites,beforePolicies['overview-connections'],'policy refresh must not touch hidden overview table');
-  runtime.connections = [{...runtime.connections[0],host:'new-policy-connection.example'}];
-  await run('loadMihomoRuntime()');
+  connectionRows = [{...connectionRows[0],host:'new-policy-connection.example'}];
+  await run('loadMihomoConnections()');
   assert(element('mh-connections').innerHTML.includes('new-policy-connection.example'),'visible policy table updates when connection data changes');
   assert.equal(element('overview-connections').htmlWrites,beforePolicies['overview-connections']);
+  let releaseDetails,connectionSignal;
+  fetchHook=async(url,options)=>url==='/api/mihomo/connections'?new Promise(resolve=>{connectionSignal=options.signal;releaseDetails=resolve;}):undefined;
+  const pendingDetails=run('loadMihomoConnections()');await settle();
+  toggleConnections('policies',false);
+  assert.equal(connectionSignal.aborted,true,'collapsing details aborts the in-flight request');
+  releaseDetails(response({ok:true,runtime:{running:true,connections:[{host:'stale.example',source:'192.0.2.1',rule:'MATCH',chains:[]}]}}));
+  await pendingDetails;fetchHook=null;
+  assert.equal(element('mh-connections').innerHTML.includes('stale.example'),false,'a late response cannot repopulate collapsed details');
   const policyWrites = element('mh-policy-list').htmlWrites;
   await run('loadMihomoRuntime()');
   assert.equal(element('mh-policy-list').htmlWrites,policyWrites,'unchanged policy data must not rebuild DOM');
@@ -177,7 +207,7 @@ const writes = () => Object.fromEntries(['mh-policy-list','mh-policy-candidates'
   assert(element('mh-nodes').innerHTML.includes('HK example'));
   assert(element('mh-provider-status').innerHTML.includes('Provider'));
   assert.equal(element('mh-policy-list').htmlWrites,policyWrites);
-  console.log('PASS policy/subscription tabs: full endpoint and only visible sections rendered');
+  console.log('PASS policy/subscription tabs: connection details load only when expanded and hidden sections remain untouched');
 
   for (const tab of ['dns','settings','rules']) {
     requests.length = 0;

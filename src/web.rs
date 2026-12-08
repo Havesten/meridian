@@ -158,6 +158,7 @@ mod security_tests {
             "/api/security/settings",
             "/api/mihomo",
             "/api/mihomo/overview",
+            "/api/mihomo/connections",
             "/api/project/version",
             "/api/project/releases/latest",
             "/api/mihomo/operations?id=00000000000000000000000000000000",
@@ -547,11 +548,11 @@ struct StatusResponse {
     rss_kb: u64,
     cpu_affinity: String,
     sys_cpu_percent: Option<f64>,
+    sys_cpu_coverage_secs: u64,
+    sys_temperature_celsius: Option<f64>,
     sys_mem_total_kb: u64,
     sys_mem_used_kb: u64,
     sys_mem_percent: f64,
-    sys_mem_physical_kb: Option<u64>,
-    sys_mem_reserved_kb: Option<u64>,
     is_default_password: bool,
     mihomo: MihomoStatus,
 }
@@ -645,64 +646,7 @@ fn read_proc_status() -> (u64, String) {
     (rss, cpus)
 }
 
-fn physical_mem_kb(raw: &str) -> Option<u64> {
-    let mut total = 0u64;
-    for line in raw.lines() {
-        let Some((range, kind)) = line.trim().split_once(" : ") else {
-            continue;
-        };
-        if kind != "System RAM" {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
-        else {
-            continue;
-        };
-        if end > start {
-            total = total.saturating_add(end.saturating_sub(start).saturating_add(1));
-        }
-    }
-    (total > 0).then_some(total / 1024)
-}
-
 /// On-demand system CPU usage percentage from `/proc/stat` (only read when Web UI is open).
-fn read_system_cpu_percent(state: &AppState) -> Option<f64> {
-    let raw = std::fs::read_to_string("/proc/stat").ok()?;
-    let line = raw.lines().next()?;
-    if !line.starts_with("cpu ") {
-        return None;
-    }
-    let vals: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|v| v.parse::<u64>().ok())
-        .collect();
-    if vals.len() < 4 {
-        return None;
-    }
-    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
-    let total: u64 = vals.iter().copied().sum();
-
-    let mut prev = state.prev_cpu_stat.lock().unwrap();
-    let res = if let Some((prev_total, prev_idle)) = *prev {
-        let dt = total.saturating_sub(prev_total);
-        let di = idle.saturating_sub(prev_idle);
-        if dt > 0 {
-            let pct = ((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0;
-            Some((pct * 10.0).round() / 10.0)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    *prev = Some((total, idle));
-    res
-}
-
 /// On-demand system memory usage from `/proc/meminfo` (only read when Web UI is open).
 fn read_system_mem() -> (u64, u64, f64) {
     let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
@@ -1883,22 +1827,19 @@ async fn handle_http(
         }
         ("GET", "/api/status") => {
             let (rss_kb, cpu_affinity) = read_proc_status();
-            let sys_cpu_percent = read_system_cpu_percent(&state);
+            let sys_cpu_percent = state.system_metrics.cpu_average_24h();
+            let sys_temperature_celsius = crate::system_metrics::cpu_temperature_celsius();
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
-            let sys_mem_physical_kb = std::fs::read_to_string("/proc/iomem")
-                .ok()
-                .and_then(|raw| physical_mem_kb(&raw));
             let resp = StatusResponse {
                 uptime_secs: state.started_at.elapsed().as_secs(),
                 rss_kb,
                 cpu_affinity,
                 sys_cpu_percent,
+                sys_cpu_coverage_secs: state.system_metrics.cpu_coverage_seconds_24h(),
+                sys_temperature_celsius,
                 sys_mem_total_kb,
                 sys_mem_used_kb,
                 sys_mem_percent,
-                sys_mem_physical_kb,
-                sys_mem_reserved_kb: sys_mem_physical_kb
-                    .and_then(|total| total.checked_sub(sys_mem_total_kb)),
                 is_default_password: state.is_default_password(),
                 mihomo: mihomo.status().await,
             };
@@ -1930,6 +1871,14 @@ async fn handle_http(
                     .await
                 }
             }
+        }
+        ("GET", "/api/mihomo/connections") => {
+            let result = mihomo.runtime_connections().await;
+            let (status,response)=match result {
+                Ok(connections)=>("200 OK",serde_json::json!({"ok":true,"runtime":connections})),
+                Err(error)=>("503 Service Unavailable",serde_json::json!({"ok":false,"error":error})),
+            };
+            write_response(&mut stream,status,"application/json",response.to_string().as_bytes()).await
         }
         ("GET", "/api/mihomo/runtime" | "/api/mihomo/overview") => {
             let result = if path.ends_with("/overview") {

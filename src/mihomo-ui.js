@@ -1,5 +1,9 @@
 let mhRuntime = {nodes:[], providers:[], groups:[], connections:[]};
 let mhRuntimeLoading = false;
+let mhConnectionsLoading = false;
+let mhConnectionsSequence = 0;
+let mhConnectionsController = null;
+let mhConnectionsTarget = null;
 let mhSelectedGroup = 'PROXY';
 let mhPolicyBase = [];
 let mhLastStatus = null;
@@ -12,6 +16,7 @@ const mhLabels = {Selector:'手动选择', URLTest:'自动测速', Fallback:'故
 function showMihomoTab(name) {
   const descriptions = {overview:['概览','设备与网络运行状态。'],policies:['分流策略','管理策略组与代理出口。'],subscriptions:['订阅节点','管理订阅及节点状态。'],dns:['DNS','配置解析模式与上游服务。'],rules:['规则','管理分流配置与规则源。'],blocking:['拦截列表','管理域名拦截与 DNS 归零规则。'],traffic:['流量统计','查看用量与上传、下载占比。'],settings:['运行设置','配置服务、端口与定时任务。'],access:['访问控制','管理远程入口与登录保护。'],terminal:['SSH 终端','管理设备终端会话。'],ads:['广告拦截','管理广告域名策略。'],about:['关于','版本信息与软件更新。']};
   if (!descriptions[name]) return;
+  if(name!==mhCurrentTab)cancelMihomoConnections();
   mhCurrentTab = name;
   const terminalPane = document.querySelector('[data-mh-pane="terminal"]');
   const leavingTerminal = terminalPane && !terminalPane.hidden && name !== 'terminal';
@@ -32,7 +37,33 @@ function showMihomoTab(name) {
   if(name==='settings'&&typeof loadComponents==='function')loadComponents(true);
   renderActiveMihomoRuntime();
   loadMihomoRuntime();
+  if(document.querySelector('[data-mh-pane='+name+'] details[data-connections]')?.open)loadMihomoConnections();
 }
+
+function cancelMihomoConnections() {
+  mhConnectionsSequence++;
+  mhConnectionsLoading=false;
+  mhConnectionsTarget=null;
+  mhRuntime={...mhRuntime,connections:[]};
+  const controller=mhConnectionsController;
+  mhConnectionsController=null;
+  controller?.abort();
+}
+
+document.querySelectorAll('[data-connections]').forEach(target=>target.addEventListener('toggle',()=>{
+  if(target.open){
+    const pane=target.closest('[data-mh-pane]');
+    if(pane&&!pane.hidden&&pane.dataset.mhPane===mhCurrentTab)loadMihomoConnections();
+  }else if(target===mhConnectionsTarget){
+    cancelMihomoConnections();
+    const body=target.querySelector('tbody');
+    if(body)body.innerHTML='<tr><td colspan="3" class="muted">展开后读取连接状态</td></tr>';
+  }
+}));
+window.addEventListener('pagehide',cancelMihomoConnections);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&document.querySelector('[data-mh-pane='+mhCurrentTab+'] details[data-connections]')?.open)loadMihomoConnections();
+});
 
 let adRulesBusy=false;
 let adRulesState=null;
@@ -258,7 +289,12 @@ async function loadMihomoRuntime(showError=false, forceFull=false) {
 function acceptMihomoRuntime(runtime, overview=false) {
   if (overview || runtime.topology_unchanged) {
     mhRuntime = {...mhRuntime, ...runtime};
-    if (!runtime.running) mhRuntime = {...mhRuntime,nodes:[],providers:[],groups:[]};
+    if (!runtime.running) {
+      mhRuntime = {...mhRuntime,nodes:[],providers:[],groups:[],connections:[]};
+      document.querySelectorAll('[data-connections] tbody').forEach(body=>{
+        body.innerHTML='<tr><td colspan="3" class="muted">核心已停止</td></tr>';
+      });
+    }
   } else mhRuntime = runtime;
   const nodes = !runtime.running ? 0 : overview||runtime.topology_unchanged ? runtime.node_count : runtime.nodes.length;
   const groups = !runtime.running ? 0 : overview||runtime.topology_unchanged ? runtime.group_count : runtime.groups.length;
@@ -292,12 +328,29 @@ function renderActiveMihomoRuntime() {
   ).join('');
     });
   }
-  if(mhCurrentTab==='overview'||mhCurrentTab==='policies')renderRuntimeSection('connections-'+mhCurrentTab,mhRuntime.connections,()=>{
-    const html = (mhRuntime.connections || []).map(c =>
-    '<tr><td>' + esc(c.host || c.destination) + '<div class="muted mh-caption">' + esc(c.source) + '</div></td><td>' + esc(c.rule + (c.rule_payload ? ' · ' + c.rule_payload : '')) + '</td><td>' + esc(c.chains.join(' ← ')) + '</td></tr>'
-  ).join('') || '<tr><td colspan="3" class="muted">暂无活动连接</td></tr>';
-    document.getElementById(mhCurrentTab==='overview'?'overview-connections':'mh-connections').innerHTML = html;
-  });
+}
+
+async function loadMihomoConnections(showError=false){
+  const tab=mhCurrentTab;
+  const target=tab==='overview'?document.querySelector('[data-mh-pane=overview] details[data-connections]'):tab==='policies'?document.querySelector('[data-mh-pane=policies] details.mh-details[data-connections]'):null;
+  if(!target?.open||mhConnectionsLoading||document.hidden)return;
+  const sequence=++mhConnectionsSequence;
+  const controller=new AbortController();
+  mhConnectionsController=controller;
+  mhConnectionsTarget=target;
+  mhConnectionsLoading=true;
+  const body=target.querySelector('tbody');
+  if(body)body.innerHTML='<tr><td colspan="3" class="muted">正在读取活动连接…</td></tr>';
+  try{
+    const response=await apiFetch('/api/mihomo/connections',{signal:controller.signal});const data=await response.json();
+    if(!response.ok||!data.ok)throw new Error(data.error||'连接状态加载失败');
+    if(sequence!==mhConnectionsSequence||tab!==mhCurrentTab||!target.open||!target.closest('[data-mh-pane]')||target.closest('[data-mh-pane]').hidden)return;
+    mhRuntime={...mhRuntime,connections:data.runtime.connections||[]};
+    const html=mhRuntime.connections.map(c=>'<tr><td>'+esc(c.host||c.destination)+'<div class="muted mh-caption">'+esc(c.source)+'</div></td><td>'+esc(c.rule+(c.rule_payload?' · '+c.rule_payload:''))+'</td><td>'+esc((c.chains||[]).join(' ← '))+'</td></tr>').join('')||'<tr><td colspan="3" class="muted">暂无活动连接</td></tr>';
+    if(body)body.innerHTML=html;
+  }catch(error){
+    if(error.name!=='AbortError'&&sequence===mhConnectionsSequence&&body){body.innerHTML='<tr><td colspan="3" class="muted">'+esc(error.message||'连接状态加载失败')+'</td></tr>';if(showError)toast(error.message);}
+  }finally{if(sequence===mhConnectionsSequence){mhConnectionsLoading=false;mhConnectionsController=null;mhConnectionsTarget=null;}}
 }
 
 function renderMihomoPolicies() {

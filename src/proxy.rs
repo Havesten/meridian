@@ -139,6 +139,7 @@ pub struct AppState {
     pub dns_port: u16,
     pub tcp_port: u16,
     pub state_path: Option<String>,
+    pub system_metrics: Arc<crate::system_metrics::SystemMetrics>,
     pub nodes: RwLock<Vec<ProxyNode>>,
     pub outbound_groups: RwLock<Vec<OutboundGroup>>,
     pub active_node_tag: RwLock<String>,
@@ -177,12 +178,16 @@ impl AppState {
             .into_iter()
             .map(normalize_outbound_group)
             .collect();
+        let metrics_path = state_path.as_deref().map(|path| {
+            crate::storage::application_db_path(std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new(".")))
+        });
         Self {
             started_at: Instant::now(),
             lan_if,
             dns_port,
             tcp_port,
             state_path,
+            system_metrics: Arc::new(crate::system_metrics::SystemMetrics::new(metrics_path)),
             nodes: RwLock::new(nodes),
             outbound_groups: RwLock::new(norm_groups),
             active_node_tag: RwLock::new(active_tag),
