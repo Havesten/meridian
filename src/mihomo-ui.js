@@ -314,6 +314,12 @@ function setMihomoGroup(name) {
   renderMihomoPolicies();
 }
 
+function mihomoNodeDelay(node, failed='未通过测试') {
+  if (node.alive === false) return failed;
+  return typeof node.delay_ms === 'number' && Number.isFinite(node.delay_ms) && node.delay_ms >= 0
+    ? node.delay_ms + ' ms' : '未测速';
+}
+
 function renderMihomoCandidates() {
   const group = mhRuntime.groups.find(g => g.name === mhSelectedGroup);
   const empty = group?.members.length === 1 && group.members[0] === 'REJECT';
@@ -329,7 +335,7 @@ function renderMihomoCandidates() {
   document.getElementById('mh-policy-candidates').innerHTML = members.slice(0,200).map(name => {
     const node = nodes.get(name);
     const unavailable=typeof componentNodeUnavailableReason==='function'?componentNodeUnavailableReason(node||name):'';
-    const info = unavailable || (node ? node.node_type + ' · ' + (node.delay_ms ? node.delay_ms + ' ms' : node.alive === false ? '未通过测试' : '未测速')
+    const info = unavailable || (node ? node.node_type + ' · ' + mihomoNodeDelay(node)
       : name === 'DIRECT' ? '直连' : name.startsWith('REJECT') ? '拒绝连接' : '策略组');
     return '<button class="mh-candidate ' + (name === group.selected ? 'on' : '') + '" data-name="' + esc(name) + '" ' +
       (group.group_type !== 'Selector' || mhBusy || unavailable ? 'disabled' : '') + ' data-command="selectMihomoNode(this.dataset.name)"><strong>' +
@@ -358,7 +364,7 @@ function renderMihomoNodes() {
     const unavailable=typeof componentNodeUnavailableReason==='function'?componentNodeUnavailableReason(n):'';
     return (
     '<tr><td>' + esc(n.name) + '</td><td>' + esc(n.node_type) + '</td><td>' + esc(n.provider) + '</td><td>' +
-    (unavailable || (n.delay_ms ? n.delay_ms + ' ms' : n.alive === false ? '未通过' : '未测速')) + '</td><td><button class="sec sm" data-name="' +
+    esc(unavailable || mihomoNodeDelay(n,'未通过')) + '</td><td><button class="sec sm" data-name="' +
     esc(n.name) + '" '+(unavailable?'disabled ':'')+'data-command="testMihomoNode(this)">测试</button></td></tr>');}
   ).join('') || '<tr><td colspan="5" class="muted">暂无匹配节点。保存订阅后选择“立即更新”。</td></tr>';
   if (nodes.length > 300) document.getElementById('mh-nodes').innerHTML += '<tr><td colspan="5">共 ' + nodes.length + ' 项，显示前 300 项，可搜索其他节点。</td></tr>';

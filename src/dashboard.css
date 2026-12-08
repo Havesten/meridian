@@ -65,11 +65,27 @@ button:active:not(:disabled){transform:translateY(1px) scale(.985)}
 .source-state{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:16px 0;border-bottom:1px solid var(--border)}.source-state>div{min-width:0;overflow-wrap:anywhere}.source-state strong,.rule-match strong{font-size:12px;font-weight:500}.source-state p{margin:4px 0}.source-state button{flex-shrink:0}.source-state:last-child{border-bottom:0}.inspect-form{display:flex;align-items:flex-end;gap:12px;margin:20px 0 12px}.inspect-form .mh-field{flex:1}.rule-match{border-bottom:1px solid var(--border);padding:12px 0;overflow-wrap:anywhere}.rule-match:last-child{border:0}.diagnostics-report{display:block;width:100%;resize:vertical;margin:14px 0;min-height:180px;font-size:11px;line-height:1.7}.update-candidate:empty{display:none}.update-candidate{margin-top:20px}input[type=file]{width:100%;max-width:100%;font-size:12px;color:var(--muted)}input[type=file]::file-selector-button{border:1px solid var(--border);border-radius:6px;padding:7px 10px;background:var(--card2);color:var(--text);margin-right:10px}#package-update-sha256{font-family:var(--font-mono,monospace);font-size:12px}#settings-save-state:empty{display:none}
 @media(max-width:760px){.inspect-form{flex-wrap:wrap}.inspect-form .mh-field{flex-basis:100%}.source-state{gap:10px}.source-state button{font-size:10px;padding:6px 8px}.update-candidate>div{display:block}.update-candidate dd{text-align:left;margin-top:5px}.diagnostics-report{font-size:12px}#package-update-sha256{font-size:16px}}
 
+/* Keep strategy navigation readable inside narrow content areas. */
+[data-mh-pane=policies]{container-type:inline-size}
+.mh-policy-layout,.mh-policy-list,.mh-policy-detail,.mh-candidates{min-width:0}
+.mh-policy-button{flex-shrink:0}
+.mh-policy-button strong,.mh-policy-button span,.mh-candidate strong,.mh-candidate span{min-width:0;max-width:100%;overflow-wrap:anywhere}
+.mh-candidates{align-items:start;align-content:start}
+.mh-node-table table{min-width:620px}
+.mh-node-table th:first-child,.mh-node-table td:first-child{min-width:180px}
+.mh-node-table th:nth-child(2),.mh-node-table td:nth-child(2){min-width:95px}
+.mh-node-table th:nth-child(3),.mh-node-table td:nth-child(3){min-width:120px}
+.mh-node-table th:nth-child(4),.mh-node-table td:nth-child(4){min-width:90px}
+.mh-node-table th:last-child,.mh-node-table td:last-child{min-width:76px}
+@container (max-width:620px){.mh-policy-layout{grid-template-columns:minmax(0,1fr);gap:18px}.mh-policy-list{flex-direction:row;max-height:none;padding-right:0;padding-bottom:7px}.mh-policy-button{flex:0 0 180px;min-width:0;max-width:190px}.mh-candidates{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){.mh-policy-button{flex:0 0 180px;min-width:0}}
+
 /* Independent core components share the existing settings hierarchy. */
 .components-panel{margin-bottom:32px;padding-bottom:28px;border-bottom:1px solid var(--border)}
 .components-panel>.card-hd{align-items:flex-start;gap:14px}.components-panel>.card-hd h3{margin:0}.components-panel>.card-hd p{margin:5px 0 0}
-.component-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:20px 0}
+.component-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:16px;margin:20px 0}
 .component-card{min-width:0;padding:20px;border:1px solid var(--border);border-radius:10px;background:var(--card2)}
+.component-download-status{margin-top:16px;font-variant-numeric:tabular-nums}.component-download-status progress{display:block;width:100%;height:7px;accent-color:var(--accent)}.component-download-status p{margin:8px 0 0;overflow-wrap:anywhere}
 .component-card .card-hd{gap:8px;margin-bottom:10px;flex-wrap:wrap}.component-card h4{font-size:13px;font-weight:600;margin:0}.component-card>p{margin:8px 0}
 .component-card .badge{font-size:10px;white-space:nowrap}.component-metadata{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:19px 0;font-size:11px}.component-metadata div{min-width:0}.component-metadata dt{color:var(--muted);margin-bottom:3px}.component-metadata dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .component-switches{border-top:1px solid var(--border);padding-top:10px}.component-switches>div{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:35px;font-size:12px}.component-switches .switch{flex-shrink:0}

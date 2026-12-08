@@ -1,6 +1,6 @@
 //! Independently managed, verified components. No user directory is ever cleared.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -9,10 +9,110 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 mod maintenance;
 
 pub(super) const DOWNLOAD_BASE: &str = "https://oss-v1-sq1.fuukir.cn/DL/Meridian";
+// Manager-only releases continue to use this immutable, verified component
+// catalog and its installed paths until component binaries themselves change.
+pub(super) const COMPONENT_VERSION: &str = "1.2";
 const OWNER: &str = "Meridian components v1\n";
 const MAX_ARTIFACT: u64 = 160 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * 1024;
 const IDS: [&str; 3] = ["base", "quic", "tun"];
+const DOWNLOAD_SPEED_WINDOW: Duration = Duration::from_secs(2);
+const DOWNLOAD_SPEED_SAMPLE: Duration = Duration::from_millis(100);
+
+#[derive(Serialize)]
+struct DownloadView {
+    phase: &'static str, received_bytes: u64, total_bytes: u64,
+    bytes_per_second: u64, error: String,
+}
+struct DownloadProgress {
+    phase: &'static str, received_bytes: u64, total_bytes: u64, error: String,
+    samples: VecDeque<(Instant, u64)>, last_received: Instant,
+}
+impl DownloadProgress {
+    fn new(total_bytes: u64, now: Instant) -> Self {
+        Self { phase: "downloading", received_bytes: 0, total_bytes, error: String::new(),
+            samples: VecDeque::from([(now, 0)]), last_received: now }
+    }
+    fn received(&mut self, received_bytes: u64, now: Instant) {
+        self.received_bytes = received_bytes; self.last_received = now;
+        // Keep at most one sample before the rolling window. Sampling rather
+        // than retaining every network chunk bounds memory even on fast links.
+        while self.samples.len() > 1 && now.duration_since(self.samples[1].0) >= DOWNLOAD_SPEED_WINDOW {
+            self.samples.pop_front();
+        }
+        if now.duration_since(self.samples.back().unwrap().0) >= DOWNLOAD_SPEED_SAMPLE {
+            self.samples.push_back((now, received_bytes));
+        }
+    }
+    fn view(&self, now: Instant) -> DownloadView {
+        let bytes_per_second = if self.phase == "downloading"
+            && now.duration_since(self.last_received) < DOWNLOAD_SPEED_WINDOW {
+            let (time, bytes) = self.samples.front().unwrap();
+            (self.received_bytes.saturating_sub(*bytes) as f64
+                / now.duration_since(*time).as_secs_f64().max(0.1)) as u64
+        } else { 0 };
+        DownloadView { phase: self.phase, received_bytes: self.received_bytes, total_bytes: self.total_bytes,
+            bytes_per_second, error: self.error.clone() }
+    }
+}
+struct DownloadAttempt<'a> { components: &'a Components, id: &'a str, finished: bool }
+impl<'a> DownloadAttempt<'a> {
+    fn new(components: &'a Components, id: &'a str, total_bytes: u64) -> Self {
+        components.downloads.write().unwrap().insert(id.into(), DownloadProgress::new(total_bytes, Instant::now()));
+        Self { components, id, finished: false }
+    }
+    fn received(&self, received_bytes: u64) {
+        if let Some(progress) = self.components.downloads.write().unwrap().get_mut(self.id) {
+            progress.received(received_bytes, Instant::now());
+        }
+    }
+    fn phase(&self, phase: &'static str) {
+        if let Some(progress) = self.components.downloads.write().unwrap().get_mut(self.id) { progress.phase = phase; }
+    }
+    fn finish(mut self, result: &Result<(), String>) {
+        if let Some(progress) = self.components.downloads.write().unwrap().get_mut(self.id) {
+            progress.phase = if result.is_ok() { "completed" } else { "failed" };
+            progress.error = result.as_ref().err().cloned().unwrap_or_default();
+        }
+        self.finished = true;
+    }
+}
+impl Drop for DownloadAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut downloads) = self.components.downloads.write() {
+                if let Some(progress) = downloads.get_mut(self.id) {
+                    progress.phase = "failed"; progress.error = "组件安装已中断，请重新获取组件状态".into();
+                }
+            }
+        }
+    }
+}
+struct DownloadTemp(PathBuf);
+impl Drop for DownloadTemp { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+
+async fn receive_component(
+    mut response: reqwest::Response, file: &mut File, item: &Artifact, progress: &DownloadAttempt<'_>,
+    mut recheck: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    if response.content_length().is_some_and(|n| n != item.size_bytes) {
+        return Err("下载文件大小与组件目录不符".into());
+    }
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut received = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| "组件下载中断，现有安装保持不变")? {
+        let next = received.saturating_add(chunk.len() as u64);
+        if next > item.size_bytes { return Err("组件下载超过声明大小".into()); }
+        recheck()?;
+        file.write_all(&chunk).map_err(|_| "组件写入失败，请检查存储空间")?;
+        digest.update(&chunk); received = next; progress.received(received);
+    }
+    progress.phase("verifying");
+    if received != item.size_bytes || crate::web_security::hex(digest.finish().as_ref()) != item.sha256 {
+        return Err("组件完整性校验失败，未启用下载文件".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Deserialize)]
 struct Catalog { schema_version: u32, version: String, artifacts: Vec<Artifact> }
@@ -24,7 +124,7 @@ struct Artifact {
 fn catalog() -> Result<Catalog, String> {
     let c: Catalog = serde_json::from_str(include_str!("component_catalog.json"))
         .map_err(|_| "组件目录无效")?;
-    if c.schema_version != 1 || c.version != crate::project::version() {
+    if c.schema_version != 1 || c.version != COMPONENT_VERSION {
         return Err("组件目录版本不匹配".into());
     }
     Ok(c)
@@ -44,7 +144,7 @@ fn artifact(id: &str) -> Result<Artifact, String> {
     Ok(a)
 }
 fn component_download_urls(item: &Artifact) -> (String, String) {
-    let version = crate::project::version();
+    let version = COMPONENT_VERSION;
     (format!("{DOWNLOAD_BASE}/components/{version}/{}", item.file),
      format!("{}/releases/download/v{version}/{}", crate::project::REPOSITORY_URL, item.file))
 }
@@ -234,6 +334,7 @@ impl ComponentSettings {
 pub(super) struct Components {
     settings: RwLock<ComponentSettings>, children: AsyncMutex<BTreeMap<String, Child>>,
     errors: RwLock<BTreeMap<String, String>>, bridge_port: Mutex<Option<u16>>,
+    downloads: RwLock<BTreeMap<String, DownloadProgress>>,
     tun_ownership: Mutex<Option<TunOwnership>>,
     load_error: bool,
 }
@@ -249,19 +350,28 @@ impl Components {
         };
         let error=error.or(tun_error);
         let load_error=error.is_some();
-        Self { settings:RwLock::new(settings), children:AsyncMutex::new(BTreeMap::new()),load_error,
+        Self { settings:RwLock::new(settings), children:AsyncMutex::new(BTreeMap::new()),load_error, downloads:RwLock::new(BTreeMap::new()),
             errors:RwLock::new(error.into_iter().map(|e| ("base".into(),e)).collect()), bridge_port:Mutex::new(None),tun_ownership:Mutex::new(tun_ownership) }
     }
 }
-fn installed_guard(installed: &Installed) -> Result<DirectoryGuard, String> {
-    let guard = DirectoryGuard::open(&installed.directory, false)?;
+fn component_binary_path(directory: &Path, item: &Artifact) -> PathBuf {
+    directory.join("meridian-components").join(&item.id)
+        .join(format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16])).join(&item.file)
+}
+fn installed_record_path(installed: &Installed) -> Result<PathBuf, String> {
     let item=IDS.iter().filter_map(|id| artifact(id).ok()).find(|a|Path::new(&installed.binary_path).file_name()==Some(std::ffi::OsStr::new(&a.file)))
         .ok_or("组件文件不属于当前发布目录")?;
-    let expected=guard.path.join("meridian-components").join(&item.id)
-        .join(format!("{}-{}",crate::project::version(),&item.sha256[..16])).join(&item.file);
+    let expected = component_binary_path(Path::new(&installed.directory), &item);
     if Path::new(&installed.binary_path)!=expected || installed.sha256!=item.sha256 || installed.size_bytes!=item.size_bytes
-        || installed.core_version!=item.core_version || installed.version!=crate::project::version()
-        || fs::canonicalize(&installed.binary_path).ok().as_ref()!=Some(&expected) {return Err("组件安装记录或路径校验失败，请重新下载".into());}
+        || installed.core_version!=item.core_version || installed.version!=COMPONENT_VERSION {
+        return Err("组件安装记录或路径校验失败，请重新下载".into());
+    }
+    Ok(expected)
+}
+fn installed_guard(installed: &Installed) -> Result<DirectoryGuard, String> {
+    let guard = DirectoryGuard::open(&installed.directory, false)?;
+    let expected = installed_record_path(installed)?;
+    if fs::canonicalize(&installed.binary_path).ok().as_ref()!=Some(&expected) {return Err("组件安装记录或路径校验失败，请重新下载".into());}
     if guard.mount != installed.mount { return Err("原组件存储未挂载，请连接原存储后重试".into()); }
     let binary = fs::symlink_metadata(&installed.binary_path).map_err(|_| "组件文件不存在，请重新下载")?;
     if !binary.is_file() || binary.file_type().is_symlink() || binary.len() != installed.size_bytes {
@@ -329,6 +439,13 @@ impl MihomoManager {
     }
     async fn install_component(&self, id: &str, directory: &str, proxy: bool, cache_only: bool) -> Result<(), String> {
         let item = artifact(id)?;
+        let progress = DownloadAttempt::new(&self.components, id, item.size_bytes);
+        let result = self.install_component_inner(id, directory, proxy, cache_only, item, &progress).await;
+        progress.finish(&result);
+        result
+    }
+    async fn install_component_inner(&self, id: &str, directory: &str, proxy: bool, cache_only: bool,
+        item: Artifact, progress: &DownloadAttempt<'_>) -> Result<(), String> {
         let mut config = self.components.settings.read().unwrap().clone();
         if config.get(id).enabled { return Err("请先停止此组件，再安装或更换目录".into()); }
         let guard = DirectoryGuard::open(directory, true)?;
@@ -336,10 +453,10 @@ impl MihomoManager {
         if guard.free < required { return Err(format!("存储空间不足，至少需要 {} MiB 可用空间", required.div_ceil(1024 * 1024))); }
         let root = component_root(&guard)?;
         let group = owned_dir(&root, id)?;
-        let version_name = format!("{}-{}",crate::project::version(), &item.sha256[..16]);
+        let version_name = format!("{}-{}",COMPONENT_VERSION, &item.sha256[..16]);
         let version = owned_dir(&group, &version_name)?;
         let destination = version.join(&item.file);
-        let real_binary = guard.path.join("meridian-components").join(id).join(&version_name).join(&item.file);
+        let real_binary = component_binary_path(&guard.path, &item);
         let temp = version.join(format!(".download-{}.part",random_hex()?));
         let already = fs::symlink_metadata(&destination).ok().is_some_and(|m|m.is_file() && !m.file_type().is_symlink() && m.len()==item.size_bytes)
             && file_digest(&destination).ok().as_deref()==Some(item.sha256.as_str());
@@ -350,22 +467,13 @@ impl MihomoManager {
             let client = profile.component_client().map_err(str::to_string)?;
             let release_client = profile.client(true).map_err(str::to_string)?;
             let (url, release_url) = component_download_urls(&item);
-            let mut response = fetch_component_response(&client, &url, &release_client, &release_url).await?;
+            let response = fetch_component_response(&client, &url, &release_client, &release_url).await?;
             if response.content_length().is_some_and(|n|n!=item.size_bytes) { return Err("下载文件大小与组件目录不符".into()); }
             let result = async {
                 let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
                     .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&temp).map_err(|_|"无法创建组件临时文件")?;
-                let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-                let mut received=0u64;
-                while let Some(chunk) = response.chunk().await.map_err(|_|"组件下载中断，现有安装保持不变")? {
-                    received=received.saturating_add(chunk.len() as u64);
-                    if received>item.size_bytes { return Err("组件下载超过声明大小".to_string()); }
-                    guard.recheck()?;
-                    file.write_all(&chunk).map_err(|_|"组件写入失败，请检查存储空间")?; digest.update(&chunk);
-                }
-                if received!=item.size_bytes || crate::web_security::hex(digest.finish().as_ref())!=item.sha256 {
-                    return Err("组件完整性校验失败，未启用下载文件".into());
-                }
+                let _temporary = DownloadTemp(temp.clone());
+                receive_component(response, &mut file, &item, progress, || guard.recheck()).await?;
                 file.sync_all().map_err(|_|"无法保存组件文件")?; drop(file);
                 validate_elf(&temp,arch())?;
                 fs::set_permissions(&temp,fs::Permissions::from_mode(0o755)).map_err(|_|"存储不支持组件执行权限")?;
@@ -376,18 +484,19 @@ impl MihomoManager {
                 if !info.status.success() || info.stdout.len()>8192 { return Err("组件身份校验失败".into()); }
                 let info:Value=serde_json::from_slice(&info.stdout).map_err(|_|"组件身份信息无效")?;
                 if info["id"]!=id || info["version"]!=item.core_version { return Err("组件类型或版本不匹配".into()); }
+                progress.phase("installing");
                 guard.recheck()?;
                 fs::rename(&temp,&destination).map_err(|_|"无法提交组件文件")?;
                 File::open(&version).and_then(|f|f.sync_all()).map_err(|_|"无法同步组件目录")?;
                 Ok::<(),String>(())
             }.await;
-            let _=fs::remove_file(&temp);
             result?;
         }
+        progress.phase("installing");
         guard.recheck()?;
         config.get_mut(id).installed=Some(Installed { directory:guard.path.to_string_lossy().into_owned(),
             binary_path:real_binary.to_string_lossy().into_owned(),size_bytes:item.size_bytes,sha256:item.sha256,
-            version:crate::project::version().into(),core_version:item.core_version,mount:guard.mount });
+            version:COMPONENT_VERSION.into(),core_version:item.core_version,mount:guard.mount });
         self.save_components(&config).await?;
         self.components.errors.write().unwrap().remove(id);
         Ok(())
@@ -547,6 +656,7 @@ impl MihomoManager {
             };
             let item = artifact(id).ok(); let (name,description) = component_info_name(id);
             let errors = self.components.errors.read().unwrap();
+            let download = self.components.downloads.read().unwrap().get(id).map(|progress| progress.view(Instant::now()));
             components.push(json!({"id":id,"name":name,"description":description,
                 "installed":installed,"enabled":cfg.enabled,"auto_start":cfg.auto_start,"running":running,"pid":pid,
                 "size_bytes":item.as_ref().map(|a| a.size_bytes),"installed_size_bytes":cfg.installed.as_ref().map(|i|i.size_bytes),
@@ -554,7 +664,7 @@ impl MihomoManager {
                 "version":cfg.installed.as_ref().map(|i|i.version.as_str()).unwrap_or(""),
                 "directory":cfg.installed.as_ref().map(|i|i.directory.as_str()).unwrap_or(""),
                 "last_error":install_error.or_else(||errors.get(id).cloned()).unwrap_or_default(),
-                "download_available":item.is_some(),"capabilities":item.map(|a|a.capabilities).unwrap_or_default()}));
+                "download_available":item.is_some(),"download":download,"capabilities":item.map(|a|a.capabilities).unwrap_or_default()}));
         }
         drop(children);
         json!({"ok":true,"managed":config.managed,"download_base":DOWNLOAD_BASE,"version":crate::project::version(),

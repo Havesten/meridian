@@ -1,8 +1,10 @@
-# Meridian 1.2
+# Meridian 1.2.1
 
 Meridian 是面向 Linux AArch64 路由器的网络管理工具，提供代理服务、分流策略、流量统计与访问控制。
 
 采用 Rust 构建，以静态 musl 程序发布，通过本机控制接口管理独立部署的 Mihomo 核心。
+
+管理程序版本为 1.2.1，组件版本仍为 1.2。更新管理程序保留已安装组件及其启停、自启配置。
 
 项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)。
 

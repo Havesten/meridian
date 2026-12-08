@@ -125,8 +125,7 @@ fn require_stopped(executables:&[PathBuf]) -> Result<(),String> {
 }
 
 fn cache_path(directory:&Path,item:&Artifact) -> PathBuf {
-    directory.join("meridian-components").join(&item.id)
-        .join(format!("{}-{}",crate::project::version(),&item.sha256[..16])).join(&item.file)
+    component_binary_path(directory,item)
 }
 
 fn verify_cache_file(path:&Path,item:&Artifact,uid:u32) -> Result<(),String> {
@@ -282,6 +281,15 @@ mod tests {
     #[test]
     fn ordinary_launch_does_not_enter_maintenance() {
         assert!(MihomoManager::maybe_component_maintenance(&["meridian".into(),"--version".into()]).is_none());
+    }
+    #[test]
+    fn manager_update_uses_the_existing_component_cache_version() {
+        for id in IDS {
+            let item=artifact(id).unwrap();
+            let directory=Path::new("/mnt/component-fixture");
+            assert_eq!(cache_path(directory,&item),directory.join("meridian-components").join(id)
+                .join(format!("1.2-{}",&item.sha256[..16])).join(&item.file));
+        }
     }
     #[test]
     fn service_detection_matches_exact_script_argument_pairs() {

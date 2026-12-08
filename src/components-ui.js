@@ -13,6 +13,11 @@ let componentConfirmation = '';
 let componentTunDirty = false;
 let componentTunBaseline = null;
 let componentCapabilityKey = '';
+let componentInstalling = '';
+let componentProgressTimer = null;
+let componentProgressReading = false;
+let componentProgressGeneration = 0;
+let componentProgressReadFailed = false;
 const componentDirectoryDrafts = new Map();
 const componentDefinitions = {
   base:{name:'基础代理组',description:'常用代理协议、DNS 与分流。',restriction:'组件模式下，节点代理、分流与 LAN 接管依赖基础代理组。'},
@@ -29,12 +34,46 @@ function componentBytes(value){
   return (bytes/1073741824).toFixed(1)+' GiB';
 }
 function componentById(id){return componentState?.components?.find(item=>item.id===id)||null;}
+function componentDownloadActive(download){return !!download&&['downloading','verifying','installing'].includes(download.phase);}
+function componentHasActiveDownload(){return componentState?.components?.some(item=>componentDownloadActive(item.download))===true;}
+function renderComponentDownload(id){
+  const download=componentById(id)?.download,box=element('component-'+id+'-download-status'),bar=element('component-'+id+'-progress'),text=element('component-'+id+'-progress-text');
+  if(!box||!bar||!text)return;box.hidden=!download;if(!download)return;
+  const received=Math.max(0,Number(download.received_bytes)||0),total=Math.max(0,Number(download.total_bytes)||0),done=download.phase==='completed';
+  const percent=done?100:total>0?Math.min(100,received/total*100):0;
+  bar.max=100;if(total>0||done)bar.value=percent;else bar.removeAttribute('value');
+  const transferred=componentBytes(received)+(total>0?' / '+componentBytes(total):'');
+  const speed=componentBytes(Math.max(0,Number(download.bytes_per_second)||0))+'/s';
+  const labels={verifying:'下载完成，正在校验…',installing:'校验通过，正在安装…',completed:'安装完成',failed:download.error||'下载或安装失败，请重试。'};
+  text.textContent=download.phase==='downloading'?(received===0?'正在连接… · ':'')+percent.toFixed(1)+'% · '+transferred+' · '+speed:labels[download.phase]||'正在准备…';
+  if(componentProgressReadFailed&&componentDownloadActive(download))text.textContent+=' · 连接中断，等待更新';
+  box.classList.toggle('error-text',download.phase==='failed');box.setAttribute('aria-busy',String(componentDownloadActive(download)));
+}
+function scheduleComponentProgress(){
+  if(componentProgressTimer!==null)return;
+  if(document.hidden||!(componentInstalling||componentHasActiveDownload()||componentPending()))return;
+  componentProgressTimer=setTimeout(pollComponentProgress,800);
+}
+async function pollComponentProgress(){
+  componentProgressTimer=null;if(document.hidden)return;if(componentProgressReading){scheduleComponentProgress();return;}
+  componentProgressReading=true;const generation=componentProgressGeneration;
+  try{
+    const response=await apiFetch('/api/components'),data=await response.json();
+    if(!response.ok||data.ok===false||!Array.isArray(data.components))throw new Error('无法获取下载进度');
+    if(generation!==componentProgressGeneration)return;
+    componentProgressReadFailed=false;
+    const finished=componentHasActiveDownload()&&!data.components.some(item=>componentDownloadActive(item.download));
+    if(finished&&!componentBusy){acceptComponentState(data);return;}
+    for(const item of data.components){const current=componentById(item.id);if(current)current.download=item.download||null;}
+  }catch(_){if(generation===componentProgressGeneration)componentProgressReadFailed=true;}
+  finally{componentProgressReading=false;for(const id of Object.keys(componentDefinitions))renderComponentDownload(id);renderComponentControls();scheduleComponentProgress();}
+}
 function componentRequiredSpace(item){
   const required=Number(item?.required_space_bytes),size=Number(item?.size_bytes);
   return Number.isFinite(required)&&required>0?required:Number.isFinite(size)&&size>0?size*2+8*1048576:null;
 }
 function componentPending(){return typeof pendingOperations!=='undefined'&&[...pendingOperations.values()].some(operation=>['components','settings','core','quanx','ads'].includes(operation.kind));}
-function componentLocked(){return componentBusy||!!componentLoading||componentUncertain||componentReadFailed||componentPending()||(typeof mihomoSavePromise!=='undefined'&&!!mihomoSavePromise);}
+function componentLocked(){return componentBusy||!!componentLoading||componentUncertain||componentReadFailed||componentPending()||componentHasActiveDownload()||(typeof mihomoSavePromise!=='undefined'&&!!mihomoSavePromise);}
 function componentDirectoryDraft(id){
   if(!componentDirectoryDrafts.has(id))componentDirectoryDrafts.set(id,{path:'',dirty:false,check:null,checking:false,generation:0});
   return componentDirectoryDrafts.get(id);
@@ -57,7 +96,7 @@ function initializeComponentCards(){
       '<details class="component-download"><summary>下载与存储</summary><div class="mh-field"><label for="component-'+id+'-preset">存储位置</label><select id="component-'+id+'-preset" data-component-preset="'+id+'"><option value="">选择目录</option></select></div>'+
       '<div class="mh-field"><label for="component-'+id+'-directory">下载目录</label><input id="component-'+id+'-directory" data-component-directory="'+id+'" type="text" autocomplete="off" spellcheck="false" placeholder="填写设备上的持久目录" aria-describedby="component-'+id+'-space"><p id="component-'+id+'-space" class="muted mh-caption" role="status">请选择目录并检查。</p></div>'+
       '<div class="btn-row"><button type="button" id="component-'+id+'-check" class="sec sm" data-command="checkComponentDirectory(&#39;'+id+'&#39;)" disabled>检查目录</button><button type="button" id="component-'+id+'-install" class="sm" data-command="installComponent(&#39;'+id+'&#39;)" disabled>下载并安装</button></div>'+
-      '</details><p id="component-'+id+'-error" class="error-text mh-caption" role="alert"></p>'+
+      '</details><div id="component-'+id+'-download-status" class="component-download-status" hidden><progress id="component-'+id+'-progress" max="100" value="0" aria-label="'+item.name+'下载进度"></progress><p id="component-'+id+'-progress-text" class="mh-caption" role="status" aria-live="polite"></p></div><p id="component-'+id+'-error" class="error-text mh-caption" role="alert"></p>'+
     '</article>'
   ).join('');
   componentCardsInitialized=true;
@@ -131,7 +170,7 @@ function renderComponentTun(tun){
 }
 function acceptComponentState(data){
   if(!data||!Array.isArray(data.components))throw new Error('组件状态无效，请重新获取。');
-  initializeComponentCards();componentState=structuredClone(data);componentReadFailed=false;componentUncertain=false;
+  initializeComponentCards();componentProgressGeneration++;componentState=structuredClone(data);componentReadFailed=false;componentUncertain=false;componentProgressReadFailed=false;
   for(const id of Object.keys(componentDefinitions)){
     const item=componentById(id),draft=componentDirectoryDraft(id);if(!item)continue;
     if(!draft.dirty){draft.path=item.directory||draft.path;const input=element('component-'+id+'-directory');if(input)input.value=draft.path;}
@@ -143,6 +182,7 @@ function acceptComponentState(data){
     element('component-'+id+'-version').textContent=item.version||'—';
     element('component-'+id+'-pid').textContent=item.running&&item.pid?'PID '+item.pid:'—';
     element('component-'+id+'-error').textContent=item.last_error||'';
+    renderComponentDownload(id);
   }
   renderComponentTun(data.tun);
   if(data.settings&&typeof acceptSavedMihomoSettings==='function'){
@@ -160,6 +200,7 @@ function acceptComponentState(data){
   const mode=element('components-mode');if(mode)mode.textContent=data.managed?'组件独立运行，按设置恢复开机启动。':'首次启用基础代理组后进入组件模式。现有核心继续按原配置运行。';
   const legacy=element('legacy-core-controls');if(legacy)legacy.hidden=!!data.managed;
   const legacyStart=element('legacy-core-autostart');if(legacyStart)legacyStart.hidden=!!data.managed;
+  scheduleComponentProgress();
   return data;
 }
 async function loadComponentDirectories(){
@@ -209,8 +250,15 @@ async function installComponent(id){
   if(!componentDefinitions[id]||componentLocked())return;
   const draft=componentDirectoryDraft(id);if(!draft.check||draft.check.path!==draft.path){if(!await checkComponentDirectory(id))return;}
   if(!componentCanInstall(id)){componentStatusMessage('请确认组件可下载、目录可用且空间充足。',true);return;}
-  const path=draft.path,result=await componentMutation('/api/components/install',{id,directory:path,proxy:element('components-proxy')?.checked===true},'正在下载、校验并安装组件…');
-  if(result){if(draft.path===path)draft.dirty=false;draft.check=null;renderComponentControls();}
+  const path=draft.path;componentInstalling=id;
+  try{
+    const work=componentMutation('/api/components/install',{id,directory:path,proxy:element('components-proxy')?.checked===true},'正在下载、校验并安装组件…');
+    const item=componentById(id);if(item)item.download={phase:'downloading',received_bytes:0,total_bytes:item.size_bytes,bytes_per_second:0,error:''};
+    renderComponentDownload(id);scheduleComponentProgress();
+    const result=await work;
+    if(result){if(draft.path===path)draft.dirty=false;draft.check=null;}
+    else if(!componentUncertain&&componentDownloadActive(componentById(id)?.download)){componentById(id).download={...componentById(id).download,phase:'failed',bytes_per_second:0,error:element('components-status')?.textContent||'下载或安装失败，请重试。'};}
+  }finally{componentInstalling='';componentProgressGeneration++;renderComponentDownload(id);renderComponentControls();scheduleComponentProgress();}
 }
 function confirmComponentEnable(){const id=componentConfirmation;if(id)return changeComponentSetting(id,'enabled',true,true);}
 function cancelComponentEnable(){componentConfirmation='';renderComponentControls();}
@@ -273,3 +321,4 @@ document.addEventListener('change',event=>{
   if(input.dataset.componentToggle)changeComponentSetting(input.dataset.componentToggle,input.dataset.componentField,input.checked);
   if(input.closest?.('#component-tun-settings'))componentTunDirty=true;
 });
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)scheduleComponentProgress();});

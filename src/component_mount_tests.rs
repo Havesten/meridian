@@ -4,9 +4,32 @@ use super::*;
 fn audit_component_download_sources_are_fixed_to_the_catalog_release() {
     for item in catalog().unwrap().artifacts {
         let (primary, release) = component_download_urls(&item);
-        assert_eq!(primary, format!("{DOWNLOAD_BASE}/components/{}/{}", crate::project::version(), item.file));
-        assert_eq!(release, format!("https://github.com/Havesten/meridian/releases/download/v{}/{}", crate::project::version(), item.file));
+        assert_eq!(primary, format!("{DOWNLOAD_BASE}/components/{}/{}", COMPONENT_VERSION, item.file));
+        assert_eq!(release, format!("https://github.com/Havesten/meridian/releases/download/v{}/{}", COMPONENT_VERSION, item.file));
         assert!(crate::project::allowed_download_url(&reqwest::Url::parse(&release).unwrap()));
+    }
+}
+
+#[test]
+fn audit_component_manager_update_accepts_unchanged_v12_install_records() {
+    assert_eq!(COMPONENT_VERSION, "1.2");
+    for id in IDS {
+        let item = artifact(id).unwrap();
+        let directory = Path::new("/mnt/component-fixture");
+        let expected = directory.join("meridian-components").join(id)
+            .join(format!("1.2-{}", &item.sha256[..16])).join(&item.file);
+        let installed = Installed {
+            directory: directory.to_string_lossy().into_owned(), binary_path: expected.to_string_lossy().into_owned(),
+            size_bytes: item.size_bytes, sha256: item.sha256.clone(), version: "1.2".into(), core_version: item.core_version.clone(),
+            mount: MountIdentity { point: "/mnt".into(), device: "fixture".into(), source: "fixture".into(), fs_type: "ext4".into() },
+        };
+        assert_eq!(installed_record_path(&installed).unwrap(), expected);
+        let mut changed = installed.clone(); changed.version = "1.2.1".into();
+        assert!(installed_record_path(&changed).is_err(), "manager version must not replace the component identity");
+        let mut changed = installed.clone(); changed.sha256.replace_range(..1, if item.sha256.starts_with('0') { "1" } else { "0" });
+        assert!(installed_record_path(&changed).is_err(), "manager updates must not weaken digest binding");
+        let mut changed = installed.clone(); changed.binary_path = expected.to_string_lossy().replace("1.2-", "1.2.1-");
+        assert!(installed_record_path(&changed).is_err());
     }
 }
 
@@ -108,6 +131,125 @@ impl Drop for AuditTemp {
 }
 
 #[test]
+fn audit_component_download_speed_is_live_bounded_and_stops_when_stalled() {
+    let start = Instant::now();
+    let mut progress = DownloadProgress::new(100_000, start);
+    assert_eq!(progress.view(start).bytes_per_second, 0);
+    progress.received(1000, start + Duration::from_millis(100));
+    progress.received(6000, start + Duration::from_millis(600));
+    assert_eq!(progress.view(start + Duration::from_millis(600)).bytes_per_second, 10_000);
+    assert_eq!(progress.view(start + Duration::from_millis(2700)).bytes_per_second, 0);
+    for millis in 3000..100_000 {
+        progress.received(millis, start + Duration::from_millis(millis));
+    }
+    assert!(progress.samples.len() <= 22, "network chunks must not grow memory without a bound");
+    progress.phase = "verifying";
+    assert_eq!(progress.view(start + Duration::from_secs(100)).bytes_per_second, 0);
+}
+
+async fn audit_component_slow_stream(truncate: bool) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0]; stream.read_exact(&mut byte).await.unwrap(); request.push(byte[0]);
+            assert!(request.len() < 8192);
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n").await.unwrap();
+        for _ in 0..if truncate { 2 } else { 4 } {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if stream.write_all(&[0x5a; 1024]).await.is_err() { break; }
+        }
+    });
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+    (client.get(format!("http://{address}/component")).send().await.unwrap(), server)
+}
+
+#[tokio::test]
+async fn audit_component_download_stream_reports_bytes_during_a_locked_transition() {
+    let temp = AuditTemp::new();
+    let manager = Arc::new(MihomoManager::new(temp.0.join("home"), "br0".into()));
+    let initial = manager.component_snapshot().await;
+    assert!(initial["components"].as_array().unwrap().iter().all(|item| item["download"].is_null()));
+    let (response, server) = audit_component_slow_stream(false).await;
+    let mut item = artifact("quic").unwrap();
+    item.size_bytes = 4096;
+    item.sha256 = crate::web_security::hex(ring::digest::digest(&ring::digest::SHA256, &[0x5a; 4096]).as_ref());
+    let worker = manager.clone();
+    let path = temp.0.join("received.part"); let write_path = path.clone();
+    let download = tokio::spawn(async move {
+        let _transition = worker.transition.lock().await;
+        let progress = DownloadAttempt::new(&worker.components, "quic", item.size_bytes);
+        let mut file = File::create(write_path).unwrap();
+        let result = receive_component(response, &mut file, &item, &progress, || Ok(())).await;
+        progress.finish(&result); result
+    });
+    let mut observed = Vec::new(); let mut observed_speed = false;
+    while !download.is_finished() {
+        let snapshot = tokio::time::timeout(Duration::from_millis(100), manager.component_snapshot()).await
+            .expect("status must remain readable while installation owns the transition lock");
+        let component = snapshot["components"].as_array().unwrap().iter().find(|item| item["id"] == "quic").unwrap();
+        if component["download"]["phase"] == "downloading" {
+            let bytes = component["download"]["received_bytes"].as_u64().unwrap();
+            if bytes > 0 && bytes < 4096 { observed.push(bytes); }
+            observed_speed |= component["download"]["bytes_per_second"].as_u64().unwrap() > 0;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    download.await.unwrap().unwrap(); server.await.unwrap();
+    assert!(observed.iter().any(|bytes| *bytes == 1024));
+    assert!(observed.iter().any(|bytes| *bytes >= 2048));
+    assert!(observed_speed);
+    assert_eq!(fs::read(path).unwrap(), vec![0x5a; 4096]);
+    let snapshot = manager.component_snapshot().await;
+    let component = snapshot["components"].as_array().unwrap().iter().find(|item| item["id"] == "quic").unwrap();
+    assert_eq!(component["download"]["phase"], "completed");
+    assert_eq!(component["download"]["received_bytes"], 4096);
+    assert_eq!(component["download"]["bytes_per_second"], 0);
+}
+
+#[tokio::test]
+async fn audit_component_interrupted_stream_reports_failure_and_preserves_existing_file() {
+    let temp = AuditTemp::new();
+    let components = Components::new(&temp.0.join("state.db"));
+    let existing = temp.0.join("installed"); fs::write(&existing, b"preserve-existing-installation").unwrap();
+    let path = temp.0.join("received.part");
+    let (response, server) = audit_component_slow_stream(true).await;
+    let mut item = artifact("quic").unwrap(); item.size_bytes = 4096;
+    {
+        let _temporary = DownloadTemp(path.clone());
+        let mut file = File::create(&path).unwrap();
+        let progress = DownloadAttempt::new(&components, "quic", item.size_bytes);
+        let result = receive_component(response, &mut file, &item, &progress, || Ok(())).await;
+        assert!(result.is_err()); progress.finish(&result);
+    }
+    server.await.unwrap();
+    let progress = components.downloads.read().unwrap();
+    let view = progress["quic"].view(Instant::now());
+    assert_eq!(view.phase, "failed"); assert_eq!(view.received_bytes, 2048);
+    assert_eq!(view.bytes_per_second, 0); assert!(!view.error.is_empty());
+    assert!(!path.exists()); assert_eq!(fs::read(existing).unwrap(), b"preserve-existing-installation");
+}
+
+#[test]
+fn audit_component_cancelled_download_clears_only_its_temporary_file() {
+    let temp = AuditTemp::new();
+    let components = Components::new(&temp.0.join("state.db"));
+    let path = temp.0.join("received.part");
+    {
+        let _temporary = DownloadTemp(path.clone()); fs::write(&path, b"partial").unwrap();
+        let progress = DownloadAttempt::new(&components, "tun", 1000); progress.received(7);
+    }
+    assert!(!path.exists());
+    let progress = components.downloads.read().unwrap();
+    let view = progress["tun"].view(Instant::now());
+    assert_eq!(view.phase, "failed"); assert_eq!(view.received_bytes, 7); assert!(!view.error.is_empty());
+}
+
+#[test]
 fn audit_mountinfo_unescapes_names_and_matches_path_components() {
     let all = parse_mounts(concat!(
         "1 0 8:1 / / rw,relatime - ext4 /dev/root rw\n",
@@ -204,7 +346,7 @@ fn audit_component_ids_and_embedded_artifact_paths_are_bounded() {
     }
     let catalog = catalog().unwrap();
     assert_eq!(catalog.schema_version, 1);
-    assert_eq!(catalog.version, crate::project::version());
+    assert_eq!(catalog.version, COMPONENT_VERSION);
     let mut pairs = std::collections::BTreeSet::new();
     for item in catalog.artifacts {
         assert!(IDS.contains(&item.id.as_str()));
@@ -495,15 +637,15 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
     for id in IDS {
         let item=artifact(id).unwrap();
         let group=owned_dir(&component_root(&guard).unwrap(),id).unwrap();
-        let version=format!("{}-{}",crate::project::version(),&item.sha256[..16]);
+        let version=format!("{}-{}",COMPONENT_VERSION,&item.sha256[..16]);
         let target=owned_dir(&group,&version).unwrap().join(&item.file);
-        let release=crate::project::version();
+        let release=COMPONENT_VERSION;
         let source=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(".local/releases/meridian-{release}-components/components/{release}")).join(&item.file);
         assert_eq!(file_digest(&source).unwrap(),item.sha256);
         fs::copy(source,&target).unwrap();fs::set_permissions(&target,fs::Permissions::from_mode(0o755)).unwrap();
         components.get_mut(id).installed=Some(Installed {directory:guard.path.to_string_lossy().into_owned(),
             binary_path:guard.path.join("meridian-components").join(id).join(version).join(&item.file).to_string_lossy().into_owned(),
-            size_bytes:item.size_bytes,sha256:item.sha256,version:crate::project::version().into(),core_version:item.core_version,mount:guard.mount.clone()});
+            size_bytes:item.size_bytes,sha256:item.sha256,version:COMPONENT_VERSION.into(),core_version:item.core_version,mount:guard.mount.clone()});
     }
     manager.save_components(&components).await.unwrap();
     let mut settings=manager.settings();settings.route_cn_direct=false;
