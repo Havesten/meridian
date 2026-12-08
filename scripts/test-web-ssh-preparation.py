@@ -39,6 +39,36 @@ with tempfile.TemporaryDirectory(prefix="zxproxy-web-ssh-") as folder:
     output = temp / "prepared"
     manifest = prepare.prepare(fixture, output)
     assert manifest["dbclient_sha256"] == hashlib.sha256((output / "dbclient").read_bytes()).hexdigest()
+    original_lock = json.loads(lock.read_text())
+    for name, base_url, upstream_base_url in (
+        ("legacy", prepare.ENTWARE_BASE, None),
+        ("legacy-provenance", prepare.ENTWARE_BASE, prepare.ENTWARE_BASE),
+        ("reviewed-mirror", prepare.REVIEWED_MIRROR_BASE, prepare.ENTWARE_BASE),
+    ):
+        approved = dict(original_lock, base_url=base_url)
+        approved.pop("upstream_base_url", None)
+        if upstream_base_url is not None:
+            approved["upstream_base_url"] = upstream_base_url
+        (fixture / lock.name).write_text(json.dumps(approved))
+        prepared = prepare.prepare(fixture, temp / name)
+        assert prepared["dbclient_sha256"] == prepare.CLIENT_SHA256
+        assert prepared["entware_base"] == base_url
+    for name, base_url, upstream_base_url in (
+        ("unknown-base", "https://unreviewed.example/packages/", prepare.ENTWARE_BASE),
+        ("mirror-missing-upstream", prepare.REVIEWED_MIRROR_BASE, None),
+        ("mirror-unknown-upstream", prepare.REVIEWED_MIRROR_BASE, "https://unreviewed.example/packages/"),
+        ("legacy-unknown-upstream", prepare.ENTWARE_BASE, "https://unreviewed.example/packages/"),
+    ):
+        rejected = dict(original_lock, base_url=base_url)
+        rejected.pop("upstream_base_url", None)
+        if upstream_base_url is not None:
+            rejected["upstream_base_url"] = upstream_base_url
+        (fixture / lock.name).write_text(json.dumps(rejected))
+        destination = temp / name
+        refused(lambda: prepare.prepare(fixture, destination), "Unreviewed package source accepted")
+        assert not destination.exists()
+    shutil.copyfile(lock, fixture / lock.name)
+    print("PASS: legacy and reviewed mirror sources accepted; unreviewed or missing provenance refused")
     original = cached.read_bytes()
     damaged = bytearray(original)
     damaged[-1] ^= 1

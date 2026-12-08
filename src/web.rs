@@ -1615,11 +1615,11 @@ async fn handle_http(
             terminal_json(&mut stream, value.map_err(|_|(500,"无法读取存储目录".into()))).await
         }
         ("POST", "/api/components/directory/check") => {
-            #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Check {path:String}
+            #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Check {path:String, #[serde(default)] id:Option<String>}
             let request=serde_json::from_slice::<Check>(body);
             let result=match request {
                 Ok(request) if request.path.len()<=4096 => {
-                    tokio::task::spawn_blocking(move ||MihomoManager::component_directory_check(&request.path)).await
+                    tokio::task::spawn_blocking(move ||MihomoManager::component_directory_check(&request.path,request.id.as_deref())).await
                         .map_err(|_|(500,"目录检查失败".into()))
                 },
                 _=>Err((400,"目录参数无效".into())),

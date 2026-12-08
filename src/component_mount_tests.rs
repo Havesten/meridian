@@ -147,6 +147,84 @@ fn audit_component_download_speed_is_live_bounded_and_stops_when_stalled() {
     assert_eq!(progress.view(start + Duration::from_secs(100)).bytes_per_second, 0);
 }
 
+#[test]
+fn audit_component_mount_checks_are_bounded_by_bytes_and_time() {
+    let start = Instant::now();
+    let mut schedule = DownloadGuardSchedule::new(start);
+    assert!(!schedule.due(DOWNLOAD_GUARD_BYTES - 1, start + Duration::from_millis(100)));
+    assert!(schedule.due(DOWNLOAD_GUARD_BYTES, start + Duration::from_millis(100)),
+        "large transfers must recheck after each MiB even when fast");
+    assert!(!schedule.due(DOWNLOAD_GUARD_BYTES + DOWNLOAD_GUARD_BYTES / 2, start + Duration::from_millis(300)));
+    assert!(schedule.due(DOWNLOAD_GUARD_BYTES + DOWNLOAD_GUARD_BYTES / 2, start + DOWNLOAD_GUARD_INTERVAL + Duration::from_millis(100)),
+        "slow transfers must recheck at least every 500 ms");
+    assert!(schedule.due(2 * DOWNLOAD_GUARD_BYTES + DOWNLOAD_GUARD_BYTES / 2, start + DOWNLOAD_GUARD_INTERVAL + Duration::from_millis(200)),
+        "fast transfers must recheck again after another MiB");
+}
+
+#[test]
+fn audit_verified_component_cache_does_not_require_download_headroom() {
+    let size = 40 * 1024 * 1024;
+    let required_for_download = size * 2 + RESERVE_BYTES;
+    assert!(!component_storage_sufficient(RESERVE_BYTES, size, false),
+        "a fresh download still requires room for the temporary and final files");
+    assert!(component_storage_sufficient(RESERVE_BYTES, size, true),
+        "a verified cache is already the final component and should be reusable with little free space");
+    assert!(component_storage_sufficient(required_for_download, size, false));
+}
+
+#[test]
+fn audit_component_cache_requires_owned_directories_and_matching_file_content() {
+    let temp = AuditTemp::new();
+    let guard = temp.guard();
+    let mut item = artifact("quic").unwrap();
+    let bytes = b"verified component cache fixture";
+    item.size_bytes = bytes.len() as u64;
+    item.sha256 = crate::web_security::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    assert!(!cached_component_matches(&guard, &item));
+    let root = component_root(&guard).unwrap();
+    let group = owned_dir(&root, &item.id).unwrap();
+    let version = owned_dir(&group, &format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16])).unwrap();
+    let destination = version.join(&item.file);
+    fs::write(&destination, bytes).unwrap();
+    assert!(cached_component_matches(&guard, &item));
+    fs::write(&destination, vec![0; bytes.len()]).unwrap();
+    assert!(!cached_component_matches(&guard, &item), "equal length is not evidence of a verified cache");
+    fs::write(&destination, bytes).unwrap();
+    let marker = root.join(".meridian-owner");
+    fs::write(&marker, vec![b'x'; OWNER.len()]).unwrap();
+    assert!(!cached_component_matches(&guard, &item), "foreign ownership must not authorize cache reuse");
+    fs::write(&marker, OWNER).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(!cached_component_matches(&guard, &item));
+}
+
+#[test]
+fn audit_component_cache_rejects_links_at_every_managed_path() {
+    use std::os::unix::fs::symlink;
+    for linked in ["meridian-components", "quic", "version", ".meridian-owner", "binary"] {
+        let temp = AuditTemp::new();
+        let guard = temp.guard();
+        let mut item = artifact("quic").unwrap();
+        let bytes = b"verified cache link fixture";
+        item.size_bytes = bytes.len() as u64;
+        item.sha256 = crate::web_security::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+        let root = component_root(&guard).unwrap();
+        let group = owned_dir(&root, &item.id).unwrap();
+        let version = owned_dir(&group, &format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16])).unwrap();
+        let destination = version.join(&item.file);
+        fs::write(&destination, bytes).unwrap();
+        assert!(cached_component_matches(&guard, &item));
+        let path = match linked {
+            "meridian-components" => root, "quic" => group, "version" => version,
+            ".meridian-owner" => root.join(linked), _ => destination,
+        };
+        let outside = temp.0.join("outside");
+        fs::rename(&path, &outside).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(!cached_component_matches(&guard, &item), "accepted linked {linked}");
+    }
+}
+
 async fn audit_component_slow_stream(truncate: bool) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -232,6 +310,31 @@ async fn audit_component_interrupted_stream_reports_failure_and_preserves_existi
     assert_eq!(view.phase, "failed"); assert_eq!(view.received_bytes, 2048);
     assert_eq!(view.bytes_per_second, 0); assert!(!view.error.is_empty());
     assert!(!path.exists()); assert_eq!(fs::read(existing).unwrap(), b"preserve-existing-installation");
+}
+
+#[tokio::test]
+async fn audit_component_download_rechecks_storage_before_writing_the_first_chunk() {
+    let temp = AuditTemp::new();
+    let components = Components::new(&temp.0.join("state.db"));
+    let path = temp.0.join("received.part");
+    let (response, server) = audit_component_slow_stream(false).await;
+    let mut item = artifact("quic").unwrap(); item.size_bytes = 4096;
+    let mut checks = 0;
+    {
+        let _temporary = DownloadTemp(path.clone());
+        let mut file = File::create(&path).unwrap();
+        let progress = DownloadAttempt::new(&components, "quic", item.size_bytes);
+        let result = receive_component(response, &mut file, &item, &progress, || {
+            checks += 1; Err("fixture storage detached".into())
+        }).await;
+        assert_eq!(result.as_ref().unwrap_err(), "fixture storage detached");
+        assert_eq!(file.metadata().unwrap().len(), 0, "failed guard must prevent the first write");
+        progress.finish(&result);
+    }
+    server.abort();
+    assert_eq!(checks, 1);
+    assert!(!path.exists());
+    assert_eq!(components.downloads.read().unwrap()["quic"].view(Instant::now()).phase, "failed");
 }
 
 #[test]

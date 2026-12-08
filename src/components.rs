@@ -18,6 +18,22 @@ const RESERVE_BYTES: u64 = 8 * 1024 * 1024;
 const IDS: [&str; 3] = ["base", "quic", "tun"];
 const DOWNLOAD_SPEED_WINDOW: Duration = Duration::from_secs(2);
 const DOWNLOAD_SPEED_SAMPLE: Duration = Duration::from_millis(100);
+const DOWNLOAD_GUARD_INTERVAL: Duration = Duration::from_millis(500);
+const DOWNLOAD_GUARD_BYTES: u64 = 1024 * 1024;
+
+struct DownloadGuardSchedule { last_check: Instant, checked_bytes: u64 }
+impl DownloadGuardSchedule {
+    fn new(now: Instant) -> Self { Self { last_check: now, checked_bytes: 0 } }
+    fn due(&mut self, received_bytes: u64, now: Instant) -> bool {
+        if received_bytes.saturating_sub(self.checked_bytes) < DOWNLOAD_GUARD_BYTES
+            && now.duration_since(self.last_check) < DOWNLOAD_GUARD_INTERVAL {
+            return false;
+        }
+        self.last_check = now;
+        self.checked_bytes = received_bytes;
+        true
+    }
+}
 
 #[derive(Serialize)]
 struct DownloadView {
@@ -98,12 +114,18 @@ async fn receive_component(
     if response.content_length().is_some_and(|n| n != item.size_bytes) {
         return Err("下载文件大小与组件目录不符".into());
     }
+    // Validate the selected mount before the first write, then at bounded byte
+    // and time intervals. Re-reading mountinfo for every small HTTP chunk is
+    // expensive on router flash/CPU; final commit still performs its own checks.
+    recheck()?;
+    let started = Instant::now();
+    let mut guard_schedule = DownloadGuardSchedule::new(started);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut received = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(|_| "组件下载中断，现有安装保持不变")? {
         let next = received.saturating_add(chunk.len() as u64);
         if next > item.size_bytes { return Err("组件下载超过声明大小".into()); }
-        recheck()?;
+        if guard_schedule.due(next, Instant::now()) { recheck()?; }
         file.write_all(&chunk).map_err(|_| "组件写入失败，请检查存储空间")?;
         digest.update(&chunk); received = next; progress.received(received);
     }
@@ -216,7 +238,7 @@ fn persistent_mount(m: &Mount, all: &[Mount], depth: usize) -> bool {
 #[derive(Serialize)]
 pub(crate) struct DirectoryView {
     pub ok: bool, pub requested_path: String, pub path: String, pub free_bytes: u64,
-    pub total_bytes: u64, pub writable: bool, pub persistent: bool, pub reason: String,
+    pub total_bytes: u64, pub writable: bool, pub persistent: bool, pub cache_available: bool, pub reason: String,
 }
 struct DirectoryGuard { path: PathBuf, file: File, mount: MountIdentity, free: u64, total: u64 }
 impl DirectoryGuard {
@@ -263,7 +285,7 @@ impl DirectoryGuard {
     fn anchored(&self) -> PathBuf { PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd())) }
     fn view(&self, requested: &str) -> DirectoryView { DirectoryView { ok: true, requested_path: requested.into(),
         path: self.path.to_string_lossy().into_owned(), free_bytes:self.free, total_bytes:self.total,
-        writable:true, persistent:true, reason:String::new() } }
+        writable:true, persistent:true, cache_available:false, reason:String::new() } }
 }
 fn owned_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let path = parent.join(name);
@@ -358,6 +380,22 @@ fn component_binary_path(directory: &Path, item: &Artifact) -> PathBuf {
     directory.join("meridian-components").join(&item.id)
         .join(format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16])).join(&item.file)
 }
+fn component_storage_sufficient(free_bytes: u64, size_bytes: u64, reusable_cache: bool) -> bool {
+    reusable_cache || free_bytes >= size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES)
+}
+fn cached_component_matches(guard: &DirectoryGuard, item: &Artifact) -> bool {
+    let root = guard.anchored().join("meridian-components");
+    let group = root.join(&item.id);
+    let version = group.join(format!("{}-{}", COMPONENT_VERSION, &item.sha256[..16]));
+    let destination = version.join(&item.file);
+    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if !real_dir(&root) || !real_dir(&group) || !real_dir(&version) { return false; }
+    let marker = root.join(".meridian-owner");
+    if fs::symlink_metadata(&marker).ok().is_none_or(|m|m.file_type().is_symlink() || m.len()!=OWNER.len() as u64)
+        || fs::read_to_string(marker).ok().as_deref()!=Some(OWNER) { return false; }
+    fs::symlink_metadata(&destination).ok().is_some_and(|m|m.is_file() && !m.file_type().is_symlink() && m.len()==item.size_bytes)
+        && file_digest(&destination).ok().as_deref()==Some(item.sha256.as_str())
+}
 fn installed_record_path(installed: &Installed) -> Result<PathBuf, String> {
     let item=IDS.iter().filter_map(|id| artifact(id).ok()).find(|a|Path::new(&installed.binary_path).file_name()==Some(std::ffi::OsStr::new(&a.file)))
         .ok_or("组件文件不属于当前发布目录")?;
@@ -449,8 +487,6 @@ impl MihomoManager {
         let mut config = self.components.settings.read().unwrap().clone();
         if config.get(id).enabled { return Err("请先停止此组件，再安装或更换目录".into()); }
         let guard = DirectoryGuard::open(directory, true)?;
-        let required = item.size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES);
-        if guard.free < required { return Err(format!("存储空间不足，至少需要 {} MiB 可用空间", required.div_ceil(1024 * 1024))); }
         let root = component_root(&guard)?;
         let group = owned_dir(&root, id)?;
         let version_name = format!("{}-{}",COMPONENT_VERSION, &item.sha256[..16]);
@@ -458,8 +494,14 @@ impl MihomoManager {
         let destination = version.join(&item.file);
         let real_binary = component_binary_path(&guard.path, &item);
         let temp = version.join(format!(".download-{}.part",random_hex()?));
-        let already = fs::symlink_metadata(&destination).ok().is_some_and(|m|m.is_file() && !m.file_type().is_symlink() && m.len()==item.size_bytes)
-            && file_digest(&destination).ok().as_deref()==Some(item.sha256.as_str());
+        let already = cached_component_matches(&guard, &item);
+        // A complete, hash-verified cache is already the final artifact. Reuse
+        // it even when the storage no longer has room for a second copy plus
+        // the download reserve; only a real download needs that space.
+        if !component_storage_sufficient(guard.free, item.size_bytes, already) {
+            let required = item.size_bytes.saturating_mul(2).saturating_add(RESERVE_BYTES);
+            return Err(format!("存储空间不足，至少需要 {} MiB 可用空间", required.div_ceil(1024 * 1024)));
+        }
         if !already {
             if cache_only { return Err("已校验的本地组件缓存不存在或校验不符，未连接下载服务".into()); }
             if destination.exists() { return Err("组件目标文件已存在且校验不符，请选择其他目录".into()); }
@@ -670,10 +712,14 @@ impl MihomoManager {
         json!({"ok":true,"managed":config.managed,"download_base":DOWNLOAD_BASE,"version":crate::project::version(),
             "components":components,"tun":config.tun_settings,"settings":self.settings_view(),"status":base_status})
     }
-    pub(crate) fn component_directory_check(path: &str) -> Value {
+    pub(crate) fn component_directory_check(path: &str, id: Option<&str>) -> Value {
         match DirectoryGuard::open(path, true) {
-            Ok(guard) => serde_json::to_value(guard.view(path)).unwrap(),
-            Err(reason) => json!({"ok":false,"requested_path":path,"path":path,"free_bytes":0,"total_bytes":0,"writable":false,"persistent":false,"reason":reason,"error":reason}),
+            Ok(guard) => {
+                let mut view=serde_json::to_value(guard.view(path)).unwrap();
+                let cache_available=id.and_then(|id|artifact(id).ok()).is_some_and(|item|cached_component_matches(&guard,&item));
+                view["cache_available"]=json!(cache_available);view
+            },
+            Err(reason) => json!({"ok":false,"requested_path":path,"path":path,"free_bytes":0,"total_bytes":0,"writable":false,"persistent":false,"cache_available":false,"reason":reason,"error":reason}),
         }
     }
     pub(crate) fn component_directories(&self) -> Value {

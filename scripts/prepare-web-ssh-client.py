@@ -22,6 +22,8 @@ ORIGINAL_SHA256 = "25ea272775127222a6106aee59e712e1a9b20a70e53a25e612a50dedeae39
 CLIENT_SHA256 = "0409c20503b0448cf84d0db2db7cb13e41945422bd1fea6ff6158890da465077"
 MAX_PACKAGE = 8 * 1024 * 1024
 SOURCE = "https://github.com/mkj/dropbear/tree/DROPBEAR_2025.89"
+ENTWARE_BASE = "http://bin.entware.net/aarch64-k3.10/"
+REVIEWED_MIRROR_BASE = "https://github.com/OwnDing/zte-sr7410/releases/download/ssh-deps-v1/"
 
 
 def digest(data: bytes) -> str:
@@ -67,10 +69,17 @@ def interpreter(binary: bytes) -> str:
 def prepare(own_root: Path, output: Path) -> dict:
     lock = json.loads((own_root / "entware.lock.json").read_text(encoding="utf-8"))
     packages = [p for p in lock["packages"] if p["name"] == "dropbear"]
+    base_url = lock.get("base_url")
+    upstream_base_url = lock.get("upstream_base_url")
+    approved_source = (
+        base_url == ENTWARE_BASE and upstream_base_url in (None, ENTWARE_BASE)
+    ) or (
+        base_url == REVIEWED_MIRROR_BASE and upstream_base_url == ENTWARE_BASE
+    )
     if len(packages) != 1 or packages[0] != {
         "name": "dropbear", "version": VERSION,
         "filename": FILENAME, "sha256": PACKAGE_SHA256,
-    } or lock["base_url"] != "http://bin.entware.net/aarch64-k3.10/":
+    } or not approved_source:
         raise ValueError("The Entware lock does not match the reviewed package")
     package = (own_root / ".cache" / "entware" / FILENAME).read_bytes()
     if len(package) > MAX_PACKAGE or digest(package) != PACKAGE_SHA256:

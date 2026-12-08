@@ -5,8 +5,10 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 class Element{
-  constructor(id=''){this.id=id;this.value='';this.checked=false;this.disabled=false;this.hidden=false;this.textContent='';this.innerHTML='';this.dataset={};this.children=[];this.title='';const classes=new Set();this.classList={toggle:(name,on)=>on?classes.add(name):classes.delete(name),contains:name=>classes.has(name)};}
+  constructor(id=''){this.id=id;this.value='';this.checked=false;this.disabled=false;this.hidden=false;this.textContent='';this.innerHTML='';this.dataset={};this.children=[];this.title='';this.attributes=new Map();const classes=new Set();this.classList={toggle:(name,on)=>on?classes.add(name):classes.delete(name),contains:name=>classes.has(name)};}
   replaceChildren(...children){this.children=children;}
+  setAttribute(name,value){this.attributes.set(name,String(value));}
+  removeAttribute(name){this.attributes.delete(name);if(name==='value')this.value=0;}
 }
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id);};
@@ -19,6 +21,7 @@ let state=initial();
 const directories=[{path:'/mnt/storage',free_bytes:16*1048576,total_bytes:32*1048576,writable:true,persistent:true,reason:''},{path:'/tmp',free_bytes:16*1048576,total_bytes:32*1048576,writable:true,persistent:false,reason:'临时文件系统不可用'}];
 const response=(data,status=200)=>({status,ok:status>=200&&status<300,json:async()=>structuredClone(data)});
 const messages=[];
+const timers=new Map();let timerSerial=0;
 async function apiFetch(url,options={}){
   const body=options.body?JSON.parse(options.body):null;requests.push({url,method:options.method||'GET',body});
   if(handler){const handled=await handler(url,options,body);if(handled!==undefined)return handled;}
@@ -30,14 +33,14 @@ async function apiFetch(url,options={}){
   if(url==='/api/components/tun'){state.tun={...body};return response(state);}
   throw new Error('Unexpected request '+url);
 }
-const context=vm.createContext({console,document:{getElementById:element,createElement:()=>new Element(),querySelectorAll:selector=>selector==='[data-component-notice]'?notices:[],addEventListener:(type,listener)=>(listeners[type]??=[]).push(listener)},element,apiFetch,structuredClone,esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),toast:message=>messages.push(message)});
+const context=vm.createContext({console,document:{hidden:false,getElementById:element,createElement:()=>new Element(),querySelectorAll:selector=>selector==='[data-component-notice]'?notices:[],addEventListener:(type,listener)=>(listeners[type]??=[]).push(listener)},element,apiFetch,structuredClone,setTimeout:(callback,delay)=>{const id=++timerSerial;timers.set(id,{callback,delay});return id;},clearTimeout:id=>timers.delete(id),esc:value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),toast:message=>messages.push(message)});
 const root=path.resolve(__dirname,'..');
 vm.runInContext(fs.readFileSync(path.join(root,'src/mihomo-ui.js'),'utf8'),context,{filename:'mihomo-ui.js'});
 vm.runInContext('const pendingOperations=new Map();let mihomoSavePromise=null,mihomoSettings=null;mhLastStatus={redirect_enabled:false};',context);
 vm.runInContext(fs.readFileSync(path.join(root,'src/components-ui.js'),'utf8'),context,{filename:'components-ui.js'});
 const run=source=>vm.runInContext(source,context);
 function accept(){context.fixture=structuredClone(state);run('acceptComponentState(fixture)');}
-function reset(){state=initial();requests.length=0;messages.length=0;handler=null;run("componentState=null;componentBusy=false;componentUncertain=false;componentReadFailed=false;componentLoading=null;componentLastRead=0;componentConfirmation='';componentTunDirty=false;componentDirectoryDrafts.clear();pendingOperations.clear();mhLastStatus={redirect_enabled:false};");accept();}
+function reset(){state=initial();requests.length=0;messages.length=0;handler=null;timers.clear();context.document.hidden=false;run("componentState=null;componentBusy=false;componentUncertain=false;componentReadFailed=false;componentLoading=null;componentLastRead=0;componentConfirmation='';componentTunDirty=false;componentInstalling='';componentProgressTimer=null;componentProgressReading=false;componentProgressReadFailed=false;componentDirectoryDrafts.clear();pendingOperations.clear();mhLastStatus={redirect_enabled:false};");accept();}
 function runningBase(){state.managed=true;Object.assign(state.components[0],{installed:true,enabled:true,running:true,pid:1234});accept();}
 const writes=url=>requests.filter(request=>request.url===url);
 const flush=()=>new Promise(setImmediate);
@@ -60,6 +63,27 @@ const flush=()=>new Promise(setImmediate);
   run("componentDirectoryChanged('base','/tmp')");assert.equal(element('component-base-install').disabled,true);assert.equal(run("componentDirectoryDraft('base').check"),null);
   console.log('PASS directory validation: successful probe enables download, editing invalidates the old result');
 
+  reset();state.components[0].installed=true;state.components[0].directory='/mnt/storage/meridian';state.components[0].installed_size_bytes=1048576;accept();
+  element('component-base-directory').value='/mnt/storage/meridian';run("componentDirectoryChanged('base','/mnt/storage/meridian')");
+  handler=async(url,_options,body)=>url==='/api/components/directory/check'?response({ok:true,path:body.path,free_bytes:1,total_bytes:32*1048576,writable:true,persistent:true,cache_available:body.id==='base'&&body.path==='/mnt/storage/meridian'}):undefined;
+  await run("checkComponentDirectory('base')");assert.equal(run("componentCanInstall('base')"),true);assert.deepEqual(writes('/api/components/directory/check')[0].body,{path:'/mnt/storage/meridian',id:'base'});
+  assert.match(element('component-base-space').textContent,/已校验本地缓存/);assert.equal(element('component-base-space').classList.contains('error-text'),false);assert.equal(element('component-base-install').textContent,'从本地缓存安装');
+  state.components[0].download_available=false;accept();assert.equal(run("componentCanInstall('base')"),true,'verified local cache does not require an available download');
+  await run("installComponent('base')");assert.deepEqual(writes('/api/components/install')[0].body,{id:'base',directory:'/mnt/storage/meridian',proxy:false,cache_only:true});
+  element('component-base-directory').value='/mnt/other';run("componentDirectoryChanged('base','/mnt/other')");await run("checkComponentDirectory('base')");assert.equal(run("componentCanInstall('base')"),false);assert.match(element('component-base-space').textContent,/空间不足/);assert(element('component-base-space').classList.contains('error-text'));
+  console.log('PASS low-space cache reuse: only hash-verified cache permits local installation, sends cache-only mode and explains download space limits');
+
+  reset();state.components[0].installed=true;accept();element('component-base-directory').value='/mnt/storage/meridian';run("componentDirectoryChanged('base','/mnt/storage/meridian')");
+  handler=async(url,_options,body)=>url==='/api/components/directory/check'?response({ok:true,path:body.path,free_bytes:1,total_bytes:32*1048576,writable:true,persistent:true,cache_available:false}):undefined;
+  await run("checkComponentDirectory('base')");assert.equal(run("componentCanInstall('base')"),false,'an installed record does not prove the artifact still matches its hash');
+  await run("installComponent('base')");assert.equal(writes('/api/components/install').length,0);
+  console.log('PASS stale cache: installed metadata cannot bypass hash verification or low-space download limits');
+
+  reset();element('component-base-directory').value='/mnt/storage/meridian';run("componentDirectoryChanged('base','/mnt/storage/meridian')");
+  handler=async(url,_options,body)=>url==='/api/components/directory/check'?response({ok:true,path:body.path,free_bytes:1,total_bytes:32*1048576,writable:true,persistent:true,cache_available:true}):url==='/api/components/install'?response({ok:false,error:'本地组件缓存不存在，未连接下载服务'},400):undefined;
+  await run("installComponent('base')");assert.equal(writes('/api/components/install').length,1);assert.equal(writes('/api/components/install')[0].body.cache_only,true);assert.match(element('component-base-progress-text').textContent,/缓存不存在/);assert.equal(run('componentLocked()'),false);
+  console.log('PASS disappearing cache: local-only failures remain visible and unlock controls without an automatic retry');
+
   reset();element('component-base-directory').value='/mnt/link';run("componentDirectoryChanged('base','/mnt/link')");
   handler=async url=>url==='/api/components/directory/check'?response({ok:true,path:'/mnt/storage/meridian',requested_path:'/mnt/link',free_bytes:16*1048576,total_bytes:32*1048576,writable:true,persistent:true}):undefined;
   assert.equal(await run("checkComponentDirectory('base')"),true);assert.equal(element('component-base-directory').value,'/mnt/storage/meridian');assert.equal(run("componentCanInstall('base')"),true);
@@ -76,6 +100,18 @@ const flush=()=>new Promise(setImmediate);
   await run("installComponent('base')");assert.equal(writes('/api/components/install').length,1);assert.deepEqual(writes('/api/components/install')[0].body,{id:'base',directory:'/mnt/storage/meridian',proxy:false});assert.equal(state.managed,false);assert.equal(state.components[0].running,false);
   element('components-proxy').checked=true;await run("checkComponentDirectory('base')");await run("installComponent('base')");assert.equal(writes('/api/components/install')[1].body.proxy,true);
   console.log('PASS install transport: explicit direct/proxy selection, installing does not activate or replace the service');
+
+  reset();state.components[0].download={phase:'downloading',received_bytes:524288,total_bytes:1048576,bytes_per_second:262144,error:''};accept();
+  assert.equal(element('component-base-progress').value,50);assert.match(element('component-base-progress-text').textContent,/50.0%.*512.0 KiB.*1.0 MiB.*256.0 KiB[/]s/);assert.equal(element('component-base-download-status').attributes.get('aria-busy'),'true');assert(element('component-quic-check').disabled);
+  handler=async url=>{if(url==='/api/components')throw new Error('offline');};await run('pollComponentProgress()');assert.match(element('component-base-progress-text').textContent,/连接中断，等待更新/);assert.equal(element('component-base-progress').value,50);
+  handler=null;state.components[0].download={...state.components[0].download,phase:'verifying'};await run('pollComponentProgress()');assert.equal(element('component-base-progress-text').textContent,'正在校验组件…');
+  Object.assign(state.components[0],{installed:true,installed_size_bytes:1048576,download:{...state.components[0].download,phase:'completed'}});await run('pollComponentProgress()');
+  assert.equal(element('component-base-progress').value,100);assert.equal(element('component-base-progress-text').textContent,'安装完成');assert.equal(element('component-base-download-status').attributes.get('aria-busy'),'false');assert.equal(element('component-quic-check').disabled,false);assert.equal(run("componentById('base').installed"),true);
+  state.components[0].download={phase:'downloading',received_bytes:128,total_bytes:0,bytes_per_second:0};accept();assert.equal(element('component-base-progress').value,0,'unknown total removes the explicit progress value');
+  run('componentProgressTimer=null');timers.clear();context.document.hidden=true;run('scheduleComponentProgress()');assert.equal(timers.size,0,'hidden documents do not poll download progress');
+  console.log('PASS live progress: transferred bytes and speed, reconnect status, verification, final snapshot, indeterminate totals and background pause');
+
+  reset();element('component-base-directory').value='/mnt/storage/meridian';run("componentDirectoryChanged('base','/mnt/storage/meridian')");await run("checkComponentDirectory('base')");await run("installComponent('base')");
 
   requests.length=0;assert(element('component-base-autostart').disabled);assert.match(element('component-base-autostart').title,/完成切换/);await run("changeComponentSetting('base','auto_start',true)");assert.equal(requests.length,0);
   await run("changeComponentSetting('base','enabled',true)");assert.equal(requests.length,0);assert.equal(element('component-base-confirmation').hidden,false);run('cancelComponentEnable()');assert.equal(element('component-base-confirmation').hidden,true);
@@ -160,5 +196,5 @@ const flush=()=>new Promise(setImmediate);
   assert(html.includes('<script src="/components-ui.js" defer></script><script src="/dashboard.js" defer></script>'));
   assert(html.includes('mh-clear-download-proxy'));assert(dashboard.includes("delete s.download_proxy_configured"));
   console.log('PASS integration: operation refresh/recovery, independent form draft, script order and safe proxy controls');
-  console.log('20 component UI test groups passed.');
+  console.log('All component UI test groups passed.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
