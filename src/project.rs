@@ -46,14 +46,19 @@ pub struct DownloadProfile {
 impl DownloadProfile {
     pub(crate) fn component_client(&self) -> Result<reqwest::Client, &'static str> {
         // The OSS origin is fixed by the component catalog; no ambient proxy or redirect.
-        let mut builder = reqwest::Client::builder().no_proxy().https_only(true)
-            .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(180))
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("Meridian/", env!("CARGO_PKG_VERSION")));
         if let Some(endpoint) = &self.proxy {
             let mut proxy = reqwest::Proxy::all(endpoint).map_err(|_| "下载代理配置无效")?;
-            if let Some((username,password)) = &self.credentials { proxy=proxy.basic_auth(username,password); }
-            builder=builder.proxy(proxy);
+            if let Some((username, password)) = &self.credentials {
+                proxy = proxy.basic_auth(username, password);
+            }
+            builder = builder.proxy(proxy);
         }
         builder.build().map_err(|_| "无法创建组件下载连接")
     }

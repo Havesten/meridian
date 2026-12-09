@@ -11,6 +11,8 @@ let accessCaptcha = null;
 let accessBusy = false;
 let pendingCaptchaResult = null;
 let passwordBusy = false;
+let programMaintenanceChoice = '';
+let programMaintenanceBusy = false;
 let lastCoreTraffic = null;
 let projectVersion = null;
 let projectVersionLoading = null;
@@ -26,7 +28,7 @@ const readHealth = new Map();
 const pendingOperations = new Map();
 const operationWaiters = new Map();
 const operationStorageKey = 'meridian.operations.v1';
-const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules','/api/project/update/download':'project-download','/api/components/install':'components','/api/components/config':'components','/api/components/tun':'components'};
+const operationKinds = {'/api/mihomo/settings/patch':'settings','/api/mihomo/settings':'settings','/api/mihomo/action':'core','/api/mihomo/quanx/update':'quanx','/api/mihomo/provider/update':'provider','/api/mihomo/select':'selection','/api/mihomo/delay':'test','/api/mihomo/ad-rules/toggle':'ads','/api/mihomo/ad-rules/validate':'ads','/api/mihomo/ad-rules/import':'ads','/api/mihomo/ad-block-records/clear':'records','/api/access':'access','/api/rules/providers/refresh':'rules','/api/project/update/download':'project-download','/api/components/install':'components','/api/components/config':'components','/api/components/tun':'components','/api/components/uninstall':'components','/api/program/cache/clear':'maintenance','/api/program/defaults/restore':'maintenance'};
 const element = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSpeed = value => { if (!Number.isFinite(value)) return '—'; const n=Math.max(0,value);return n<1024?Math.round(n)+' B/s':n<1048576?(n/1024).toFixed(1)+' KB/s':(n/1048576).toFixed(2)+' MB/s'; };
@@ -64,7 +66,55 @@ function renderOperationState(){
   text.textContent=pendingOperations.size?(operationWaiters.size?'操作正在执行，请稍候。':'操作结果待确认，请查询进度，勿重复提交。'):operationNotice;
   button.hidden=!pendingOperations.size;button.disabled=operationWaiters.size>0||restoringOperations;
   updatePackageControls();
+  renderProgramMaintenanceControls();
   if(typeof renderComponentControls==='function')renderComponentControls();
+}
+function programMaintenanceLocked(){
+  return programMaintenanceBusy||pendingOperations.size>0||!!mihomoSavePromise||quanxUpdating||accessBusy||
+    (typeof componentBusy!=='undefined'&&(componentBusy||componentUncertain||componentReadFailed))||
+    (typeof componentHasActiveDownload==='function'&&componentHasActiveDownload());
+}
+function renderProgramMaintenanceControls(){
+  const locked=programMaintenanceLocked();
+  for(const id of ['program-cache-clear','program-defaults-restore','program-maintenance-confirm','program-maintenance-cancel']){const button=element(id);if(button)button.disabled=locked;}
+}
+function cancelProgramMaintenance(){
+  if(programMaintenanceBusy)return;programMaintenanceChoice='';element('program-maintenance-confirmation').hidden=true;
+}
+function requestProgramMaintenance(kind){
+  if(!['cache','defaults'].includes(kind)||programMaintenanceLocked()){toast('请先等待当前操作完成并获取组件状态。');return;}
+  programMaintenanceChoice=kind;
+  element('program-maintenance-warning').textContent=kind==='cache'
+    ?'清除 Meridian 组件下载残留和未使用的旧组件文件，释放程序缓存。保留正在使用的组件、数据库、账号、订阅、规则和统计数据。此操作无法撤销。'
+    :'恢复 Meridian 的 DNS、路由与定时设置，清空订阅、规则源和策略组；停止代理、LAN 接管及组件自启。保留登录与公网安全设置、代理账号、LAN 接口、程序和数据路径、已安装组件。自定义广告规则文件保留但停用。此操作无法撤销。';
+  element('program-maintenance-confirmation').hidden=false;renderProgramMaintenanceControls();
+}
+async function confirmProgramMaintenance(){
+  const kind=programMaintenanceChoice;if(!['cache','defaults'].includes(kind)||programMaintenanceLocked())return;
+  if(!window.confirm(kind==='cache'?'再次确认：仅清除 Meridian 下载残留和未使用的旧组件缓存？':'再次确认恢复默认？这会清空 Meridian 订阅、规则源和策略组，并停止代理与接管。'))return;
+  programMaintenanceBusy=true;renderProgramMaintenanceControls();
+  const status=element('program-maintenance-status');status.textContent=kind==='cache'?'正在清除程序缓存…':'正在恢复默认设置…';
+  try{
+    const response=await apiFetch(kind==='cache'?'/api/program/cache/clear':'/api/program/defaults/restore',{method:'POST',body:JSON.stringify({confirmed:true})});
+    const data=await response.json();if(!response.ok||data.ok===false)throw new Error(data.error||'程序维护失败');
+    if(kind==='defaults')acceptProgramDefaults(data);
+    else if(data.settings)acceptSavedMihomoSettings(data,mhSavedSettings||{},new Map());
+    if(Array.isArray(data.components)&&typeof acceptComponentState==='function')acceptComponentState(data);
+    if(kind==='defaults'){
+      if(typeof componentTunDirty!=='undefined')componentTunDirty=false;
+      if(typeof loadComponents==='function')await loadComponents(true);
+      status.textContent='已恢复默认。代理、LAN 接管和组件自启已停止；保留项见上方说明。';
+    }else status.textContent='已清除 '+Number(data.removed_files||0)+' 个缓存文件，释放 '+fmtMaintenanceBytes(data.removed_bytes)+'。';
+    programMaintenanceChoice='';element('program-maintenance-confirmation').hidden=true;toast(kind==='cache'?'程序缓存已清除':'已恢复默认');
+  }catch(error){status.textContent=error.message+'。如结果待确认，请查询进度，勿重复提交。';}
+  finally{programMaintenanceBusy=false;renderProgramMaintenanceControls();}
+}
+function fmtMaintenanceBytes(value){const bytes=Math.max(0,Number(value)||0);return bytes<1048576?(bytes/1024).toFixed(1)+' KiB':(bytes/1048576).toFixed(1)+' MiB';}
+function acceptProgramDefaults(data){
+  // A confirmed reset replaces the entire draft, including hidden form tabs.
+  if(typeof componentTunDirty!=='undefined')componentTunDirty=false;
+  if(data.settings){mhSavedSettings=structuredClone(data.settings);renderMihomoSettings(structuredClone(data.settings));}
+  if(data.status)renderMihomoStatus(data.status);
 }
 function waitManagementOperation(id){
   if(operationWaiters.has(id))return operationWaiters.get(id);
@@ -90,11 +140,12 @@ async function resumeManagementOperations(){
       try{const kind=pendingOperations.get(id)?.kind,response=await waitManagementOperation(id);let data=await response.json();
         if(!response.ok||!data.ok)throw new Error(data.error||'操作未完成，请获取状态');
         data=await refreshOperationResult(kind,data);
-        if(data.settings)acceptSavedMihomoSettings(data,mhSavedSettings||{},new Map());else if(data.status)renderMihomoStatus(data.status);
+        if(data.defaults_restored===true)acceptProgramDefaults(data);
+        else if(data.settings)acceptSavedMihomoSettings(data,mhSavedSettings||{},new Map());else if(data.status)renderMihomoStatus(data.status);
         if(data.runtime)acceptMihomoRuntime(data.runtime);if(data.ad_rules)renderAdRulesState(data.ad_rules);
         if(data.providers&&kind==='rules')renderRuleProviders(data.providers,data.error);
         if(kind==='project-download')acceptDownloadedPackage(data);
-        if(kind==='components'&&typeof acceptComponentState==='function')acceptComponentState(data);
+        if((kind==='components'||kind==='maintenance')&&Array.isArray(data.components)&&typeof acceptComponentState==='function')acceptComponentState(data);
         operationNotice='操作已完成。';
       }catch(error){operationNotice=error.message;}
     }));
@@ -130,7 +181,7 @@ async function apiFetch(url,options={}){
 }
 async function refreshOperationResult(kind,data){
   if(!data.refresh_required)return data;
-  const url=kind==='components'?'/api/components':kind==='project-download'?'/api/project/update/status':kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
+  const url=(kind==='components'||kind==='maintenance')?'/api/components':kind==='project-download'?'/api/project/update/status':kind==='rules'?'/api/rules/providers':kind==='access'?'/api/access':['provider','selection','test'].includes(kind)?'/api/mihomo/runtime':'/api/mihomo';
   try{const response=await apiFetch(url),current=await response.json();if(!response.ok||current.ok===false)throw new Error();return {...data,...current,refresh_required:true,result_omitted:true};}
   catch(_){throw new Error('操作已完成，最新状态待确认。请获取状态，勿重复提交');}
 }
@@ -553,8 +604,8 @@ function saveMihomoSettings(silent=false) {
 }
 async function performMihomoSettingsSave(silent=false) {
   if(typeof componentLoading!=='undefined'&&componentLoading)await componentLoading;
-  if(typeof componentBusy!=='undefined'&&(componentBusy||componentUncertain||componentReadFailed)){const message='组件操作或状态待确认，请先获取组件状态。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
-  if([...pendingOperations.values()].some(operation=>['settings','quanx','core','components'].includes(operation.kind))){const message='配置操作结果待确认，请查询进度。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
+  if(programMaintenanceBusy||typeof componentBusy!=='undefined'&&(componentBusy||componentUncertain||componentReadFailed)){const message='程序维护或组件操作结果待确认，请先获取组件状态。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
+  if([...pendingOperations.values()].some(operation=>['settings','quanx','core','components','maintenance'].includes(operation.kind))){const message='配置操作结果待确认，请查询进度。';element('mihomo-error').textContent=message;element('settings-save-state').textContent=message;return false;}
   const settings = readMihomoSettings();
   if(settings.redirect_enabled&&typeof componentRequireLanRedirect==='function'&&!componentRequireLanRedirect()){const message=componentLanConflictReason();element('mihomo-error').textContent=message;element('settings-save-state').textContent='配置尚未保存。';return false;}
   if (settings.lan_interface !== undefined && !validMihomoLanInterface(settings.lan_interface)) {
@@ -696,7 +747,10 @@ async function refresh(force=false) {
     const cpuSub=element('s-cpu-sub');if(cpuSub)cpuSub.textContent=Number(s.sys_cpu_coverage_secs)>0?'有效采样 '+formatSampleCoverage(s.sys_cpu_coverage_secs)+' / 24 小时':'开始采样后显示平均值';
     element('s-mem-sub').textContent=memory===null?'内存使用情况不可用':memory.toFixed(1)+'% 已用';
     const temperature=typeof s.sys_temperature_celsius==='number'&&Number.isFinite(s.sys_temperature_celsius)?s.sys_temperature_celsius:null;
-    const temperatureCard=element('s-temperature-card');if(temperatureCard){temperatureCard.hidden=temperature===null;if(temperature!==null)element('s-temperature').textContent=Math.round(temperature)+' °C';}
+    const temperatureLabel=typeof s.sys_temperature_label==='string'&&s.sys_temperature_label.trim()?s.sys_temperature_label.trim():'温度';
+    const temperatureSourceKey=typeof s.sys_temperature_source==='string'?s.sys_temperature_source.trim():'';
+    const temperatureSource=({thermal:'thermal',hwmon:'hwmon',proc_tempsensor:'厂商温度接口'})[temperatureSourceKey]||'';
+    const temperatureCard=element('s-temperature-card');if(temperatureCard){temperatureCard.hidden=false;element('s-temperature-label').textContent=temperatureLabel;element('s-temperature').textContent=temperature===null?'未检测到':Math.round(temperature)+' °C';element('s-temperature-source').textContent=temperatureSource?'来源：'+temperatureSource:'';}
     element('s-rss').textContent=s.rss_kb?(s.rss_kb/1024).toFixed(1)+' MiB':'—';
     element('s-up-time').textContent=fmtTime(s.uptime_secs);
     element('default-pw-warn').hidden=!s.is_default_password;
@@ -799,7 +853,7 @@ async function submitAccess(payload,captcha){
 }
 
 // Only fixed, named actions are dispatched. Attribute contents are never evaluated as code.
-const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate};
+const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate,requestProgramMaintenance,cancelProgramMaintenance,confirmProgramMaintenance};
 if(typeof componentActions==='object')Object.assign(actions,componentActions);
 function dispatchCommand(target){
   const match=/^([A-Za-z][A-Za-z0-9]*)\((.*)\)$/.exec(target.dataset.command||'');if(!match||!Object.prototype.hasOwnProperty.call(actions,match[1]))return;

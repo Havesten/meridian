@@ -64,10 +64,15 @@ impl SharedOutcome {
             };
         }
         if (200..300).contains(&code) {
-            Self::small(
-                code,
-                json!({"ok":true,"result_omitted":true,"refresh_required":true}),
-            )
+            let mut omitted = json!({"ok":true,"result_omitted":true,"refresh_required":true});
+            // A completed reset must still discard browser drafts when its
+            // full snapshot is too large to retain for later polling.
+            if value.get("ok").and_then(Value::as_bool) == Some(true)
+                && value.get("defaults_restored").and_then(Value::as_bool) == Some(true)
+            {
+                omitted["defaults_restored"] = Value::Bool(true);
+            }
+            Self::small(code, omitted)
         } else {
             Self::small(
                 code,
@@ -345,6 +350,51 @@ pub(super) fn operations() -> &'static Operations {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn oversized_defaults_restore_keeps_committed_reset_marker_when_polled() {
+        let registry = Operations::with_limits(Duration::from_secs(60), 256, 400);
+        let operation = registry
+            .start("owner", async {
+                (
+                    200,
+                    json!({"ok":true,"defaults_restored":true,"snapshot":"x".repeat(4096)}),
+                )
+            })
+            .unwrap();
+        operation.wait_shared(Duration::from_secs(1)).await;
+        let (code, body) = registry.poll("owner", &operation.id);
+        assert_eq!(code, 200);
+        assert_eq!(
+            body,
+            json!({"ok":true,"result_omitted":true,"refresh_required":true,"defaults_restored":true})
+        );
+    }
+
+    #[test]
+    fn oversized_other_results_do_not_claim_defaults_were_restored() {
+        for (code, ok, marker) in [
+            (200, json!(true), json!(false)),
+            (200, json!(true), json!("true")),
+            (200, json!(true), Value::Null),
+            (200, json!(false), json!(true)),
+            (200, Value::Null, json!(true)),
+            (400, json!(true), json!(true)),
+            (500, json!(false), json!(true)),
+        ] {
+            let result = SharedOutcome::from_outcome(
+                (
+                    code,
+                    json!({"ok":ok,"defaults_restored":marker,"snapshot":"x".repeat(4096)}),
+                ),
+                256,
+            );
+            let (returned_code, body) = result.into_legacy();
+            assert_eq!(returned_code, code);
+            assert_eq!(body["result_omitted"], true);
+            assert!(body.get("defaults_restored").is_none(), "{code}: {body}");
+        }
+    }
 
     #[tokio::test]
     async fn result_bytes_are_shared_capped_and_reclaimed_without_polling() {

@@ -179,7 +179,11 @@ impl AppState {
             .map(normalize_outbound_group)
             .collect();
         let metrics_path = state_path.as_deref().map(|path| {
-            crate::storage::application_db_path(std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new(".")))
+            crate::storage::application_db_path(
+                std::path::Path::new(path)
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )
         });
         Self {
             started_at: Instant::now(),

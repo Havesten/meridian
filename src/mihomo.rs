@@ -17,10 +17,12 @@ use tokio::task::JoinSet;
 
 #[path = "mihomo_ad_rules.rs"]
 mod ad_rules;
-#[path = "mihomo_control.rs"]
-mod control;
 #[path = "components.rs"]
 mod components;
+#[path = "mihomo_control.rs"]
+mod control;
+#[path = "program_maintenance.rs"]
+mod program_maintenance;
 
 const DEFAULT_MIXED_PORT: u16 = 2335;
 const DEFAULT_REDIR_PORT: u16 = 12346;
@@ -368,7 +370,10 @@ impl MihomoManager {
         if let Some(object) = view.as_object_mut() {
             object.remove("proxy_password");
             object.remove("download_proxy");
-            object.insert("download_proxy_configured".into(), json!(download_configured));
+            object.insert(
+                "download_proxy_configured".into(),
+                json!(download_configured),
+            );
             object.insert("proxy_password_configured".into(), json!(configured));
         }
         view
@@ -393,7 +398,9 @@ impl MihomoManager {
         } else {
             &cache.rules
         };
-        let base = self.component_render(self.add_controller_config(render_config_with_quanx(settings, rules)?)?)?;
+        let base = self.component_render(
+            self.add_controller_config(render_config_with_quanx(settings, rules)?)?,
+        )?;
         let mut config: Value =
             serde_json::from_slice(&base).map_err(|_| "生成 Mihomo 配置失败".to_string())?;
         config["log-level"] = json!(if ad_path.is_some() { "info" } else { "warning" });
@@ -571,7 +578,8 @@ impl MihomoManager {
             let candidate =
                 self.render_for_settings_with_ad_path(&settings, Some(&relative_path))?;
             write_private_atomic(&candidate_config, &candidate)?;
-            self.validate_component_candidate(&settings, &candidate_config, Duration::from_secs(8)).await
+            self.validate_component_candidate(&settings, &candidate_config, Duration::from_secs(8))
+                .await
         }
         .await;
         let _ = fs::remove_file(&candidate_config);
@@ -656,10 +664,18 @@ impl MihomoManager {
     pub async fn patch_settings(&self, mut patch: Map<String, Value>) -> Result<(), String> {
         let _transition = self.transition.lock().await;
         let clear_download = match patch.remove("clear_download_proxy") {
-            None => false, Some(Value::Bool(clear)) => clear, _ => return Err("清除下载代理选项必须是布尔值".into()),
+            None => false,
+            Some(Value::Bool(clear)) => clear,
+            _ => return Err("清除下载代理选项必须是布尔值".into()),
         };
-        if clear_download { patch.insert("download_proxy".into(),json!("")); }
-        else if patch.get("download_proxy").is_some_and(|v|v.as_str()==Some("")) {patch.remove("download_proxy");}
+        if clear_download {
+            patch.insert("download_proxy".into(), json!(""));
+        } else if patch
+            .get("download_proxy")
+            .is_some_and(|v| v.as_str() == Some(""))
+        {
+            patch.remove("download_proxy");
+        }
         let clear_password = match patch.remove("clear_proxy_password") {
             None => false,
             Some(Value::Bool(clear)) => clear,
@@ -773,9 +789,16 @@ impl MihomoManager {
         }
         let candidate_path = self.config_path.with_extension("yaml.new");
         write_private_atomic(&candidate_path, &candidate)?;
-        if !(old.enabled && !next.enabled) && Path::new(&next.binary_path).is_file() {
-            if let Err(error) =
-                self.validate_component_candidate(&next, &candidate_path, validation_timeout).await
+        // Validate a newly selected core even while it is disabled so a bad
+        // binary cannot be saved accidentally. Default restoration passes a
+        // forced transition with the target disabled and intentionally skips
+        // this check, allowing recovery when the old core is missing.
+        if (next.enabled || (!force_restart && core_changed))
+            && Path::new(&next.binary_path).is_file()
+        {
+            if let Err(error) = self
+                .validate_component_candidate(&next, &candidate_path, validation_timeout)
+                .await
             {
                 let _ = fs::remove_file(&candidate_path);
                 return Err(error);
@@ -1161,11 +1184,13 @@ impl MihomoManager {
             .map_err(|e| format!("create Mihomo data directory: {}", e))?;
         let config = self.render_for_settings(&settings)?;
         write_private_atomic(&self.config_path, &config)?;
-        self.validate_component_candidate(&settings, &self.config_path, Duration::from_secs(90)).await?;
+        self.validate_component_candidate(&settings, &self.config_path, Duration::from_secs(90))
+            .await?;
 
         let mut command = Command::new(binary);
         self.component_command_env(&mut command)?;
-        let mut child = command.arg("-d")
+        let mut child = command
+            .arg("-d")
             .arg(&settings.data_dir)
             .arg("-f")
             .arg(&self.config_path)
@@ -1360,12 +1385,17 @@ impl MihomoManager {
             imported_rule_count: compiled.len(),
             skipped_rule_count: skipped_count,
         };
-        let candidate = self.component_render(self.add_controller_config(render_config_with_quanx(&next, &compiled)?)?)?;
+        let candidate = self.component_render(
+            self.add_controller_config(render_config_with_quanx(&next, &compiled)?)?,
+        )?;
         fs::create_dir_all(&self.home).map_err(|e| format!("create Mihomo directory: {}", e))?;
         let candidate_path = self.config_path.with_extension("yaml.new");
         write_private_atomic(&candidate_path, &candidate)?;
         if Path::new(&next.binary_path).is_file() {
-            if let Err(error) = self.validate_component_candidate(&next, &candidate_path, Duration::from_secs(90)).await {
+            if let Err(error) = self
+                .validate_component_candidate(&next, &candidate_path, Duration::from_secs(90))
+                .await
+            {
                 let _ = fs::remove_file(&candidate_path);
                 *self.quanx_last_error.write().unwrap() = error.clone();
                 return Err(error);

@@ -81,9 +81,13 @@ async fn scheduling_only_save_persists_without_revalidating_or_rewriting_config(
     let restored = MihomoManager::new(&home, "test-if-missing".into());
     assert_eq!(restored.settings().daily_restart_time, "05:30");
     assert_eq!(restored.settings().quanx_update_interval_hours, 12);
-    // A forced apply must still validate, even with identical settings.
+    // A forced apply that enables the core must validate its target binary.
+    // Disabled default restoration deliberately skips this check so recovery
+    // still works when the previously configured core is missing.
+    let mut enable = manager.settings();
+    enable.enabled = true;
     let error = manager
-        .apply_settings_unlocked(manager.settings(), true)
+        .apply_settings_unlocked(enable, true)
         .await
         .unwrap_err();
     assert!(error.contains("配置校验未通过"));

@@ -10,6 +10,7 @@ let componentDirectoriesLoaded = false;
 let componentDirectories = [];
 let componentCardsInitialized = false;
 let componentConfirmation = '';
+let componentUninstallConfirmation = '';
 let componentTunDirty = false;
 let componentTunBaseline = null;
 let componentCapabilityKey = '';
@@ -34,17 +35,17 @@ function componentBytes(value){
   return (bytes/1073741824).toFixed(1)+' GiB';
 }
 function componentById(id){return componentState?.components?.find(item=>item.id===id)||null;}
-function componentDownloadActive(download){return !!download&&['downloading','verifying','installing'].includes(download.phase);}
+function componentDownloadActive(download){return !!download&&['downloading','saving','verifying','installing'].includes(download.phase);}
 function componentHasActiveDownload(){return componentState?.components?.some(item=>componentDownloadActive(item.download))===true;}
 function renderComponentDownload(id){
   const download=componentById(id)?.download,box=element('component-'+id+'-download-status'),bar=element('component-'+id+'-progress'),text=element('component-'+id+'-progress-text');
   if(!box||!bar||!text)return;box.hidden=!download;if(!download)return;
   const received=Math.max(0,Number(download.received_bytes)||0),total=Math.max(0,Number(download.total_bytes)||0),done=download.phase==='completed';
   const percent=done?100:total>0?Math.min(100,received/total*100):0;
-  bar.max=100;if(total>0||done)bar.value=percent;else bar.removeAttribute('value');
+  bar.max=100;if(done||download.phase==='downloading'&&total>0)bar.value=percent;else bar.removeAttribute('value');
   const transferred=componentBytes(received)+(total>0?' / '+componentBytes(total):'');
   const speed=componentBytes(Math.max(0,Number(download.bytes_per_second)||0))+'/s';
-  const labels={verifying:'正在校验组件…',installing:'校验通过，正在安装…',completed:'安装完成',failed:download.error||'下载或安装失败，请重试。'};
+  const labels={saving:'正在保存组件文件…',verifying:'正在校验组件…',installing:'校验通过，正在安装…',completed:'安装完成',failed:download.error||'下载或安装失败，请重试。'};
   text.textContent=download.phase==='downloading'?(received===0?'正在连接… · ':'')+percent.toFixed(1)+'% · '+transferred+' · '+speed:labels[download.phase]||'正在准备…';
   if(componentProgressReadFailed&&componentDownloadActive(download))text.textContent+=' · 连接中断，等待更新';
   box.classList.toggle('error-text',download.phase==='failed');box.setAttribute('aria-busy',String(componentDownloadActive(download)));
@@ -63,7 +64,10 @@ async function pollComponentProgress(){
     if(generation!==componentProgressGeneration)return;
     componentProgressReadFailed=false;
     const finished=componentHasActiveDownload()&&!data.components.some(item=>componentDownloadActive(item.download));
-    if(finished&&!componentBusy){acceptComponentState(data);return;}
+    // The operation response may still be in flight after installation has
+    // completed. Accept its terminal snapshot now; the mutation/pending lock
+    // remains active until the operation result is confirmed.
+    if(finished){acceptComponentState(data);return;}
     for(const item of data.components){const current=componentById(item.id);if(current)current.download=item.download||null;}
   }catch(_){if(generation===componentProgressGeneration)componentProgressReadFailed=true;}
   finally{componentProgressReading=false;for(const id of Object.keys(componentDefinitions))renderComponentDownload(id);renderComponentControls();scheduleComponentProgress();}
@@ -75,8 +79,8 @@ function componentRequiredSpace(item){
 function componentReusableCache(check,path){
   return check?.cache_available===true&&check.path===path;
 }
-function componentPending(){return typeof pendingOperations!=='undefined'&&[...pendingOperations.values()].some(operation=>['components','settings','core','quanx','ads'].includes(operation.kind));}
-function componentLocked(){return componentBusy||!!componentLoading||componentUncertain||componentReadFailed||componentPending()||componentHasActiveDownload()||(typeof mihomoSavePromise!=='undefined'&&!!mihomoSavePromise);}
+function componentPending(){return typeof pendingOperations!=='undefined'&&[...pendingOperations.values()].some(operation=>['components','maintenance','settings','core','quanx','ads'].includes(operation.kind));}
+function componentLocked(){return componentBusy||!!componentLoading||componentUncertain||componentReadFailed||componentPending()||componentHasActiveDownload()||(typeof mihomoSavePromise!=='undefined'&&!!mihomoSavePromise)||(typeof programMaintenanceBusy!=='undefined'&&programMaintenanceBusy);}
 function componentDirectoryDraft(id){
   if(!componentDirectoryDrafts.has(id))componentDirectoryDrafts.set(id,{path:'',dirty:false,check:null,checking:false,generation:0});
   return componentDirectoryDrafts.get(id);
@@ -96,9 +100,10 @@ function initializeComponentCards(){
       '<div><span id="component-'+id+'-autostart-label">开机自启</span><label class="switch"><input id="component-'+id+'-autostart" data-component-toggle="'+id+'" data-component-field="auto_start" type="checkbox" aria-labelledby="component-'+id+'-name component-'+id+'-autostart-label" disabled><span></span></label></div></div>'+
       '<p class="component-restriction muted mh-caption" id="component-'+id+'-restriction">'+item.restriction+'</p>'+
       '<div id="component-'+id+'-confirmation" class="component-confirmation" hidden><p class="mh-caption">将启用组件管理并切换基础核心，当前网络连接可能中断。</p><div class="btn-row"><button type="button" class="sm" data-command="confirmComponentEnable()">确认启用</button><button type="button" class="sec sm" data-command="cancelComponentEnable()">取消</button></div></div>'+
+      '<div id="component-'+id+'-uninstall-confirmation" class="component-confirmation" hidden><p class="error-text mh-caption">卸载将删除'+item.name+'的程序文件并关闭其开机自启。相关功能将不可用，需重新安装后才能使用。组件配置保留；请先停止组件。</p><div class="btn-row"><button type="button" class="danger sm" data-command="confirmComponentUninstall()">继续卸载</button><button type="button" class="sec sm" data-command="cancelComponentUninstall()">取消</button></div></div>'+
       '<details class="component-download"><summary>下载与存储</summary><div class="mh-field"><label for="component-'+id+'-preset">存储位置</label><select id="component-'+id+'-preset" data-component-preset="'+id+'"><option value="">选择目录</option></select></div>'+
       '<div class="mh-field"><label for="component-'+id+'-directory">下载目录</label><input id="component-'+id+'-directory" data-component-directory="'+id+'" type="text" autocomplete="off" spellcheck="false" placeholder="填写设备上的持久目录" aria-describedby="component-'+id+'-space"><p id="component-'+id+'-space" class="muted mh-caption" role="status">请选择目录并检查。</p></div>'+
-      '<div class="btn-row"><button type="button" id="component-'+id+'-check" class="sec sm" data-command="checkComponentDirectory(&#39;'+id+'&#39;)" disabled>检查目录</button><button type="button" id="component-'+id+'-install" class="sm" data-command="installComponent(&#39;'+id+'&#39;)" disabled>下载并安装</button></div>'+
+      '<div class="btn-row"><button type="button" id="component-'+id+'-check" class="sec sm" data-command="checkComponentDirectory(&#39;'+id+'&#39;)" disabled>检查目录</button><button type="button" id="component-'+id+'-install" class="sm" data-command="installComponent(&#39;'+id+'&#39;)" disabled>下载并安装</button><button type="button" id="component-'+id+'-uninstall" class="danger sm" data-command="beginComponentUninstall(&#39;'+id+'&#39;)" disabled>卸载组件</button></div>'+
       '</details><div id="component-'+id+'-download-status" class="component-download-status" hidden><progress id="component-'+id+'-progress" max="100" value="0" aria-label="'+item.name+'下载进度"></progress><p id="component-'+id+'-progress-text" class="mh-caption" role="status" aria-live="polite"></p></div><p id="component-'+id+'-error" class="error-text mh-caption" role="alert"></p>'+
     '</article>'
   ).join('');
@@ -130,25 +135,33 @@ function componentCanInstall(id){
     Number.isFinite(Number(item?.size_bytes))&&Number(item.size_bytes)>0&&(reusable||
       (Number.isFinite(Number(check.free_bytes))&&Number(check.free_bytes)>=componentRequiredSpace(item)));
 }
+function componentInstallationRecorded(item){return typeof item?.installation_recorded==='boolean'?item.installation_recorded:item?.installed===true;}
+function componentUninstallBlockedReason(id){
+  const item=componentById(id);
+  if(!componentDefinitions[id]||!componentInstallationRecorded(item))return '组件尚未安装。';
+  if(item.enabled||item.running)return '请先停止该组件，再卸载。';
+  if(id==='base'&&componentState.components.some(dependency=>dependency.id!=='base'&&(dependency.enabled||dependency.running||dependency.auto_start)))return '请先关闭 QUIC 组和 TUN 组的运行与开机自启，再卸载基础代理组。';
+  return '';
+}
 function renderComponentControls(){
   if(!componentCardsInitialized)return;
   const base=componentById('base'),locked=componentLocked(),known=!!componentState;
   const dependentEnabled=componentState?.components?.some(item=>item.id!=='base'&&(item.enabled||item.running));
   const dependentAutomatic=componentState?.components?.some(item=>item.id!=='base'&&item.auto_start);
   for(const id of Object.keys(componentDefinitions)){
-    const item=componentById(id),draft=componentDirectoryDraft(id),installed=item?.installed===true;
+    const item=componentById(id),draft=componentDirectoryDraft(id),installed=item?.installed===true,recorded=componentInstallationRecorded(item);
     const enable=element('component-'+id+'-enabled'),automatic=element('component-'+id+'-autostart');
     if(enable){
       const dependencyMissing=id!=='base'&&(!base?.installed||!base?.enabled||!base?.running);
       const redirectConflict=id==='tun'&&!item?.enabled&&componentLanRedirectActive();
       enable.checked=item?.enabled===true;
-      enable.disabled=!known||locked||!installed||(dependencyMissing&&!item?.enabled)||(id==='base'&&item?.enabled&&!!dependentEnabled)||!!redirectConflict;
-      enable.title=!installed?'请先下载并安装组件':id==='base'&&dependentEnabled?'请先关闭 QUIC 组和 TUN 组':redirectConflict?'请先关闭 LAN 透明接管':dependencyMissing?'请先启动基础代理组':'';
+      enable.disabled=!known||locked||(!installed&&!item?.enabled)||(dependencyMissing&&!item?.enabled)||(id==='base'&&item?.enabled&&!!dependentEnabled)||!!redirectConflict;
+      enable.title=id==='base'&&item?.enabled&&dependentEnabled?'请先关闭 QUIC 组和 TUN 组':!installed&&!item?.enabled?'请先下载并安装组件':redirectConflict?'请先关闭 LAN 透明接管':dependencyMissing&&!item?.enabled?'请先启动基础代理组':'';
     }
     if(automatic){
       const needsActivation=!componentState?.managed,dependencyMissing=id!=='base'&&!base?.auto_start&&!item?.auto_start,dependentConflict=id==='base'&&item?.auto_start&&dependentAutomatic,redirectConflict=id==='tun'&&!item?.auto_start&&componentLanRedirectActive();
-      automatic.checked=item?.auto_start===true;automatic.disabled=!known||locked||!installed||needsActivation||dependencyMissing||!!dependentConflict||!!redirectConflict;
-      automatic.title=!installed?'请先下载并安装组件':needsActivation?'请先启用基础代理组完成切换':dependencyMissing?'请先开启基础代理组的开机自启':dependentConflict?'请先关闭 QUIC 组和 TUN 组的开机自启':redirectConflict?'请先关闭 LAN 透明接管':'';
+      automatic.checked=item?.auto_start===true;automatic.disabled=!known||locked||(!installed&&!item?.auto_start)||(needsActivation&&!item?.auto_start)||dependencyMissing||!!dependentConflict||!!redirectConflict;
+      automatic.title=dependentConflict?'请先关闭 QUIC 组和 TUN 组的开机自启':!installed&&!item?.auto_start?'请先下载并安装组件':needsActivation&&!item?.auto_start?'请先启用基础代理组完成切换':dependencyMissing?'请先开启基础代理组的开机自启':redirectConflict?'请先关闭 LAN 透明接管':'';
     }
     const restriction=element('component-'+id+'-restriction');if(restriction)restriction.textContent=componentDefinitions[id].restriction+(id==='base'&&!componentState?.managed&&installed?' 开机自启须先启用基础代理组完成切换。':'');
     const input=element('component-'+id+'-directory'),select=element('component-'+id+'-preset');
@@ -158,6 +171,8 @@ function renderComponentControls(){
     const lowSpace=!!draft.check&&draft.check.writable===true&&draft.check.persistent===true&&!reusable&&required!==null&&Number(draft.check.free_bytes)<required;
     const install=element('component-'+id+'-install');if(install){install.disabled=!componentCanInstall(id);install.textContent=reusable?'从本地缓存安装':installed?'重新下载并安装':'下载并安装';install.title=!item?.download_available&&!reusable?'当前架构的组件暂不可下载':'';}
     const confirmation=element('component-'+id+'-confirmation');if(confirmation)confirmation.hidden=componentConfirmation!==id;
+    const uninstall=element('component-'+id+'-uninstall');if(uninstall){const reason=componentUninstallBlockedReason(id);uninstall.disabled=!known||locked||!!reason;uninstall.title=reason;uninstall.hidden=!recorded;}
+    const uninstallConfirmation=element('component-'+id+'-uninstall-confirmation');if(uninstallConfirmation)uninstallConfirmation.hidden=componentUninstallConfirmation!==id||!recorded;
     const space=element('component-'+id+'-space');if(space){space.textContent=componentSpaceText(draft.check)+(reusable?' · 已校验本地缓存，无需重新下载':lowSpace?' · 空间不足，下载至少需要 '+componentBytes(required):'');space.classList.toggle('error-text',!!draft.check&&(draft.check.writable!==true||draft.check.persistent!==true||lowSpace));}
   }
   const tun=componentById('tun'),tunAvailable=!!tun?.installed&&!locked;
@@ -166,6 +181,7 @@ function renderComponentControls(){
   const refresh=element('components-refresh');if(refresh)refresh.disabled=componentBusy||!!componentLoading;
   for(const button of document.querySelectorAll('#components-panel .component-confirmation button'))button.disabled=locked;
   applyComponentAvailability();
+  if(typeof renderProgramMaintenanceControls==='function')renderProgramMaintenanceControls();
 }
 function readComponentTun(){return {interface_name:element('component-tun-interface')?.value.trim()||'',stack:element('component-tun-stack')?.value||'system',auto_route:!!element('component-tun-auto-route')?.checked,strict_route:!!element('component-tun-strict-route')?.checked};}
 function renderComponentTun(tun){
@@ -181,8 +197,9 @@ function acceptComponentState(data){
   for(const id of Object.keys(componentDefinitions)){
     const item=componentById(id),draft=componentDirectoryDraft(id);if(!item)continue;
     if(!draft.dirty){draft.path=item.directory||draft.path;const input=element('component-'+id+'-directory');if(input)input.value=draft.path;}
-    const badge=element('component-'+id+'-state');badge.textContent=item.running?'运行中':!item.installed?'未安装':item.enabled?'启动异常':'已停止';
-    badge.className='badge '+(item.running?'ok':item.enabled?'warn':'dim');
+    const unhealthy=componentInstallationRecorded(item)&&!item.installed;
+    const badge=element('component-'+id+'-state');badge.textContent=item.running?'运行中':unhealthy?'安装异常':!item.installed?'未安装':item.enabled?'启动异常':'已停止';
+    badge.className='badge '+(item.running?'ok':unhealthy||item.enabled?'warn':'dim');
     element('component-'+id+'-size').textContent=componentBytes(item.size_bytes);
     element('component-'+id+'-required-space').textContent=componentBytes(componentRequiredSpace(item));
     element('component-'+id+'-installed-size').textContent=item.installed?componentBytes(item.installed_size_bytes):'—';
@@ -243,7 +260,7 @@ async function checkComponentDirectory(id){
   finally{if(generation===draft.generation)draft.checking=false;renderComponentControls();}
 }
 async function componentMutation(path,payload,message){
-  if(componentLocked())return null;componentBusy=true;componentConfirmation='';componentStatusMessage(message);renderComponentControls();
+  if(componentLocked())return null;componentBusy=true;componentConfirmation='';componentUninstallConfirmation='';componentStatusMessage(message);renderComponentControls();
   try{
     const response=await apiFetch(path,{method:'POST',body:JSON.stringify(payload)}),data=await response.json();if(!response.ok||data.ok===false)throw new Error(data.error||'组件操作未完成');
     if(Array.isArray(data.components))acceptComponentState(data);
@@ -270,15 +287,28 @@ async function installComponent(id){
 }
 function confirmComponentEnable(){const id=componentConfirmation;if(id)return changeComponentSetting(id,'enabled',true,true);}
 function cancelComponentEnable(){componentConfirmation='';renderComponentControls();}
+function beginComponentUninstall(id){
+  if(!componentDefinitions[id]||componentLocked())return;
+  const reason=componentUninstallBlockedReason(id);if(reason){componentStatusMessage(reason,true);return;}
+  componentConfirmation='';componentUninstallConfirmation=id;renderComponentControls();
+}
+function cancelComponentUninstall(){componentUninstallConfirmation='';renderComponentControls();}
+async function confirmComponentUninstall(){
+  const id=componentUninstallConfirmation;if(!id||componentLocked())return;
+  const reason=componentUninstallBlockedReason(id);if(reason){cancelComponentUninstall();componentStatusMessage(reason,true);return;}
+  if(!window.confirm('再次确认：卸载'+componentDefinitions[id].name+'？程序文件将被删除，相关功能需重新安装后才能恢复。'))return;
+  const result=await componentMutation('/api/components/uninstall',{id,confirmed:true},'正在卸载组件…');
+  if(result){const draft=componentDirectoryDraft(id);draft.check=null;draft.dirty=false;renderComponentControls();componentStatusMessage(componentDefinitions[id].name+'已卸载，配置已保留。');}
+}
 async function changeComponentSetting(id,field,value,confirmed=false){
   if(!componentDefinitions[id]||!['enabled','auto_start'].includes(field))return;
-  const item=componentById(id),base=componentById('base');if(componentLocked()||!item?.installed){renderComponentControls();return;}
+  const item=componentById(id),base=componentById('base');if(componentLocked()||!item||(!item.installed&&(value||!item[field]))){renderComponentControls();return;}
   if(field==='auto_start'&&value&&!componentState?.managed){componentStatusMessage('请先启用基础代理组完成切换，再设置开机自启。',true);renderComponentControls();return;}
   if(field==='auto_start'&&value&&id!=='base'&&!base?.auto_start){componentStatusMessage('请先开启基础代理组的开机自启。',true);renderComponentControls();return;}
   if(id==='base'&&!value&&componentState?.components?.some(dependency=>dependency.id!=='base'&&(field==='enabled'?(dependency.enabled||dependency.running):dependency.auto_start))){componentStatusMessage(field==='enabled'?'请先关闭 QUIC 组和 TUN 组。':'请先关闭 QUIC 组和 TUN 组的开机自启。',true);renderComponentControls();return;}
   if(field==='enabled'&&value&&id!=='base'&&(!base?.installed||!base?.enabled||!base?.running)){componentStatusMessage('请先启动基础代理组。',true);renderComponentControls();return;}
   if(value&&id==='tun'&&componentLanRedirectActive()){componentStatusMessage('请先关闭 LAN 透明接管，再启用 TUN 或设置其开机自启。',true);renderComponentControls();return;}
-  if(field==='enabled'&&value&&id==='base'&&!componentState?.managed&&!confirmed){componentConfirmation=id;renderComponentControls();return;}
+  if(field==='enabled'&&value&&id==='base'&&!componentState?.managed&&!confirmed){componentUninstallConfirmation='';componentConfirmation=id;renderComponentControls();return;}
   await componentMutation('/api/components/config',{id,[field]:!!value},field==='enabled'?(value?'正在启动组件…':'正在停止组件…'):'正在保存开机启动设置…');
 }
 async function saveComponentTun(){
@@ -318,7 +348,7 @@ function applyComponentAvailability(){
   if(legacyStart&&managed){legacyStart.disabled=true;legacyStart.title='请在基础代理组卡片中设置开机自启';}
   for(const id of ['mh-core-start','mh-core-stop']){const button=element(id);if(button){button.disabled=managed;button.title=managed?'请在基础代理组卡片中控制运行状态':'';}}
 }
-const componentActions={loadComponents:()=>loadComponents(true),checkComponentDirectory,installComponent,confirmComponentEnable,cancelComponentEnable,saveComponentTun};
+const componentActions={loadComponents:()=>loadComponents(true),checkComponentDirectory,installComponent,confirmComponentEnable,cancelComponentEnable,beginComponentUninstall,confirmComponentUninstall,cancelComponentUninstall,saveComponentTun};
 document.addEventListener('input',event=>{
   const input=event.target;if(input.dataset.componentDirectory)componentDirectoryChanged(input.dataset.componentDirectory,input.value);
   if(input.closest?.('#component-tun-settings'))componentTunDirty=true;

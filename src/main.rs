@@ -16,6 +16,7 @@ mod rule_tools;
 mod storage;
 mod sys;
 mod system_metrics;
+mod temperature;
 mod terminal;
 mod traffic;
 mod traffic_runtime;

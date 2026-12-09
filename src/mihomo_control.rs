@@ -308,10 +308,15 @@ impl<'de> Deserialize<'de> for CountOnlyConnectionList {
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
                 formatter.write_str("a connections array")
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> Result<Self::Value, A::Error> {
                 use serde::de::IgnoredAny;
                 let mut count = 0usize;
-                while sequence.next_element::<IgnoredAny>()?.is_some() { count = count.saturating_add(1); }
+                while sequence.next_element::<IgnoredAny>()?.is_some() {
+                    count = count.saturating_add(1);
+                }
                 Ok(CountOnlyConnectionList(count))
             }
         }
@@ -322,7 +327,11 @@ impl<'de> Deserialize<'de> for CountOnlyConnectionList {
 impl CoreConnectionSummary {
     fn traffic(self) -> RuntimeTraffic {
         let count = self.connections.map_or(0, |list| list.0);
-        RuntimeTraffic { upload_total:self.upload_total, download_total:self.download_total, connections:self.connection_count.unwrap_or(count).max(count) }
+        RuntimeTraffic {
+            upload_total: self.upload_total,
+            download_total: self.download_total,
+            connections: self.connection_count.unwrap_or(count).max(count),
+        }
     }
 }
 
@@ -673,7 +682,10 @@ impl MihomoManager {
                 return cached.value.clone();
             }
         }
-        let result = self.read_connections(identity, detailed).await.map(Arc::new);
+        let result = self
+            .read_connections(identity, detailed)
+            .await
+            .map(Arc::new);
         if self.controller_state.epoch.load(Ordering::Acquire) != epoch
             || self.core_identity().await.as_deref() != Ok(identity)
         {
@@ -689,7 +701,11 @@ impl MihomoManager {
         result
     }
 
-    async fn read_connections(&self, identity: &str, detailed: bool) -> Result<ConnectionsSnapshot, String> {
+    async fn read_connections(
+        &self,
+        identity: &str,
+        detailed: bool,
+    ) -> Result<ConnectionsSnapshot, String> {
         let use_summary = self
             .controller_state
             .summary_support
@@ -733,10 +749,19 @@ impl MihomoManager {
         }
         let (sender, chunks) = tokio::sync::mpsc::channel(2);
         let parser = tokio::task::spawn_blocking(move || {
-            let reader=ControllerBodyReader { chunks, current: std::io::Cursor::new(Vec::new()) };
-            if detailed { ConnectionsSnapshot::from_reader(reader) } else {
-                let core:CoreConnectionSummary=serde_json::from_reader(reader).map_err(|_|"Mihomo 返回了无效连接状态".to_string())?;
-                Ok(ConnectionsSnapshot { traffic:core.traffic(), ..Default::default() })
+            let reader = ControllerBodyReader {
+                chunks,
+                current: std::io::Cursor::new(Vec::new()),
+            };
+            if detailed {
+                ConnectionsSnapshot::from_reader(reader)
+            } else {
+                let core: CoreConnectionSummary = serde_json::from_reader(reader)
+                    .map_err(|_| "Mihomo 返回了无效连接状态".to_string())?;
+                Ok(ConnectionsSnapshot {
+                    traffic: core.traffic(),
+                    ..Default::default()
+                })
             }
         });
         let mut total = 0usize;
@@ -870,7 +895,10 @@ impl MihomoManager {
             if self.controller_state.epoch.load(Ordering::Acquire) != epoch {
                 return Err("核心状态已变化，请重试".to_string());
             }
-            Ok(MihomoConnections { running: true, connections: snapshot.connections.clone() })
+            Ok(MihomoConnections {
+                running: true,
+                connections: snapshot.connections.clone(),
+            })
         })
         .await
         .map_err(|_| "读取核心连接超时，请稍后重试".to_string())?
@@ -974,7 +1002,7 @@ impl MihomoManager {
     pub async fn select_proxy(&self, group: &str, node: &str) -> Result<MihomoRuntime, String> {
         let _transition = self.transition.lock().await;
         let runtime = self.runtime_unlocked().await?;
-        self.component_check_node(&runtime,node).await?;
+        self.component_check_node(&runtime, node).await?;
         let target = runtime
             .groups
             .iter()
@@ -1040,7 +1068,7 @@ impl MihomoManager {
 
     async fn test_proxy_with_url(&self, name: &str, url: &str) -> Result<u64, String> {
         let runtime = self.runtime().await?;
-        self.component_check_node(&runtime,name).await?;
+        self.component_check_node(&runtime, name).await?;
         let path = if let Some(node) = runtime.nodes.iter().find(|node| node.name == name) {
             vec![
                 "providers",
@@ -1262,9 +1290,9 @@ mod tests {
         assert_eq!(traffic.download_total, 29);
         assert_eq!(traffic.connections, 4);
 
-        let count_only: CoreConnectionSummary = serde_json::from_str(
-            r#"{"connectionCount":9,"uploadTotal":1,"downloadTotal":2}"#,
-        ).unwrap();
+        let count_only: CoreConnectionSummary =
+            serde_json::from_str(r#"{"connectionCount":9,"uploadTotal":1,"downloadTotal":2}"#)
+                .unwrap();
         assert_eq!(count_only.traffic().connections, 9);
     }
 

@@ -140,6 +140,21 @@ const toggleConnections = (tab,open) => {connectionDetails[tab].open=open;connec
   assert.equal(run('formatMemoryCompact(318*1024)'),'318 MiB');
   assert.equal(run('formatMemoryCompact(1024*1024)'),'1 GiB');
   assert.equal(run('formatSampleCoverage(3600+120)'),'1 小时 2 分钟');
+  fetchHook=async url=>url==='/api/status'?response({sys_cpu_realtime_percent:12.3,sys_cpu_average_24h:8.4,sys_cpu_coverage_secs:60,sys_mem_percent:42,sys_mem_used_kb:1024,sys_mem_total_kb:2048,rss_kb:512,uptime_secs:10,is_default_password:false,sys_temperature_celsius:45.4,sys_temperature_label:'SoC 温度',sys_temperature_source:'proc_tempsensor',mihomo:null}):undefined;
+  await run('refresh(true)');
+  assert.equal(element('s-temperature-card').hidden,false,'temperature status remains visible when a reading exists');
+  assert.equal(element('s-temperature-label').textContent,'SoC 温度');
+  assert.equal(element('s-temperature').textContent,'45 °C');
+  assert.equal(element('s-temperature-source').textContent,'来源：厂商温度接口');
+  fetchHook=async url=>url==='/api/status'?response({sys_cpu_realtime_percent:12.3,sys_cpu_average_24h:8.4,sys_cpu_coverage_secs:60,sys_mem_percent:42,sys_mem_used_kb:1024,sys_mem_total_kb:2048,rss_kb:512,uptime_secs:10,is_default_password:false,sys_temperature_celsius:null,sys_temperature_label:null,sys_temperature_source:null,mihomo:null}):undefined;
+  await run('refresh(true)');
+  assert.equal(element('s-temperature-card').hidden,false,'temperature status remains visible when no backend is available');
+  assert.equal(element('s-temperature').textContent,'未检测到');
+  assert.equal(element('s-temperature-label').textContent,'温度');
+  const temperatureMarkup=fs.readFileSync(path.join(root,'src/ui.html'),'utf8');
+  assert.match(temperatureMarkup,/<div class="temperature-reading" id="s-temperature-card"><span id="s-temperature-label">温度<\/span><strong id="s-temperature">未检测到<\/strong><small class="sub temperature-source" id="s-temperature-source"><\/small><\/div>/);
+  fetchHook=null;
+  console.log('PASS temperature status: reading label/source and unavailable fallback stay visible');
   requests.length = 0;
   const beforeOverview = writes();
   run("showMihomoTab('overview')"); await settle();
@@ -533,4 +548,69 @@ const toggleConnections = (tab,open) => {connectionDetails[tab].open=open;connec
   run("pendingOperations.set('e'.repeat(32),{kind:'components'})");requests.length=0;assert.equal(await run('performMihomoSettingsSave(true)'),false);assert.equal(requests.length,0);run('pendingOperations.clear()');
   let finishComponentRead;context.componentReadWait=new Promise(resolve=>finishComponentRead=resolve);run('componentLoading=componentReadWait;componentBusy=true');let saveFinished=false;const waitingSave=run('performMihomoSettingsSave(true)').then(value=>{saveFinished=true;return value;});await settle();assert.equal(saveFinished,false,'saving waits for the in-flight component snapshot');finishComponentRead();assert.equal(await waitingSave,false);run('componentLoading=null;componentBusy=false');
   console.log('PASS component/configuration coordination: unresolved component mutations block settings writes and in-flight state reads finish before saving');
+
+  // Model editable provider rows and hidden inputs for reset behavior. The usual
+  // stub deliberately skips HTML parsing; these form checks need their values.
+  const formRows=new Map(),originalQueryAll=document.querySelectorAll;
+  function modelFormRows(id,rowClass){
+    const container=element(id);
+    Object.defineProperty(container,'innerHTML',{configurable:true,get(){return this._html;},set(value){
+      this._html=String(value);this.htmlWrites++;
+      const starts=[...this._html.matchAll(new RegExp('<div class="[^"\\n]*\\b'+rowClass+'\\b[^"\\n]*"[^>]*>','g'))];
+      formRows.set('.'+rowClass,starts.map((start,index)=>{
+        const markup=this._html.slice(start.index,starts[index+1]?.index??this._html.length),fields=new Map(),row=new Element();
+        row.dataset.index=/data-index="([^"]*)"/.exec(start[0])?.[1];
+        for(const match of markup.matchAll(/<input\b[^>]*data-field="([^"]+)"[^>]*>|<select\b[^>]*data-field="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)){
+          const field=new Element(),name=match[1]||match[2];
+          if(match[1]){field.value=/\bvalue="([^"]*)"/.exec(match[0])?.[1]||'';field.checked=/\schecked(?:\s|>|=)/.test(match[0]);}
+          else{const options=[...match[3].matchAll(/<option\b[^>]*>/g)],selected=options.find(option=>/\sselected(?:\s|>)/.test(option[0]))||options[0];field.value=/\bvalue="([^"]*)"/.exec(selected?.[0]||'')?.[1]||'';}
+          fields.set(name,field);
+        }
+        row.querySelector=selector=>fields.get(/data-field="([^"]+)"/.exec(selector)?.[1])||null;return row;
+      }));
+    }});
+  }
+  modelFormRows('mh-proxy-providers','mh-proxy-row');modelFormRows('mh-rule-providers','mh-rule-provider-row');modelFormRows('mh-proxy-groups','mh-group-row');
+  Object.defineProperty(element('mh-default-policy'),'innerHTML',{configurable:true,get(){return this._html;},set(value){this._html=String(value);this.htmlWrites++;const option=[...this._html.matchAll(/<option\b[^>]*>/g)].find(match=>/\sselected(?:\s|>)/.test(match[0]));this.value=/\bvalue="([^"]*)"/.exec(option?.[0]||'')?.[1]||'PROXY';}});
+  const resetInputIds=['mh-quanx-url','mh-quanx-active','mh-quanx-enabled','mh-dns-mode','mh-dns-nameserver','mh-dns-bootstrap','mh-dns-proxy-server','mh-dns-fallback','mh-dns-respect-rules'];
+  for(const id of resetInputIds)element(id).pane=panes.find(pane=>pane.dataset.mhPane===(id.startsWith('mh-dns-')?'dns':'rules'));
+  document.querySelectorAll=selector=>formRows.get(selector)||(selector==='[data-mh-pane] input[id], [data-mh-pane] textarea[id], [data-mh-pane] select[id]'?resetInputIds.map(element):originalQueryAll.call(document,selector));
+  run('let componentTunDirty=false;');
+  const resetSettings=serdeOrdered({...settingsFixture,enabled:false,redirect_enabled:false,ad_rules_enabled:false,quanx_enabled:true,quanx_config_url:'',quanx_auto_update:false,daily_restart_enabled:true,proxy_providers:[],rule_providers:[],proxy_groups:[],imported_proxy_groups:[],dns:{enhanced_mode:'redir-host',nameserver:['https://doh.pub/dns-query','https://dns.alidns.com/dns-query'],default_nameserver:['119.29.29.29','223.5.5.5'],proxy_server_nameserver:['https://doh.pub/dns-query','https://dns.alidns.com/dns-query'],fallback:[],respect_rules:false}});
+  const resetResult=serdeOrdered({ok:true,defaults_restored:true,settings:resetSettings,status:{enabled:false,running:false,binary_found:true,lan_interface:'br-lan',redirect_enabled:false,quanx_enabled:true}});
+  context.resetSettings=resetSettings;
+  function seedResetDraft(){
+    context.preResetSettings=serdeOrdered({...settingsFixture,proxy_providers:[{name:'saved-subscription',url:'https://saved.invalid/subscription',update_interval_minutes:360}],rule_providers:[{enabled:true,name:'saved-rule',url:'https://saved.invalid/rules',behavior:'domain',format:'yaml',policy:'PROXY',update_interval_hours:24}],proxy_groups:[{name:'saved-group',group_type:'select',filter:'saved',members:['DIRECT']}],quanx_config_url:'https://saved.invalid/quanx',dns:{...settingsFixture.dns,enhanced_mode:'fake-ip',nameserver:['8.8.4.4']}});
+    run("mhCurrentTab='settings';renderMihomoSettings(preResetSettings);mhSavedSettings=structuredClone(preResetSettings);componentTunDirty=true");
+    element('mh-dns-nameserver').value='9.9.9.9';element('mh-dns-fallback').value='https://draft.invalid/dns-query';element('mh-quanx-url').value='https://draft.invalid/quanx';element('mh-quanx-active').checked=false;
+    formRows.get('.mh-proxy-row')[0].querySelector('[data-field="name"]').value='draft-subscription';formRows.get('.mh-proxy-row')[0].querySelector('[data-field="url"]').value='https://draft.invalid/subscription';
+    formRows.get('.mh-rule-provider-row')[0].querySelector('[data-field="name"]').value='draft-rule';formRows.get('.mh-group-row')[0].querySelector('[data-field="filter"]').value='draft-filter';
+    const draft=JSON.parse(JSON.stringify(run('readMihomoSettings()')));assert.equal(draft.proxy_providers[0].name,'draft-subscription');assert.equal(draft.rule_providers[0].name,'draft-rule');assert.equal(draft.proxy_groups[0].filter,'draft-filter');assert.equal(draft.dns.nameserver[0],'9.9.9.9');assert.equal(run('componentTunDirty'),true);
+  }
+  async function assertResetDraftAndNextSave(label){
+    const draft=JSON.parse(JSON.stringify(run('readMihomoSettings()')));
+    assert.deepEqual(draft.proxy_providers,[],label+' must clear subscription drafts');assert.deepEqual(draft.rule_providers,[],label+' must clear rule drafts');assert.deepEqual(draft.proxy_groups,[],label+' must clear policy drafts');assert.deepEqual(draft.dns,resetSettings.dns,label+' must replace hidden DNS drafts');
+    assert.equal(draft.quanx_config_url,'');assert.equal(draft.quanx_enabled,true);assert.equal(draft.daily_restart_enabled,true);assert.equal(draft.ad_rules_enabled,false);assert.equal(draft.enabled,false);assert.equal(run('componentTunDirty'),false,label+' must release the old TUN draft');assert.deepEqual(JSON.parse(JSON.stringify(run('mhSavedSettings'))),resetSettings);
+    assert.equal(element('mh-proxy-providers').innerHTML.includes('draft-subscription'),false);assert.equal(element('mh-rule-providers').innerHTML.includes('draft-rule'),false);assert.equal(element('mh-dns-nameserver').value,resetSettings.dns.nameserver.join(String.fromCharCode(10)));assert.equal(element('mh-quanx-url').value,'');
+    requests.length=0;assert.equal(await run('saveMihomoSettings(true)'),true);assert.equal(requests.length,0,label+' unchanged save must not re-submit old configuration');
+    element('mh-mixed-port').value='2444';
+    fetchHook=async(url,options)=>url==='/api/mihomo/settings/patch'?response({...resetResult,settings:{...resetSettings,...JSON.parse(options.body)}}):undefined;
+    assert.equal(await run('saveMihomoSettings(true)'),true);assert.deepEqual(JSON.parse(requests.find(request=>request.url==='/api/mihomo/settings/patch').options.body),{mixed_port:2444},label+' next edit must submit only that edit');
+  }
+  asyncMode='';run('clearPendingOperations();programMaintenanceBusy=false');context.window.confirm=()=>true;
+  seedResetDraft();fetchHook=async url=>url==='/api/program/defaults/restore'?response(resetResult):undefined;requests.length=0;
+  run("requestProgramMaintenance('defaults')");await run('confirmProgramMaintenance()');
+  assert.deepEqual(requests.map(request=>request.url),['/api/program/defaults/restore']);assert.deepEqual(JSON.parse(requests[0].options.body),{confirmed:true});assert.match(element('program-maintenance-status').textContent,/已恢复默认/);
+  await assertResetDraftAndNextSave('direct reset');
+  console.log('PASS defaults direct result: hidden subscription/rule/DNS/QX drafts replaced, TUN dirty state cleared, unchanged save sends nothing and next save includes only its new edit');
+
+  seedResetDraft();const resetJob='f'.repeat(32),resetPoll='/api/mihomo/operations?id='+resetJob;
+  fetchHook=async url=>{if(url==='/api/program/defaults/restore')return response({ok:true,pending:true,operation_id:resetJob},202);if(url===resetPoll)throw new Error('synthetic reset polling disconnect');};requests.length=0;
+  run("requestProgramMaintenance('defaults')");await run('confirmProgramMaintenance()');assert.equal(run('pendingOperations.size'),1);assert.equal(JSON.parse(sessionValues.get('meridian.operations.v1'))[0].kind,'maintenance');assert.match(element('program-maintenance-status').textContent,/勿重复提交/);
+  run('pendingOperations.clear();restoreOperationRecords()');
+  fetchHook=async url=>url===resetPoll?response({ok:true,defaults_restored:true,result_omitted:true,refresh_required:true}):url==='/api/components'?response(resetResult):undefined;requests.length=0;
+  await run('resumeManagementOperations()');assert.deepEqual(requests.map(request=>request.url),[resetPoll,'/api/components']);assert.equal(requests.filter(request=>request.options.method==='POST').length,0,'reset recovery must poll without repeating the reset');assert.equal(run('pendingOperations.size'),0);assert.match(element('operation-status').textContent,/已完成/);
+  await assertResetDraftAndNextSave('recovered reset');
+  fetchHook=null;document.querySelectorAll=originalQueryAll;
+  console.log('PASS defaults recovery: accepted reset survives disconnect, defaults marker remains through state refresh, hidden drafts reset and later saves cannot reinstate old configuration');
 })().catch(error => {console.error(error);process.exitCode=1;});

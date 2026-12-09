@@ -278,6 +278,39 @@ pub async fn save_json_async<T: Serialize>(
     .map_err(|_| "SQLite storage task failed".to_string())?
 }
 
+/// Commit related configuration documents together for a recoverable reset.
+pub async fn save_json_batch_async(
+    db_path: &Path,
+    entries: &[(&str, serde_json::Value)],
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let rows = entries
+        .iter()
+        .map(|(key, value)| {
+            if key.is_empty() || !seen.insert(*key) {
+                return Err("Duplicate or empty configuration key".to_string());
+            }
+            Ok((
+                key.to_string(),
+                serde_json::to_vec(value).map_err(|e| format!("serialize SQLite config: {e}"))?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let permit = storage_permit()?;
+    let path = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        with_connection(&path, |connection| {
+            let transaction = connection.unchecked_transaction().map_err(|e| format!("begin SQLite reset: {e}"))?;
+            for (key, raw) in &rows {
+                transaction.execute("INSERT INTO app_config(config_key,json_value,updated_at) VALUES (?1,?2,?3) ON CONFLICT(config_key) DO UPDATE SET json_value=excluded.json_value,updated_at=excluded.updated_at", params![key, raw, timestamp()])
+                    .map_err(|e| format!("save SQLite reset: {e}"))?;
+            }
+            transaction.commit().map_err(|e| format!("commit SQLite reset: {e}"))
+        })
+    }).await.map_err(|_| "SQLite reset task failed".to_string())?
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdBlockRecord {
     pub timestamp: u64,

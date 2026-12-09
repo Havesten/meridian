@@ -180,7 +180,9 @@ async fn cancelled_http_settings_request_finishes_authenticated_transaction() {
         .await
         .unwrap();
     client.shutdown().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    // The suite runs many authenticated operations concurrently; allow the
+    // shared operation slot and two-thread runtime to schedule this validator.
+    tokio::time::timeout(Duration::from_secs(12), async {
         while !marker.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

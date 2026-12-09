@@ -553,6 +553,10 @@ struct StatusResponse {
     sys_cpu_percent: Option<f64>,
     sys_cpu_coverage_secs: u64,
     sys_temperature_celsius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sys_temperature_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sys_temperature_source: Option<String>,
     sys_mem_total_kb: u64,
     sys_mem_used_kb: u64,
     sys_mem_percent: f64,
@@ -849,8 +853,11 @@ async fn mihomo_operation(
 ) -> management_operations::Outcome {
     let result: Result<serde_json::Value, String> = async {
         match path.as_str() {
-            "/api/components/install" | "/api/components/config" | "/api/components/tun" => {
+            "/api/components/install" | "/api/components/config" | "/api/components/tun" | "/api/components/uninstall" => {
                 mihomo.component_request(&path, &body).await
+            }
+            "/api/program/cache/clear" | "/api/program/defaults/restore" => {
+                mihomo.program_maintenance_request(&path, &body).await
             }
             "/api/mihomo/settings/patch" | "/api/mihomo/settings" => {
                 let patch = serde_json::from_slice(&body).map_err(|_| "Mihomo 设置格式无效")?;
@@ -1519,6 +1526,9 @@ async fn handle_http(
                 | "/api/components/install"
                 | "/api/components/config"
                 | "/api/components/tun"
+                | "/api/components/uninstall"
+                | "/api/program/cache/clear"
+                | "/api/program/defaults/restore"
                 | "/api/mihomo/settings"
                 | "/api/mihomo/action"
                 | "/api/mihomo/quanx/update"
@@ -1832,7 +1842,14 @@ async fn handle_http(
             let (rss_kb, cpu_affinity) = read_proc_status();
             let sys_cpu_realtime_percent = state.system_metrics.cpu_realtime_percent();
             let sys_cpu_average_24h = state.system_metrics.cpu_average_24h();
-            let sys_temperature_celsius = crate::system_metrics::cpu_temperature_celsius();
+            let temperature = crate::temperature::temperature_reading().await;
+            let sys_temperature_celsius = temperature.as_ref().map(|reading| reading.celsius);
+            let sys_temperature_label = temperature
+                .as_ref()
+                .map(|reading| reading.label.clone());
+            let sys_temperature_source = temperature
+                .as_ref()
+                .map(|reading| reading.source.clone());
             let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let resp = StatusResponse {
                 uptime_secs: state.started_at.elapsed().as_secs(),
@@ -1843,6 +1860,8 @@ async fn handle_http(
                 sys_cpu_percent: sys_cpu_average_24h,
                 sys_cpu_coverage_secs: state.system_metrics.cpu_coverage_seconds_24h(),
                 sys_temperature_celsius,
+                sys_temperature_label,
+                sys_temperature_source,
                 sys_mem_total_kb,
                 sys_mem_used_kb,
                 sys_mem_percent,

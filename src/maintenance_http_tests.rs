@@ -34,6 +34,8 @@ const MAINTENANCE_GET_PATHS: &[&str] = &[
     "/api/project/update/status",
 ];
 const MAINTENANCE_POST_PATHS: &[&str] = &[
+    "/api/program/cache/clear",
+    "/api/program/defaults/restore",
     "/api/rules/inspect",
     "/api/rules/providers/refresh",
     "/api/project/update/begin",

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CPU_HISTORY_WINDOW_SECS: u64 = 24 * 60 * 60;
@@ -137,7 +137,13 @@ impl SystemMetrics {
         let mut previous = self.cpu_realtime_sample.lock().unwrap();
         let last = previous.replace((now, total, idle));
         let (at, previous_total, previous_idle) = last?;
-        cpu_percent_between(previous_total, previous_idle, total, idle, now.duration_since(at))
+        cpu_percent_between(
+            previous_total,
+            previous_idle,
+            total,
+            idle,
+            now.duration_since(at),
+        )
     }
 
     pub(crate) fn cpu_coverage_seconds_24h(&self) -> u64 {
@@ -258,103 +264,6 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn cpu_temperature_celsius() -> Option<f64> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<f64>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut cached = cache.lock().unwrap();
-    if let Some((at, value)) = *cached {
-        if at.elapsed() < Duration::from_secs(10) {
-            return value;
-        }
-    }
-    let value = discover_cpu_temperature();
-    *cached = Some((Instant::now(), value));
-    value
-}
-
-fn discover_cpu_temperature() -> Option<f64> {
-    let mut readings = Vec::new();
-    if let Ok(zones) = fs::read_dir("/sys/class/thermal") {
-        for entry in zones.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("thermal_zone") {
-                continue;
-            }
-            let label = fs::read_to_string(path.join("type")).unwrap_or_default();
-            if is_cpu_sensor(&label) {
-                if let Some(value) = read_temperature(&path.join("temp")) {
-                    readings.push(value);
-                }
-            }
-        }
-    }
-    if let Ok(chips) = fs::read_dir("/sys/class/hwmon") {
-        for chip in chips.flatten() {
-            let chip_path = chip.path();
-            let chip_name = fs::read_to_string(chip_path.join("name")).unwrap_or_default();
-            if let Ok(entries) = fs::read_dir(&chip_path) {
-                for entry in entries.flatten() {
-                    let Some(file) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if !file.starts_with("temp") || !file.ends_with("_input") {
-                        continue;
-                    }
-                    let label_path =
-                        chip_path.join(file.trim_end_matches("_input").to_owned() + "_label");
-                    let label =
-                        fs::read_to_string(label_path).unwrap_or_else(|_| chip_name.clone());
-                    if is_cpu_sensor(&label) || is_cpu_sensor(&chip_name) {
-                        if let Some(value) = read_temperature(&entry.path()) {
-                            readings.push(value);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    readings.into_iter().reduce(f64::max)
-}
-
-fn is_cpu_sensor(label: &str) -> bool {
-    let label = label.to_ascii_lowercase();
-    [
-        "cpu",
-        "soc",
-        "package",
-        "processor",
-        "ap_thermal",
-        "x86_pkg",
-        "tdie",
-        "tctl",
-        "coretemp",
-        "k10temp",
-        "zenpower",
-    ]
-    .iter()
-    .any(|term| label.contains(term))
-}
-
-fn read_temperature(path: &Path) -> Option<f64> {
-    temperature_value(&fs::read_to_string(path).ok()?)
-}
-
-fn temperature_value(raw: &str) -> Option<f64> {
-    let value: f64 = raw.trim().parse().ok()?;
-    if !value.is_finite() {
-        return None;
-    }
-    let celsius = if value.abs() > 200.0 {
-        value / 1000.0
-    } else {
-        value
-    };
-    (10.0..=110.0).contains(&celsius).then_some(celsius)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,22 +330,13 @@ mod tests {
     fn realtime_usage_uses_the_latest_sample_interval() {
         let value = cpu_percent_between(1_000, 500, 1_100, 550, Duration::from_secs(10));
         assert_eq!(value, Some(50.0));
-        assert_eq!(cpu_percent_between(1_000, 500, 1_100, 550, Duration::ZERO), None);
+        assert_eq!(
+            cpu_percent_between(1_000, 500, 1_100, 550, Duration::ZERO),
+            None
+        );
         assert_eq!(
             cpu_percent_between(1_000, 500, 1_100, 550, Duration::from_secs(181)),
             None
         );
-    }
-
-    #[test]
-    fn temperature_detection_requires_cpu_sensor_and_sane_range() {
-        assert!(is_cpu_sensor("cpu-thermal"));
-        assert!(is_cpu_sensor("soc"));
-        assert!(is_cpu_sensor("Tctl"));
-        assert!(!is_cpu_sensor("ambient"));
-        assert_eq!(temperature_value("42000"), Some(42.0));
-        assert_eq!(temperature_value("42.5"), Some(42.5));
-        assert_eq!(temperature_value("125000"), None);
-        assert_eq!(temperature_value("not-a-number"), None);
     }
 }
