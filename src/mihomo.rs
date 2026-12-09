@@ -757,8 +757,23 @@ impl MihomoManager {
         let settings_changed = serde_json::to_value(&old).map_err(|e| e.to_string())?
             != serde_json::to_value(&next).map_err(|e| e.to_string())?;
         // An unchanged save must not write, validate a second core or disturb
-        // listeners. Still recover an enabled core that has actually exited.
+        // listeners. The firmware can still remove capture rules while the
+        // core remains alive, so an explicit unchanged enable must reconcile
+        // the requested firewall state instead of returning a false success.
         if !force_restart && !settings_changed && next.enabled == was_running {
+            if next.enabled && next.redirect_enabled {
+                if let Err(error) = crate::sys::ensure_mihomo_redirect_async(
+                    next.lan_interface.clone(),
+                    next.dns_port,
+                    next.redir_port,
+                )
+                .await
+                {
+                    self.set_error(error.clone());
+                    return Err(error);
+                }
+                self.set_error(String::new());
+            }
             return Ok(());
         }
         let old_config = fs::read(&self.config_path).ok();

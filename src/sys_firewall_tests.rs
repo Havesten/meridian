@@ -4,6 +4,88 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn complete_redirect_snapshots() -> (String, String) {
+    let nat = "-P PREROUTING ACCEPT\n\
+        -N ZXMIHOMO\n\
+        -A PREROUTING -i lan0 -j ZXMIHOMO\n\
+        -A ZXMIHOMO -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n\
+        -A ZXMIHOMO -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15354\n\
+        -A ZXMIHOMO -d 0.0.0.0/8 -j RETURN\n\
+        -A ZXMIHOMO -d 10.0.0.0/8 -j RETURN\n\
+        -A ZXMIHOMO -d 127.0.0.0/8 -j RETURN\n\
+        -A ZXMIHOMO -d 169.254.0.0/16 -j RETURN\n\
+        -A ZXMIHOMO -d 172.16.0.0/12 -j RETURN\n\
+        -A ZXMIHOMO -d 192.168.0.0/16 -j RETURN\n\
+        -A ZXMIHOMO -d 224.0.0.0/4 -j RETURN\n\
+        -A ZXMIHOMO -d 240.0.0.0/4 -j RETURN\n\
+        -A ZXMIHOMO -p tcp -j REDIRECT --to-ports 12346\n";
+    let filter = "-P FORWARD ACCEPT\n\
+        -N ZXMIHOMO_QUIC\n\
+        -A FORWARD -i lan0 ! -o lan0 -j ZXMIHOMO_QUIC\n\
+        -A ZXMIHOMO_QUIC -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
+    (nat.into(), filter.into())
+}
+
+#[test]
+fn complete_redirect_check_accepts_firmware_defaults_and_unrelated_rules() {
+    let (mut nat, mut filter) = complete_redirect_snapshots();
+    nat.push_str("-N OTHER_APP\n-A PREROUTING -i foreign0 -j OTHER_APP\n");
+    filter.push_str("-A INPUT -i lo -j ACCEPT\n");
+    assert!(mihomo_redirect_snapshot_complete(
+        &nat, &filter, "lan0", 15354, 12346
+    ));
+    let without_defaults = nat.replace(" -m udp", "").replace(" -m tcp", "");
+    let filter = filter
+        .replace(" -m udp", "")
+        .replace(" --reject-with icmp-port-unreachable", "");
+    assert!(mihomo_redirect_snapshot_complete(
+        &without_defaults,
+        &filter,
+        "lan0",
+        15354,
+        12346
+    ));
+}
+
+#[test]
+fn complete_redirect_check_rejects_nat_and_filter_drift() {
+    let (nat, filter) = complete_redirect_snapshots();
+    for (candidate_nat, candidate_filter) in [
+        (String::new(), filter.clone()),
+        (nat.clone(), String::new()),
+        (
+            nat.replace(
+                "-A ZXMIHOMO -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n",
+                "",
+            ),
+            filter.clone(),
+        ),
+        (
+            nat.replace("--to-ports 12346", "--to-ports 12345"),
+            filter.clone(),
+        ),
+        (nat.replace("-i lan0", "-i old0"), filter.clone()),
+        (
+            nat.clone(),
+            filter.replace("-A FORWARD -i lan0 ! -o lan0 -j ZXMIHOMO_QUIC\n", ""),
+        ),
+        (nat.clone(), filter.replace("--dport 443", "--dport 444")),
+        (
+            nat.clone() + "-A PREROUTING -i old0 -j ZXMIHOMO\n",
+            filter.clone(),
+        ),
+        (nat.clone() + "-A ZXMIHOMO -j ACCEPT\n", filter.clone()),
+    ] {
+        assert!(!mihomo_redirect_snapshot_complete(
+            &candidate_nat,
+            &candidate_filter,
+            "lan0",
+            15354,
+            12346
+        ));
+    }
+}
+
 #[derive(Default)]
 struct FakeIptables {
     nat: Vec<String>,

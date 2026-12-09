@@ -47,6 +47,189 @@ async fn identical_save_skips_validation_and_disk_writes() {
 }
 
 #[tokio::test]
+#[ignore = "requires root in disposable network and mount namespaces with private sysfs"]
+async fn unchanged_enable_repairs_missing_and_incomplete_redirect_without_core_restart() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(
+        std::env::var("MERIDIAN_TEST_REDIRECT_NETNS").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(unsafe { libc::geteuid() }, 0);
+    assert_ne!(
+        fs::metadata("/proc/self/ns/net").unwrap().ino(),
+        fs::metadata("/proc/1/ns/net").unwrap().ino()
+    );
+    assert_ne!(
+        fs::metadata("/proc/self/ns/mnt").unwrap().ino(),
+        fs::metadata("/proc/1/ns/mnt").unwrap().ino()
+    );
+    let command = |program: &str, args: &[&str]| {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{program} {args:?}: {:?}",
+            output.status
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(command("ip", &["-o", "link", "show"]).lines().count(), 1);
+    command("ip", &["link", "add", "lan0", "type", "dummy"]);
+    command("ip", &["link", "set", "lan0", "up"]);
+    let root = temporary_root("redirect-drift");
+    fs::create_dir_all(&root).unwrap();
+    let binary = root.join("broken-validator");
+    fs::write(&binary, "#!/bin/sh\nexit 97\n").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let manager = MihomoManager::new(root.join("home"), "lan0".into());
+    let mut settings = manager.settings();
+    settings.enabled = true;
+    settings.redirect_enabled = true;
+    settings.route_cn_direct = false;
+    settings.binary_path = binary.to_string_lossy().into_owned();
+    storage::save_json_async(&manager.database_path, "mihomo_settings", &settings)
+        .await
+        .unwrap();
+    *manager.settings.write().unwrap() = settings;
+    fs::create_dir_all(&manager.home).unwrap();
+    fs::write(&manager.config_path, b"preserved configuration\n").unwrap();
+    let child = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    *manager.child.lock().await = Some(child);
+    let database = fs::read(&manager.database_path).unwrap();
+    let config = fs::read(&manager.config_path).unwrap();
+    // Match SR7410 firmware drift: its NAT chain vanished, but the private
+    // QUIC filter chain and reference remain. An unchanged UI enable payload
+    // must re-create NAT and clean the orphan filter reference exactly once.
+    command("iptables", &["-t", "filter", "-N", "ZXMIHOMO_QUIC"]);
+    command(
+        "iptables",
+        &[
+            "-t",
+            "filter",
+            "-A",
+            "ZXMIHOMO_QUIC",
+            "-p",
+            "udp",
+            "--dport",
+            "443",
+            "-j",
+            "REJECT",
+        ],
+    );
+    command(
+        "iptables",
+        &[
+            "-t",
+            "filter",
+            "-A",
+            "FORWARD",
+            "-i",
+            "lan0",
+            "!",
+            "-o",
+            "lan0",
+            "-j",
+            "ZXMIHOMO_QUIC",
+        ],
+    );
+    assert!(!manager.status().await.redirect_enabled);
+    let enable = || {
+        let mut patch = Map::new();
+        patch.insert("enabled".into(), json!(true));
+        patch.insert("redirect_enabled".into(), json!(true));
+        patch
+    };
+    manager.patch_settings(enable()).await.unwrap();
+    assert!(manager.status().await.redirect_enabled);
+    assert_eq!(manager.status().await.pid, pid);
+    assert_eq!(
+        command("iptables", &["-t", "nat", "-S", "ZXMIHOMO"])
+            .lines()
+            .count(),
+        12
+    );
+    // A surviving PREROUTING jump is insufficient if a DNS rule was removed.
+    command(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-D",
+            "ZXMIHOMO",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "15354",
+        ],
+    );
+    assert!(manager.status().await.redirect_enabled);
+    manager.patch_settings(enable()).await.unwrap();
+    assert_eq!(
+        command("iptables", &["-t", "nat", "-S", "ZXMIHOMO"])
+            .lines()
+            .count(),
+        12
+    );
+    // Packet counters demonstrate the healthy fast path does not rewrite the
+    // owned chains. A full firewall reapply would reset this counter to zero.
+    command(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-R",
+            "ZXMIHOMO",
+            "1",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "15354",
+            "-c",
+            "7",
+            "777",
+        ],
+    );
+    manager.patch_settings(enable()).await.unwrap();
+    let saved = command("iptables-save", &["-c", "-t", "nat"]);
+    assert!(
+        saved.contains("[7:777] -A ZXMIHOMO"),
+        "healthy capture was rewritten"
+    );
+    assert_eq!(manager.status().await.pid, pid);
+    assert_eq!(fs::read(&manager.database_path).unwrap(), database);
+    assert_eq!(fs::read(&manager.config_path).unwrap(), config);
+    assert!(!manager.config_path.with_extension("yaml.new").exists());
+    manager
+        .child
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .kill()
+        .await
+        .unwrap();
+    crate::sys::disable_all_mihomo_redirects_async()
+        .await
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn scheduling_only_save_persists_without_revalidating_or_rewriting_config() {
     use std::os::unix::fs::PermissionsExt;
     let root = temporary_root("schedule");

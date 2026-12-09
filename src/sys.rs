@@ -680,6 +680,124 @@ pub async fn enable_mihomo_redirect_async(
     .await
 }
 
+/// Repair firmware-removed or incomplete owned rules without restarting a core.
+/// Check and repair share the same mutation lock as ordinary capture changes.
+pub async fn ensure_mihomo_redirect_async(
+    lan_if: String,
+    dns_port: u16,
+    redir_port: u16,
+) -> Result<(), String> {
+    capture_mutation_async_with(capture_mutation_lock(), move || {
+        validate_existing_lan_interface(&lan_if)?;
+        let deadline = Instant::now() + CAPTURE_OPERATION_TIMEOUT;
+        let nat = capture_rule_snapshot_with("nat", deadline, &mut iptables_output)?;
+        let filter = capture_rule_snapshot_with("filter", deadline, &mut iptables_output)?;
+        if mihomo_redirect_snapshot_complete(&nat, &filter, &lan_if, dns_port, redir_port) {
+            return Ok(());
+        }
+        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port)
+    })
+    .await
+}
+
+fn normalize_capture_rule(rule: Vec<String>) -> Vec<String> {
+    let protocol = rule
+        .windows(2)
+        .find_map(|pair| (pair[0] == "-p").then(|| pair[1].clone()));
+    let mut normalized = Vec::new();
+    let mut index = 0;
+    while index < rule.len() {
+        // iptables -S adds these protocol/default options on some firmware.
+        if index + 1 < rule.len()
+            && ((rule[index] == "-m"
+                && matches!(rule[index + 1].as_str(), "tcp" | "udp")
+                && protocol.as_deref() == Some(rule[index + 1].as_str()))
+                || (rule[index] == "--reject-with" && rule[index + 1] == "icmp-port-unreachable"))
+        {
+            index += 2;
+        } else {
+            normalized.push(rule[index].clone());
+            index += 1;
+        }
+    }
+    normalized
+}
+
+fn mihomo_redirect_snapshot_complete(
+    nat: &str,
+    filter: &str,
+    lan_if: &str,
+    dns_port: u16,
+    redir_port: u16,
+) -> bool {
+    if validate_lan_interface_name(lan_if).is_err()
+        || !snapshot_has_chain(nat, MIHOMO_CHAIN)
+        || !snapshot_has_chain(filter, MIHOMO_QUIC_CHAIN)
+    {
+        return false;
+    }
+    let parse = |line: &str| capture_rule_tokens(line).map(normalize_capture_rule);
+    let nat_rules: Vec<_> = nat.lines().filter_map(parse).collect();
+    let filter_rules: Vec<_> = filter.lines().filter_map(parse).collect();
+    let expected = |line: String| {
+        line.split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut expected_nat = Vec::new();
+    for protocol in ["udp", "tcp"] {
+        expected_nat.push(expected(format!(
+            "-A {MIHOMO_CHAIN} -p {protocol} --dport 53 -j REDIRECT --to-ports {dns_port}"
+        )));
+    }
+    for cidr in [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    ] {
+        expected_nat.push(expected(format!("-A {MIHOMO_CHAIN} -d {cidr} -j RETURN")));
+    }
+    expected_nat.push(expected(format!(
+        "-A {MIHOMO_CHAIN} -p tcp -j REDIRECT --to-ports {redir_port}"
+    )));
+    let owned_nat: Vec<_> = nat_rules
+        .iter()
+        .filter(|rule| rule[1] == MIHOMO_CHAIN)
+        .cloned()
+        .collect();
+    let nat_references: Vec<_> = nat_rules
+        .into_iter()
+        .filter(|rule| targets_capture_chain(rule, MIHOMO_CHAIN))
+        .collect();
+    let owned_filter: Vec<_> = filter_rules
+        .iter()
+        .filter(|rule| rule[1] == MIHOMO_QUIC_CHAIN)
+        .cloned()
+        .collect();
+    let filter_references: Vec<_> = filter_rules
+        .into_iter()
+        .filter(|rule| targets_capture_chain(rule, MIHOMO_QUIC_CHAIN))
+        .collect();
+    owned_nat == expected_nat
+        && nat_references
+            == [expected(format!(
+                "-A PREROUTING -i {lan_if} -j {MIHOMO_CHAIN}"
+            ))]
+        && owned_filter
+            == [expected(format!(
+                "-A {MIHOMO_QUIC_CHAIN} -p udp --dport 443 -j REJECT"
+            ))]
+        && filter_references
+            == [expected(format!(
+                "-A FORWARD -i {lan_if} ! -o {lan_if} -j {MIHOMO_QUIC_CHAIN}"
+            ))]
+}
+
 pub async fn is_mihomo_redirect_enabled_async(lan_if: String) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || is_mihomo_redirect_enabled_checked(&lan_if))
         .await
