@@ -19,6 +19,8 @@ let componentProgressTimer = null;
 let componentProgressReading = false;
 let componentProgressGeneration = 0;
 let componentProgressReadFailed = false;
+let componentProgressFailures = 0;
+let componentProgressActive = true;
 const componentDirectoryDrafts = new Map();
 const componentDefinitions = {
   base:{name:'基础代理组',description:'常用代理协议、DNS 与分流。',restriction:'组件模式下，节点代理、分流与 LAN 接管依赖基础代理组。'},
@@ -50,26 +52,29 @@ function renderComponentDownload(id){
   if(componentProgressReadFailed&&componentDownloadActive(download))text.textContent+=' · 连接中断，等待更新';
   box.classList.toggle('error-text',download.phase==='failed');box.setAttribute('aria-busy',String(componentDownloadActive(download)));
 }
+function stopComponentProgress(){
+  if(componentProgressTimer!==null){clearTimeout(componentProgressTimer);componentProgressTimer=null;}
+}
 function scheduleComponentProgress(){
-  if(componentProgressTimer!==null)return;
-  if(document.hidden||!(componentInstalling||componentHasActiveDownload()||componentPending()))return;
-  componentProgressTimer=setTimeout(pollComponentProgress,800);
+  if(!componentProgressActive||document.hidden||!componentHasActiveDownload()){stopComponentProgress();return;}
+  if(componentProgressTimer!==null||componentProgressReading)return;
+  componentProgressTimer=setTimeout(pollComponentProgress,Math.min(30000,800*2**componentProgressFailures));
 }
 async function pollComponentProgress(){
-  componentProgressTimer=null;if(document.hidden)return;if(componentProgressReading){scheduleComponentProgress();return;}
+  stopComponentProgress();if(!componentProgressActive||document.hidden||!componentHasActiveDownload()||componentProgressReading)return;
   componentProgressReading=true;const generation=componentProgressGeneration;
   try{
     const response=await apiFetch('/api/components'),data=await response.json();
     if(!response.ok||data.ok===false||!Array.isArray(data.components))throw new Error('无法获取下载进度');
     if(generation!==componentProgressGeneration)return;
-    componentProgressReadFailed=false;
+    componentProgressReadFailed=false;componentProgressFailures=0;
     const finished=componentHasActiveDownload()&&!data.components.some(item=>componentDownloadActive(item.download));
     // The operation response may still be in flight after installation has
     // completed. Accept its terminal snapshot now; the mutation/pending lock
     // remains active until the operation result is confirmed.
     if(finished){acceptComponentState(data);return;}
     for(const item of data.components){const current=componentById(item.id);if(current)current.download=item.download||null;}
-  }catch(_){if(generation===componentProgressGeneration)componentProgressReadFailed=true;}
+  }catch(_){if(generation===componentProgressGeneration){componentProgressReadFailed=true;componentProgressFailures=Math.min(componentProgressFailures+1,6);}}
   finally{componentProgressReading=false;for(const id of Object.keys(componentDefinitions))renderComponentDownload(id);renderComponentControls();scheduleComponentProgress();}
 }
 function componentRequiredSpace(item){
@@ -193,7 +198,7 @@ function renderComponentTun(tun){
 }
 function acceptComponentState(data){
   if(!data||!Array.isArray(data.components))throw new Error('组件状态无效，请重新获取。');
-  initializeComponentCards();componentProgressGeneration++;componentState=structuredClone(data);componentReadFailed=false;componentUncertain=false;componentProgressReadFailed=false;
+  initializeComponentCards();componentProgressGeneration++;componentState=structuredClone(data);componentReadFailed=false;componentUncertain=false;componentProgressReadFailed=false;componentProgressFailures=0;
   for(const id of Object.keys(componentDefinitions)){
     const item=componentById(id),draft=componentDirectoryDraft(id);if(!item)continue;
     if(!draft.dirty){draft.path=item.directory||draft.path;const input=element('component-'+id+'-directory');if(input)input.value=draft.path;}
@@ -359,4 +364,6 @@ document.addEventListener('change',event=>{
   if(input.dataset.componentToggle)changeComponentSetting(input.dataset.componentToggle,input.dataset.componentField,input.checked);
   if(input.closest?.('#component-tun-settings'))componentTunDirty=true;
 });
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)scheduleComponentProgress();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopComponentProgress();else scheduleComponentProgress();});
+window.addEventListener('pagehide',()=>{componentProgressActive=false;componentProgressGeneration++;stopComponentProgress();});
+window.addEventListener('pageshow',()=>{componentProgressActive=true;scheduleComponentProgress();});

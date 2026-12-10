@@ -1128,6 +1128,17 @@ impl MihomoManager {
             return;
         }
         if running {
+            if settings.redirect_enabled {
+                if let Err(error) = crate::sys::ensure_mihomo_redirect_async(
+                    settings.lan_interface,
+                    settings.dns_port,
+                    settings.redir_port,
+                )
+                .await
+                {
+                    self.set_error(error);
+                }
+            }
             return;
         }
         if settings.redirect_enabled {
@@ -1725,6 +1736,7 @@ impl MihomoManager {
 
 pub async fn run_supervisor(manager: std::sync::Arc<MihomoManager>) {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
         manager
@@ -1741,6 +1753,7 @@ pub async fn run_supervisor(manager: std::sync::Arc<MihomoManager>) {
 
 pub async fn run_quanx_updater(manager: std::sync::Arc<MihomoManager>) {
     let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         timer.tick().await;
         if let Err(error) = manager.update_quanx(false).await {
@@ -2346,17 +2359,23 @@ fn capture_core_diagnostics(
 }
 
 fn record_core_diagnostic(line: &[u8], diagnostics: &Mutex<Vec<&'static str>>) {
-    let line = String::from_utf8_lossy(line).to_ascii_lowercase();
-    let category = if line.contains("address already in use") {
+    // Diagnostic categories are ASCII markers. Match directly in the bounded
+    // byte buffer so malformed core output does not allocate a lowercase copy.
+    let category = if contains_ascii_case_insensitive(line, b"address already in use") {
         "监听端口已被占用"
-    } else if line.contains("permission denied") {
+    } else if contains_ascii_case_insensitive(line, b"permission denied") {
         "核心文件或监听权限不足"
-    } else if line.contains("no such file") {
+    } else if contains_ascii_case_insensitive(line, b"no such file") {
         "核心所需文件缺失"
-    } else if line.contains("panic:") || line.contains("fatal error:") {
+    } else if contains_ascii_case_insensitive(line, b"panic:")
+        || contains_ascii_case_insensitive(line, b"fatal error:")
+    {
         "核心发生内部异常"
-    } else if (line.contains("error") || line.contains("failed"))
-        && (line.contains("config") || line.contains("parse") || line.contains("rule"))
+    } else if (contains_ascii_case_insensitive(line, b"error")
+        || contains_ascii_case_insensitive(line, b"failed"))
+        && (contains_ascii_case_insensitive(line, b"config")
+            || contains_ascii_case_insensitive(line, b"parse")
+            || contains_ascii_case_insensitive(line, b"rule"))
     {
         "核心配置或规则加载失败"
     } else {
@@ -2367,6 +2386,13 @@ fn record_core_diagnostic(line: &[u8], diagnostics: &Mutex<Vec<&'static str>>) {
         saved.push(category);
         eprintln!("[mihomo] core diagnostic: {category}");
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 enum CoreReadyChild<'a> {

@@ -3,6 +3,8 @@ let mihomoSettings = null;
 let quanxUpdating = false;
 let refreshTimer = null;
 let refreshLoading = false;
+let dashboardReady = false;
+let dashboardActive = true;
 let managementToken = '';
 let managementLoading = null;
 let accessSettings = null;
@@ -162,8 +164,8 @@ async function apiFetch(url,options={}){
     if(opts.body==null)opts.body='{}';
   }
   let response;
-  try{response=await(read?readApiResponse(url,opts):fetch(url,opts));}
-  catch(error){if(read)throw error;throw new Error('连接中断，操作结果待确认。请获取状态，勿重复提交');}
+  try{response=await readApiResponse(url,opts,read?12000:30000);}
+  catch(error){if(read)throw error;throw new Error((/请求超时/.test(error.message)?'请求超时':'连接中断')+'，操作结果待确认。请获取状态，勿重复提交');}
   if(response.status===202){
     const progress=await response.clone().json();
     if(progress.pending&&/^[a-f0-9]{32}$/.test(progress.operation_id||'')){
@@ -869,9 +871,13 @@ element('access-form').addEventListener('submit',requestAccessSave);
 element('proxy-auth-form').addEventListener('submit',saveProxyAuth);
 element('blocking-entry-form').addEventListener('submit',submitBlockingEntry);
 element('rule-inspect-form').addEventListener('submit',event=>{event.preventDefault();inspectDomainRules();});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh(true);loadMihomoRuntime(true);if(pendingOperations.size&&!operationWaiters.size)resumeManagementOperations();}});
-window.addEventListener('pagehide',()=>{if(pendingCaptchaResult){pendingCaptchaResult.reject(new Error('页面已离开'));pendingCaptchaResult=null;}for(const id of ['access-password','proxy-auth-password','sec-current_password','sec-captcha_key','sec-private_key_pem','pw-old','pw-new','pw-new2'])element(id).value='';});
+function stopDashboardPolling(){if(refreshTimer!==null){clearInterval(refreshTimer);refreshTimer=null;}}
+function startDashboardPolling(){if(!dashboardReady||!dashboardActive||document.hidden||refreshTimer!==null)return;refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}
+function resumeDashboardPolling(){if(!dashboardReady||!dashboardActive||document.hidden)return;startDashboardPolling();refresh(true);loadMihomoRuntime(true);if(pendingOperations.size&&!operationWaiters.size)resumeManagementOperations();}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopDashboardPolling();else resumeDashboardPolling();});
+window.addEventListener('pageshow',()=>{dashboardActive=true;resumeDashboardPolling();});
+window.addEventListener('pagehide',()=>{dashboardActive=false;stopDashboardPolling();if(pendingCaptchaResult){pendingCaptchaResult.reject(new Error('页面已离开'));pendingCaptchaResult=null;}for(const id of ['access-password','proxy-auth-password','sec-current_password','sec-captcha_key','sec-private_key_pem','pw-old','pw-new','pw-new2'])element(id).value='';});
 (async()=>{
-  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
+  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();dashboardReady=true;startDashboardPolling();}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
 })();
 

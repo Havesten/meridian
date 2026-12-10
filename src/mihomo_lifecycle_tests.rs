@@ -87,6 +87,7 @@ async fn unchanged_enable_repairs_missing_and_incomplete_redirect_without_core_r
     let mut settings = manager.settings();
     settings.enabled = true;
     settings.redirect_enabled = true;
+    settings.daily_restart_enabled = false;
     settings.route_cn_direct = false;
     settings.binary_path = binary.to_string_lossy().into_owned();
     storage::save_json_async(&manager.database_path, "mihomo_settings", &settings)
@@ -214,6 +215,64 @@ async fn unchanged_enable_repairs_missing_and_incomplete_redirect_without_core_r
     assert_eq!(fs::read(&manager.database_path).unwrap(), database);
     assert_eq!(fs::read(&manager.config_path).unwrap(), config);
     assert!(!manager.config_path.with_extension("yaml.new").exists());
+    // The periodic supervisor must repair firmware drift even when no UI
+    // action arrives, while keeping the running core and saved files intact.
+    crate::sys::disable_all_mihomo_redirects_async()
+        .await
+        .unwrap();
+    assert!(!manager.status().await.redirect_enabled);
+    manager.supervise_tick(0).await;
+    assert!(manager.status().await.redirect_enabled);
+    command(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-D",
+            "ZXMIHOMO",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "15354",
+        ],
+    );
+    manager.supervise_tick(0).await;
+    assert_eq!(
+        command("iptables", &["-t", "nat", "-S", "ZXMIHOMO"])
+            .lines()
+            .count(),
+        12
+    );
+    command(
+        "iptables",
+        &[
+            "-t",
+            "nat",
+            "-R",
+            "ZXMIHOMO",
+            "1",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            "15354",
+            "-c",
+            "7",
+            "777",
+        ],
+    );
+    manager.supervise_tick(0).await;
+    assert!(command("iptables-save", &["-c", "-t", "nat"]).contains("[7:777] -A ZXMIHOMO"));
+    assert_eq!(manager.status().await.pid, pid);
+    assert_eq!(fs::read(&manager.database_path).unwrap(), database);
+    assert_eq!(fs::read(&manager.config_path).unwrap(), config);
     manager
         .child
         .lock()
@@ -568,4 +627,13 @@ async fn core_diagnostics_are_bounded_and_never_retain_raw_secrets() {
     assert!(result.contains("端口已被占用"));
     assert!(!result.contains("secret"));
     assert!(!result.contains("private.example"));
+}
+
+#[test]
+fn core_diagnostics_match_ascii_markers_without_utf8_conversion() {
+    let saved = Mutex::new(Vec::new());
+    record_core_diagnostic(b"ERROR: malformed \xff CONFIG", &saved);
+    record_core_diagnostic(b"FaTaL ErRoR: panic", &saved);
+    let result = saved.lock().unwrap().clone();
+    assert_eq!(result, vec!["核心配置或规则加载失败", "核心发生内部异常"]);
 }

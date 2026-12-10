@@ -55,8 +55,15 @@ def main():
 
         expired = logs / "meridian-2000-01-01.log.1"
         expired.write_bytes(b"expired")
-        old_time = (datetime.now(timezone.utc) - timedelta(days=92)).timestamp()
+        old_time = (datetime.now(timezone.utc) - timedelta(days=32)).timestamp()
         os.utime(expired, (old_time, old_time))
+        retained = logs / "meridian-2000-01-02.log"
+        retained.write_bytes(b"recent")
+        recent_time = (datetime.now(timezone.utc) - timedelta(days=29)).timestamp()
+        os.utime(retained, (recent_time, recent_time))
+        unrelated = logs / "another-program.log"
+        unrelated.write_bytes(b"unrelated")
+        os.utime(unrelated, (old_time, old_time))
         cleaner = subprocess.Popen(
             ["/bin/sh", str(script), "_log_cleanup"],
             stdout=subprocess.DEVNULL,
@@ -64,11 +71,13 @@ def main():
         )
         try:
             assert wait_until(lambda: not expired.exists()), "expired file was not pruned"
+            assert retained.read_bytes() == b"recent", "recent Meridian log was pruned"
+            assert unrelated.read_bytes() == b"unrelated", "unrelated log was pruned"
         finally:
             cleaner.terminate()
             cleaner.wait(timeout=5)
 
-    print("live log rotation and 90-day pruning passed")
+    print("live log rotation and scoped 30-day pruning passed")
 
 
 if __name__ == "__main__":

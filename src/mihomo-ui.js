@@ -309,16 +309,17 @@ function acceptMihomoRuntime(runtime, overview=false) {
   renderActiveMihomoRuntime();
 }
 
-function renderRuntimeSection(name, data, render) {
-  const key=JSON.stringify(data);
+function renderRuntimeSection(name, data, render, view=[]) {
+  const version=typeof mhRuntime.topology_version==='string'&&mhRuntime.topology_version;
+  const key=JSON.stringify(version?[version,...view]:data);
   if(mhRenderKeys.get(name)===key)return;
   render();mhRenderKeys.set(name,key);
 }
 
 function renderActiveMihomoRuntime() {
-  if(mhCurrentTab==='policies')renderRuntimeSection('policies',[mhRuntime.groups,mhRuntime.nodes,mhSelectedGroup,mhBusy],renderMihomoPolicies);
+  if(mhCurrentTab==='policies')renderRuntimeSection('policies',[mhRuntime.groups,mhRuntime.nodes,mhSelectedGroup,mhBusy],renderMihomoPolicies,[mhSelectedGroup,mhBusy]);
   if(mhCurrentTab==='subscriptions'){
-    renderRuntimeSection('nodes',[mhRuntime.nodes,document.getElementById('mh-node-search').value],renderMihomoNodes);
+    renderRuntimeSection('nodes',[mhRuntime.nodes,document.getElementById('mh-node-search').value],renderMihomoNodes,[document.getElementById('mh-node-search').value]);
     renderRuntimeSection('providers',mhRuntime.providers,()=>{
       document.getElementById('mh-provider-status').innerHTML = mhRuntime.providers.map(p =>
     '<div class="mh-provider-state"><div><strong>' + esc(p.name) + '</strong> · ' + p.node_count + ' 个节点' +

@@ -171,6 +171,7 @@ impl SystemMetrics {
 
 pub(crate) async fn run_sampler(metrics: std::sync::Arc<SystemMetrics>) {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
         metrics.sample_cpu().await;

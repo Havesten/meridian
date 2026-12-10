@@ -1,6 +1,6 @@
 #!/bin/sh
 # Meridian service script for ZTE BE7200 Pro+ (SR7410).
-# - Bounded daily service logs with automatic 90-day retention
+# - Bounded daily service logs with automatic 30-day retention
 # - Self-healing: clears owned capture rules after a crash, then restarts
 # - Native transparent proxy starts OFF; Mihomo restores its saved LAN redirect setting
 # - One-command clean uninstall: /Plugin/zxproxy/zxproxy.sh uninstall
@@ -137,7 +137,7 @@ cleanup_web_access() {
 }
 
 prune_logs() {
-    find "$LOG_DIR" -type f -name 'meridian-*.log*' -mtime +90 -exec rm -f {} \; 2>/dev/null
+    find "$LOG_DIR" -type f -name 'meridian-*.log*' -mtime +30 -exec rm -f {} \; 2>/dev/null
 }
 
 log_cleanup_loop() {
@@ -297,7 +297,7 @@ case "$1" in
         rm -f "$STOP_FLAG"
         ("$0" _watchdog >/dev/null 2>&1 </dev/null &)
         sleep 1
-        echo "Meridian started (self-healing enabled; logs retained for 90 days)"
+        echo "Meridian started (self-healing enabled; logs retained for 30 days)"
         ;;
     stop)
         touch "$STOP_FLAG"

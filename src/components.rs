@@ -1312,17 +1312,41 @@ impl MihomoManager {
                 }
             }
         }
-        let mut children = self.components.children.lock().await;
+        let install_records: Vec<_> = IDS
+            .iter()
+            .map(|id| (*id, config.get(id).installed.clone()))
+            .collect();
+        let install_errors = component_storage_io(move || {
+            Ok(install_records
+                .into_iter()
+                .map(|(id, record)| {
+                    let error = record.and_then(|record| installed_guard(&record).err());
+                    (id, error)
+                })
+                .collect::<BTreeMap<_, _>>())
+        })
+        .await
+        .unwrap_or_else(|error| IDS.iter().map(|id| (*id, Some(error.clone()))).collect());
+        let child_statuses: BTreeMap<_, _> = {
+            let mut children = self.components.children.lock().await;
+            IDS.iter()
+                .filter(|id| **id != "base")
+                .map(|id| {
+                    let status = match children.get_mut(*id) {
+                        Some(child) => match child.try_wait() {
+                            Ok(None) => (true, child.id()),
+                            _ => (false, None),
+                        },
+                        None => (false, None),
+                    };
+                    (*id, status)
+                })
+                .collect()
+        };
         let mut components = Vec::new();
         for id in IDS {
             let cfg = config.get(id);
-            let install_error = if let Some(record) = cfg.installed.clone() {
-                component_storage_io(move || Ok(installed_guard(&record).err()))
-                    .await
-                    .unwrap_or_else(Some)
-            } else {
-                None
-            };
+            let install_error = install_errors.get(id).cloned().flatten();
             let installed = cfg.installed.is_some() && install_error.is_none();
             let (running, pid) = if id == "base" {
                 (
@@ -1334,13 +1358,7 @@ impl MihomoManager {
                     },
                 )
             } else {
-                match children.get_mut(id) {
-                    Some(child) => match child.try_wait() {
-                        Ok(None) => (true, child.id()),
-                        _ => (false, None),
-                    },
-                    None => (false, None),
-                }
+                child_statuses.get(id).copied().unwrap_or((false, None))
             };
             let item = artifact(id).ok();
             let (name, description) = component_info_name(id);
@@ -1361,7 +1379,6 @@ impl MihomoManager {
                 "last_error":install_error.or_else(||errors.get(id).cloned()).unwrap_or_default(),
                 "download_available":item.is_some(),"download":download,"capabilities":item.map(|a|a.capabilities).unwrap_or_default()}));
         }
-        drop(children);
         json!({"ok":true,"managed":config.managed,"download_base":DOWNLOAD_BASE,"version":crate::project::version(),
             "components":components,"tun":config.tun_settings,"settings":self.settings_view(),"status":base_status})
     }

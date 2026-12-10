@@ -132,6 +132,30 @@ mod security_tests {
         }
     }
     #[tokio::test]
+    async fn http_body_limit_excludes_request_headers() {
+        let f = Fixture::new();
+        let body = " ".repeat(524_288);
+        for padding in [0, 15_000] {
+            let response = f
+                .request(
+                    "POST",
+                    "/unknown-entry",
+                    &body,
+                    &format!("X-Padding: {}\r\n", "x".repeat(padding)),
+                    true,
+                )
+                .await;
+            assert!(
+                response.starts_with("HTTP/1.1 404 "),
+                "maximum body with {padding} header bytes did not reach routing: {response:?}"
+            );
+        }
+        let response = f
+            .request("POST", "/unknown-entry", &(body + " "), "", true)
+            .await;
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response:?}");
+    }
+    #[tokio::test]
     async fn hidden_entry_and_anonymous_assets_disclose_no_dashboard() {
         let f = Fixture::new();
         for path in [
@@ -1150,6 +1174,15 @@ async fn handle_http(
                             length_seen = true;
                             content_len = match v.trim().parse::<usize>() {
                                 Ok(n) if n <= 524_288 => n,
+                                Ok(_) => {
+                                    return write_response(
+                                        &mut stream,
+                                        "413 Payload Too Large",
+                                        "application/json",
+                                        br#"{"error":"request too large"}"#,
+                                    )
+                                    .await;
+                                }
                                 _ => return Ok(()),
                             };
                         }
@@ -1165,9 +1198,6 @@ async fn handle_http(
             if buf.len() >= end + content_len {
                 break;
             }
-        }
-        if buf.len() > 524_288 {
-            break;
         }
     }
 
