@@ -471,9 +471,10 @@ const toggleConnections = (tab,open) => {connectionDetails[tab].open=open;connec
 
   fetchHook=async(url,options)=>url==='/api/unit-body-hang'?{...response({}),text:()=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true}))}:undefined;
   const bodyHang=run("apiFetch('/api/unit-body-hang')");await settle();[...pendingTimeouts.values()][0]();await assert.rejects(bodyHang,/请求超时/);assert.equal(pendingTimeouts.size,0);
-  let finishPost;fetchHook=async url=>url==='/api/unit-post'?new Promise(resolve=>{finishPost=()=>resolve(response({ok:true}));}):undefined;
-  const slowPost=run("apiFetch('/api/unit-post',{method:'POST'})");await settle();assert.equal(pendingTimeouts.size,0,'write operations have no browser cancellation timer');finishPost();await slowPost;
-  fetchHook=null;console.log('PASS request boundaries: GET body reads remain timed, POST is neither timed out nor retried');
+  let finishPostBody;fetchHook=async(url,options)=>url==='/api/unit-post'?{...response({ok:true}),text:()=>new Promise((resolve,reject)=>{finishPostBody=()=>resolve(JSON.stringify({ok:true}));options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true});})}:undefined;
+  const slowPost=run("apiFetch('/api/unit-post',{method:'POST'})");await settle();assert.equal(pendingTimeouts.size,1,'write operations have a bounded browser cancellation timer');[...pendingTimeouts.values()][0]();await assert.rejects(slowPost,/请求超时.*待确认/);assert.equal(requests.filter(r=>r.options.method==='POST').length,1,'a timed out write is never retried');
+  fetchHook=async url=>url==='/api/unit-post'?response({ok:true}):undefined;await run("apiFetch('/api/unit-post',{method:'POST'})");assert.equal(requests.filter(r=>r.options.method==='POST').length,2);
+  fetchHook=null;console.log('PASS request boundaries: GET and POST response bodies are bounded, timed out writes remain non-retried and require a later manual request');
 
   context.fullTopology={...structuredClone(runtime),topology_version:'core-a:topology-1',topology_unchanged:false,node_count:1,group_count:1};
   run("mhCurrentTab='subscriptions';acceptMihomoRuntime(fullTopology)");requests.length=0;
