@@ -47,7 +47,7 @@ impl SystemMetrics {
             return;
         };
         let now = unix_now();
-        let (snapshot, clock_went_back) = {
+        let (clock_went_back, should_persist) = {
             let mut samples = self.cpu_samples.lock().unwrap();
             let mut clock_went_back = false;
             if let Some(previous) = samples.back() {
@@ -76,20 +76,19 @@ impl SystemMetrics {
             while samples.len() > CPU_SAMPLE_LIMIT {
                 samples.pop_front();
             }
-            (samples.iter().cloned().collect::<Vec<_>>(), clock_went_back)
-        };
-        if clock_went_back {
-            *self.last_persisted_at.lock().unwrap() = None;
-        }
-        let persist = {
             let mut last = self.last_persisted_at.lock().unwrap();
+            if clock_went_back {
+                *last = None;
+            }
             let persist = last.is_none_or(|at| now.saturating_sub(at) >= 15 * 60);
             if persist {
                 *last = Some(now);
             }
-            persist
+            let snapshot = persist.then(|| samples.iter().cloned().collect::<Vec<_>>());
+            (clock_went_back, snapshot)
         };
-        if persist {
+        let _ = clock_went_back;
+        if let Some(snapshot) = should_persist {
             if let Some(path) = &self.database_path {
                 if crate::storage::save_json_async(path, "system_cpu_history", &snapshot)
                     .await
@@ -101,32 +100,34 @@ impl SystemMetrics {
         }
     }
 
-    pub(crate) fn cpu_average_24h(&self) -> Option<f64> {
+    /// Compute 24h weighted CPU average and covered seconds in a single
+    /// zero-allocation pass over the ring buffer.
+    pub(crate) fn cpu_24h_summary(&self) -> (Option<f64>, u64) {
         let now = unix_now();
         let cutoff = now.saturating_sub(CPU_HISTORY_WINDOW_SECS);
-        let samples: Vec<_> = self
-            .cpu_samples
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|sample| {
-                sample.at_unix >= cutoff.saturating_sub(CPU_MAX_SAMPLE_GAP_SECS)
-                    && sample.at_unix <= now
-            })
-            .cloned()
-            .collect();
+        let min_at = cutoff.saturating_sub(CPU_MAX_SAMPLE_GAP_SECS);
+        let samples = self.cpu_samples.lock().unwrap();
         let mut weighted_usage = 0.0;
         let mut covered_seconds = 0.0;
-        for pair in samples.windows(2) {
-            add_cpu_interval(
-                &pair[0],
-                &pair[1],
-                cutoff,
-                &mut weighted_usage,
-                &mut covered_seconds,
-            );
+        let mut prev: Option<&CpuSample> = None;
+        for sample in samples
+            .iter()
+            .filter(|sample| sample.at_unix >= min_at && sample.at_unix <= now)
+        {
+            if let Some(left) = prev {
+                add_cpu_interval(
+                    left,
+                    sample,
+                    cutoff,
+                    &mut weighted_usage,
+                    &mut covered_seconds,
+                );
+            }
+            prev = Some(sample);
         }
-        (covered_seconds > 0.0).then(|| (weighted_usage / covered_seconds * 1000.0).round() / 10.0)
+        let avg =
+            (covered_seconds > 0.0).then(|| (weighted_usage / covered_seconds * 1000.0).round() / 10.0);
+        (avg, covered_seconds as u64)
     }
 
     /// Return the CPU utilization since the previous status request.
@@ -144,28 +145,6 @@ impl SystemMetrics {
             idle,
             now.duration_since(at),
         )
-    }
-
-    pub(crate) fn cpu_coverage_seconds_24h(&self) -> u64 {
-        let now = unix_now();
-        let cutoff = now.saturating_sub(CPU_HISTORY_WINDOW_SECS);
-        let samples: Vec<_> = self
-            .cpu_samples
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|sample| {
-                sample.at_unix >= cutoff.saturating_sub(CPU_MAX_SAMPLE_GAP_SECS)
-                    && sample.at_unix <= now
-            })
-            .cloned()
-            .collect();
-        let mut covered = 0.0;
-        let mut ignored = 0.0;
-        for pair in samples.windows(2) {
-            add_cpu_interval(&pair[0], &pair[1], cutoff, &mut ignored, &mut covered);
-        }
-        covered as u64
     }
 }
 
@@ -223,16 +202,23 @@ fn parse_cpu_counters(raw: &str) -> Option<(u64, u64)> {
     if fields.next()? != "cpu" {
         return None;
     }
-    let values: Vec<u64> = fields.map(str::parse).collect::<Result<_, _>>().ok()?;
-    if values.len() < 4 {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    let mut idle = 0u64;
+    for token in fields {
+        let value = token.parse::<u64>().ok()?;
+        // Linux's guest and guest_nice counters are already included in user/nice.
+        if count < 8 {
+            total = total.checked_add(value)?;
+        }
+        if count == 3 || count == 4 {
+            idle = idle.checked_add(value)?;
+        }
+        count += 1;
+    }
+    if count < 4 {
         return None;
     }
-    // Linux's guest and guest_nice counters are already included in user/nice.
-    let total = values
-        .iter()
-        .take(8)
-        .try_fold(0u64, |sum, value| sum.checked_add(*value))?;
-    let idle = values[3].checked_add(values.get(4).copied().unwrap_or(0))?;
     (total >= idle).then_some((total, idle))
 }
 

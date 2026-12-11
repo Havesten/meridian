@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Unlock CPU affinity so the process can utilize all online cores (0..num_cpus),
@@ -206,7 +206,39 @@ fn firewall_command(
             terminate_firewall_command(child);
             return Err("防火墙命令执行超时，已请求终止命令".into());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            terminate_firewall_command(child);
+            return Err("防火墙命令执行超时，已请求终止命令".into());
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            2
+        ];
+        let mut nfds: libc::nfds_t = 0;
+        if !stdout_closed {
+            fds[nfds as usize].fd = stdout.as_raw_fd();
+            nfds += 1;
+        }
+        if !stderr_closed {
+            fds[nfds as usize].fd = stderr.as_raw_fd();
+            nfds += 1;
+        }
+        if nfds > 0 {
+            // Wake immediately when iptables writes or closes its pipes instead
+            // of sleeping 5 ms per poll cycle.
+            let wait_ms = remaining
+                .min(Duration::from_millis(25))
+                .as_millis()
+                .clamp(1, 25) as libc::c_int;
+            let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds, wait_ms) };
+        } else {
+            std::thread::sleep(remaining.min(Duration::from_millis(2)));
+        }
     }
 }
 
@@ -306,6 +338,21 @@ pub fn configure_web_firewall(
 const MIHOMO_CHAIN: &str = "ZXMIHOMO";
 const MIHOMO_QUIC_CHAIN: &str = "ZXMIHOMO_QUIC";
 const MAX_CAPTURE_RULES: usize = 4096;
+const REDIRECT_STATUS_CACHE_TTL: Duration = Duration::from_secs(15);
+const LAN_INTERFACES_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn redirect_status_cache() -> &'static Mutex<Option<(String, bool, Instant)>> {
+    static CACHE: OnceLock<Mutex<Option<(String, bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_mihomo_redirect_cache() {
+    *redirect_status_cache().lock().unwrap() = None;
+}
+
+fn record_mihomo_redirect_cache(lan_if: &str, enabled: bool) {
+    *redirect_status_cache().lock().unwrap() = Some((lan_if.to_owned(), enabled, Instant::now()));
+}
 
 fn capture_mutation_lock() -> Arc<tokio::sync::Mutex<()>> {
     static LOCK: OnceLock<Arc<tokio::sync::Mutex<()>>> = OnceLock::new();
@@ -369,6 +416,22 @@ pub fn available_lan_interfaces() -> Vec<String> {
         .filter(|name| validate_lan_interface_name(name).is_ok())
         .collect();
     names.sort_unstable();
+    names
+}
+
+pub fn available_lan_interfaces_cached() -> Vec<String> {
+    static CACHE: OnceLock<Mutex<Option<(Vec<String>, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((names, updated_at)) = guard.as_ref() {
+            if updated_at.elapsed() < LAN_INTERFACES_CACHE_TTL {
+                return names.clone();
+            }
+        }
+    }
+    let names = available_lan_interfaces();
+    *cache.lock().unwrap() = Some((names.clone(), Instant::now()));
     names
 }
 
@@ -635,7 +698,14 @@ fn clear_capture_rules_with(
 }
 
 fn clear_capture_rules(native: bool) -> Result<(), String> {
-    clear_capture_rules_with(native, &mut iptables_output)
+    if !native {
+        invalidate_mihomo_redirect_cache();
+    }
+    let result = clear_capture_rules_with(native, &mut iptables_output);
+    if !native {
+        invalidate_mihomo_redirect_cache();
+    }
+    result
 }
 
 /// Remove only this program's redirect chains, on every previously used interface.
@@ -649,7 +719,7 @@ pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
 
 pub fn is_mihomo_redirect_enabled_checked(lan_if: &str) -> Result<bool, String> {
     validate_lan_interface_name(lan_if)?;
-    Ok(capture_rule_snapshot("nat")?
+    let enabled = capture_rule_snapshot("nat")?
         .lines()
         .filter_map(capture_rule_tokens)
         .any(|rule| {
@@ -658,7 +728,9 @@ pub fn is_mihomo_redirect_enabled_checked(lan_if: &str) -> Result<bool, String> 
                 && rule
                     .windows(2)
                     .any(|pair| pair[0] == "-i" && pair[1] == lan_if)
-        }))
+        });
+    record_mihomo_redirect_cache(lan_if, enabled);
+    Ok(enabled)
 }
 
 pub fn disable_mihomo_redirect(_lan_if: &str) -> Result<(), String> {
@@ -693,6 +765,7 @@ pub async fn ensure_mihomo_redirect_async(
         let nat = capture_rule_snapshot_with("nat", deadline, &mut iptables_output)?;
         let filter = capture_rule_snapshot_with("filter", deadline, &mut iptables_output)?;
         if mihomo_redirect_snapshot_complete(&nat, &filter, &lan_if, dns_port, redir_port) {
+            record_mihomo_redirect_cache(&lan_if, true);
             return Ok(());
         }
         enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port)
@@ -804,6 +877,17 @@ pub async fn is_mihomo_redirect_enabled_async(lan_if: String) -> Result<bool, St
         .map_err(|_| "防火墙状态任务失败".to_string())?
 }
 
+pub async fn is_mihomo_redirect_enabled_cached_async(lan_if: String) -> Result<bool, String> {
+    validate_lan_interface_name(&lan_if)?;
+    if let Some((cached_if, enabled, updated_at)) = redirect_status_cache().lock().unwrap().as_ref()
+    {
+        if cached_if == &lan_if && updated_at.elapsed() < REDIRECT_STATUS_CACHE_TTL {
+            return Ok(*enabled);
+        }
+    }
+    is_mihomo_redirect_enabled_async(lan_if).await
+}
+
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || {
         enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port)
@@ -909,6 +993,7 @@ fn enable_mihomo_redirect_unlocked(
             Err(error) => format!("写入 Mihomo 防火墙规则失败；清理失败：{error}"),
         });
     }
+    record_mihomo_redirect_cache(lan_if, true);
     Ok(())
 }
 

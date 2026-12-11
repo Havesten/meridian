@@ -262,7 +262,55 @@ pub struct MihomoManager {
     quanx_last_error: RwLock<String>,
     quanx_update: AsyncMutex<()>,
     quanx_last_attempt: Mutex<Option<Instant>>,
+    ad_rules_cache: Mutex<Option<CachedAdRulesCheck>>,
     pub(crate) ad_block_writer: storage::AdBlockWriter,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AdRulesFileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+struct CachedAdRulesCheck {
+    stamp: AdRulesFileStamp,
+    rule_count: Option<usize>,
+}
+
+fn ad_rules_file_stamp(path: &Path, metadata: &fs::Metadata) -> AdRulesFileStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        AdRulesFileStamp {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        AdRulesFileStamp {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -354,6 +402,7 @@ impl MihomoManager {
             quanx_last_error: RwLock::new(String::new()),
             quanx_update: AsyncMutex::new(()),
             quanx_last_attempt: Mutex::new(None),
+            ad_rules_cache: Mutex::new(None),
             ad_block_writer,
         }
     }
@@ -382,7 +431,7 @@ impl MihomoManager {
     fn render_for_settings(&self, settings: &MihomoSettings) -> Result<Vec<u8>, String> {
         let ad_path = ad_rules_file_path(settings);
         let relative_ad_path = (settings.ad_rules_enabled
-            && load_valid_ad_rules(&ad_path).is_some())
+            && self.cached_ad_rules_count(&ad_path).is_some())
         .then_some(format!("./rule_providers/{AD_RULE_FILE_NAME}"));
         self.render_for_settings_with_ad_path(settings, relative_ad_path.as_deref())
     }
@@ -435,14 +484,40 @@ impl MihomoManager {
         serde_json::to_vec_pretty(&config).map_err(|_| "生成 Mihomo 配置失败".to_string())
     }
 
+    fn cached_ad_rules_count(&self, path: &Path) -> Option<usize> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                *self.ad_rules_cache.lock().unwrap() = None;
+                return None;
+            }
+        };
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > ad_rules::MAX_DOWNLOAD_BYTES as u64
+        {
+            *self.ad_rules_cache.lock().unwrap() = None;
+            return None;
+        }
+        let stamp = ad_rules_file_stamp(path, &metadata);
+        if let Some(cached) = self.ad_rules_cache.lock().unwrap().as_ref() {
+            if cached.stamp == stamp {
+                return cached.rule_count;
+            }
+        }
+        let rule_count = load_valid_ad_rules(path).map(|parsed| parsed.domains.len());
+        *self.ad_rules_cache.lock().unwrap() = Some(CachedAdRulesCheck { stamp, rule_count });
+        rule_count
+    }
+
     pub fn ad_rules_status(&self) -> AdRulesStatus {
         let settings = self.settings();
         let path = ad_rules_file_path(&settings);
-        match load_valid_ad_rules(&path) {
-            Some(parsed) => AdRulesStatus {
+        match self.cached_ad_rules_count(&path) {
+            Some(rule_count) => AdRulesStatus {
                 installed: true,
                 enabled: settings.ad_rules_enabled,
-                rule_count: parsed.domains.len(),
+                rule_count,
             },
             None => AdRulesStatus {
                 installed: false,
@@ -455,7 +530,7 @@ impl MihomoManager {
     pub async fn set_ad_rules_enabled(&self, enabled: bool) -> Result<(), String> {
         let _transition = self.transition.lock().await;
         let mut settings = self.settings();
-        if enabled && load_valid_ad_rules(&ad_rules_file_path(&settings)).is_none() {
+        if enabled && self.cached_ad_rules_count(&ad_rules_file_path(&settings)).is_none() {
             return Err("请先导入有效的广告策略，再开启广告拦截".into());
         }
         if settings.ad_rules_enabled == enabled {
@@ -624,7 +699,10 @@ impl MihomoManager {
             (running, pid)
         };
         let redirect_enabled = if settings.redirect_enabled {
-            match crate::sys::is_mihomo_redirect_enabled_async(settings.lan_interface.clone()).await
+            match crate::sys::is_mihomo_redirect_enabled_cached_async(
+                settings.lan_interface.clone(),
+            )
+            .await
             {
                 Ok(enabled) => enabled,
                 Err(error) => {
@@ -642,7 +720,7 @@ impl MihomoManager {
             binary_found: Path::new(&settings.binary_path).is_file(),
             redirect_enabled,
             lan_interface: settings.lan_interface.clone(),
-            available_lan_interfaces: crate::sys::available_lan_interfaces(),
+            available_lan_interfaces: crate::sys::available_lan_interfaces_cached(),
             pid,
             binary_path: settings.binary_path,
             data_dir: settings.data_dir,
@@ -1090,6 +1168,11 @@ impl MihomoManager {
     }
 
     pub async fn supervise_tick(&self, now_unix: u64) {
+        self.supervise_tick_with_redirect_check(now_unix, true)
+            .await;
+    }
+
+    async fn supervise_tick_with_redirect_check(&self, now_unix: u64, check_redirect: bool) {
         let _transition = self.transition.lock().await;
         let settings = self.settings();
         if !settings.enabled {
@@ -1128,7 +1211,7 @@ impl MihomoManager {
             return;
         }
         if running {
-            if settings.redirect_enabled {
+            if check_redirect && settings.redirect_enabled {
                 if let Err(error) = crate::sys::ensure_mihomo_redirect_async(
                     settings.lan_interface,
                     settings.dns_port,
@@ -1737,14 +1820,20 @@ impl MihomoManager {
 pub async fn run_supervisor(manager: std::sync::Arc<MihomoManager>) {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick: u64 = 0;
     loop {
         timer.tick().await;
+        // Core liveness and daily restart remain on a 15-second cadence, while
+        // iptables drift verification runs once per minute to cut fork overhead.
+        let check_redirect = tick % 4 == 0;
+        tick = tick.wrapping_add(1);
         manager
-            .supervise_tick(
+            .supervise_tick_with_redirect_check(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+                check_redirect,
             )
             .await;
         manager.supervise_components().await;
@@ -2172,7 +2261,7 @@ fn render_config_with_quanx(
         "geo-auto-update": settings.geo_auto_update,
         "geo-update-interval": settings.geo_update_interval_hours,
         "geodata-loader": "memconservative",
-        "profile": {"store-selected": true, "store-fake-ip": true},
+        "profile": {"store-selected": true, "store-fake-ip": settings.dns.enhanced_mode == "fake-ip"},
         "hosts": blocking.hosts,
         "sniffer": {
             "enable": true,
@@ -3481,6 +3570,19 @@ mod tests {
             .is_none());
         assert!(!manager.ad_rules_status().installed);
         assert_eq!(fs::read(&policy_path).unwrap(), b"payload: [broken");
+        // Verify metadata-keyed cache reuses parsed count and clears on removal.
+        fs::write(
+            &policy_path,
+            include_bytes!("mihomo_ad_rules_fixtures/awa_payload.yaml"),
+        )
+        .unwrap();
+        let first = manager.ad_rules_status();
+        let second = manager.ad_rules_status();
+        assert!(first.installed && first.rule_count > 0 && first.rule_count == second.rule_count);
+        assert!(manager.ad_rules_cache.lock().unwrap().is_some());
+        fs::remove_file(&policy_path).unwrap();
+        assert!(!manager.ad_rules_status().installed);
+        assert!(manager.ad_rules_cache.lock().unwrap().is_none());
         let _ = fs::remove_dir_all(home);
     }
 

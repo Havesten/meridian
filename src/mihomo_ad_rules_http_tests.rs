@@ -1,6 +1,4 @@
 use super::*;
-use crate::fakeip::{DomainRules, FakeIpPool};
-use std::net::Ipv4Addr;
 
 struct Fixture {
     state: Arc<AppState>,
@@ -17,15 +15,7 @@ impl Fixture {
             std::env::temp_dir().join(format!("mihomo-ad-http-{}", web_security::hex(&random)));
         std::fs::create_dir(&dir).unwrap();
         let state = Arc::new(AppState::new(
-            vec![],
-            vec![],
-            None,
             String::new(),
-            Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096)),
-            Arc::new(DomainRules::new(vec![])),
-            "br0".into(),
-            15353,
-            12345,
             Some(dir.join("state.json").to_string_lossy().into_owned()),
         ));
         state

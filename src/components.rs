@@ -1536,9 +1536,17 @@ impl MihomoManager {
         }
     }
     pub(super) fn component_command_env(&self, command: &mut Command) -> Result<(), String> {
+        self.component_command_env_for_role(command, "base")
+    }
+    pub(super) fn component_command_env_for_role(
+        &self,
+        command: &mut Command,
+        role: &str,
+    ) -> Result<(), String> {
         command
             .env_remove("MERIDIAN_QUIC_BRIDGE_PORT")
             .env_remove("MERIDIAN_QUIC_BRIDGE_SECRET");
+        apply_component_go_runtime_env(command, role);
         let cfg = self.components.settings.read().unwrap().clone();
         if cfg.managed {
             let parent = unsafe { libc::getpid() };
@@ -1653,7 +1661,11 @@ impl MihomoManager {
         if id == "quic" {
             let base: Value = serde_json::from_slice(&self.render_for_settings(settings)?)
                 .map_err(|_| "基础配置格式无效")?;
-            value["proxy-providers"] = base["proxy-providers"].clone();
+            // Base already runs provider health checks across the QUIC bridge.
+            // Disabling duplicate probes inside the QUIC helper saves sockets and RAM.
+            let mut providers = base["proxy-providers"].clone();
+            disable_quic_helper_health_checks(&mut providers);
+            value["proxy-providers"] = providers;
             value["dns"] = base["dns"].clone();
             value["dns"].as_object_mut().unwrap().remove("listen");
             value["dns"]["enhanced-mode"] = json!("redir-host");
@@ -1691,7 +1703,7 @@ impl MihomoManager {
             &serde_json::to_vec_pretty(&value).map_err(|_| "组件配置生成失败")?,
         )?;
         let mut command = Command::new(&installed.binary_path);
-        self.component_command_env(&mut command)?;
+        self.component_command_env_for_role(&mut command, id)?;
         command
             .arg("-d")
             .arg(&real_data)
@@ -2383,6 +2395,79 @@ fn validate_elf(path: &Path, arch: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn component_go_runtime_defaults(role: &str) -> (&'static str, &'static str, &'static str) {
+    // Tune Go GC and soft heap limits for embedded routers (e.g. dual-core
+    // Cortex-A53 with ~512 MiB RAM) so idle RSS stays low without GC thrashing.
+    match role {
+        "quic" | "tun" => ("40", "28MiB", "2"),
+        _ => ("40", "64MiB", "2"),
+    }
+}
+
+fn apply_component_go_runtime_env(command: &mut Command, role: &str) {
+    let (gogc, gomemlimit, gomaxprocs) = component_go_runtime_defaults(role);
+    let max_procs = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 2).to_string())
+        .unwrap_or_else(|_| gomaxprocs.to_string());
+    if std::env::var_os("GOGC").is_none() {
+        command.env("GOGC", gogc);
+    }
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        command.env("GOMEMLIMIT", gomemlimit);
+    }
+    if std::env::var_os("GOMAXPROCS").is_none() {
+        command.env("GOMAXPROCS", max_procs);
+    }
+}
+
+fn disable_quic_helper_health_checks(providers: &mut Value) {
+    let Some(map) = providers.as_object_mut() else {
+        return;
+    };
+    for provider in map.values_mut() {
+        if let Some(object) = provider.as_object_mut() {
+            object.insert("health-check".into(), json!({ "enable": false }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn go_runtime_defaults_match_component_roles() {
+        assert_eq!(component_go_runtime_defaults("base"), ("40", "64MiB", "2"));
+        assert_eq!(component_go_runtime_defaults("quic"), ("40", "28MiB", "2"));
+        assert_eq!(component_go_runtime_defaults("tun"), ("40", "28MiB", "2"));
+    }
+
+    #[test]
+    fn quic_helper_disables_duplicate_provider_health_checks() {
+        let mut providers = json!({
+            "sub_a": {
+                "type": "http",
+                "url": "https://example.com/sub",
+                "path": "./proxy_providers/sub_a.yaml",
+                "interval": 3600,
+                "health-check": {
+                    "enable": true,
+                    "url": "http://www.gstatic.com/generate_204",
+                    "interval": 300
+                }
+            },
+            "sub_b": {
+                "type": "http",
+                "url": "https://example.com/sub2"
+            }
+        });
+        disable_quic_helper_health_checks(&mut providers);
+        assert_eq!(providers["sub_a"]["health-check"], json!({"enable": false}));
+        assert_eq!(providers["sub_b"]["health-check"], json!({"enable": false}));
+        assert_eq!(providers["sub_a"]["url"], "https://example.com/sub");
+    }
 }
 
 #[cfg(test)]

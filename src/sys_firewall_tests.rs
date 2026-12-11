@@ -451,3 +451,14 @@ async fn synchronous_mutation_fails_fast_when_busy_inside_async_runtime() {
     drop(guard);
     assert_eq!(capture_mutation_with(lock, || Ok(42)).unwrap(), 42);
 }
+
+#[tokio::test]
+async fn redirect_status_cache_hits_and_invalidates() {
+    invalidate_mihomo_redirect_cache();
+    record_mihomo_redirect_cache("lan_cache0", true);
+    assert!(is_mihomo_redirect_enabled_cached_async("lan_cache0".into())
+        .await
+        .unwrap());
+    invalidate_mihomo_redirect_cache();
+    assert!(redirect_status_cache().lock().unwrap().is_none());
+}

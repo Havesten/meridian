@@ -37,8 +37,7 @@ mod security_tests {
     include!("maintenance_http_tests.rs");
     include!("components_http_tests.rs");
     use super::*;
-    use crate::fakeip::{DomainRules, FakeIpPool};
-    use std::{net::Ipv4Addr, path::PathBuf};
+    use std::path::PathBuf;
     struct Fixture {
         state: Arc<AppState>,
         mihomo: Arc<MihomoManager>,
@@ -59,15 +58,7 @@ mod security_tests {
                 std::env::temp_dir().join(format!("home-http-{}", web_security::hex(&random)));
             std::fs::create_dir(&dir).unwrap();
             let state = Arc::new(AppState::new(
-                vec![],
-                vec![],
-                None,
                 String::new(),
-                Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096)),
-                Arc::new(DomainRules::new(vec![])),
-                "br0".into(),
-                15353,
-                12345,
                 Some(dir.join("state.json").to_string_lossy().into_owned()),
             ));
             if initialize {
@@ -564,6 +555,96 @@ mod security_tests {
         task.abort();
         let _ = task.await;
     }
+
+    #[tokio::test]
+    async fn keep_alive_gzip_and_etag_work_without_bypassing_auth() {
+        let f = Fixture::new();
+        let login = f
+            .request(
+                "POST",
+                &f.path("/api/auth/login"),
+                r#"{"password":"Strong-fixture-pass123!"}"#,
+                "",
+                true,
+            )
+            .await;
+        assert!(login.starts_with("HTTP/1.1 200"));
+        let cookie = header_values(&login, "set-cookie")[0]
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 1. Authenticated GET with Accept-Encoding: gzip gets compressed JS + ETag.
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let (st, mh, sec) = (f.state.clone(), f.mihomo.clone(), f.security.clone());
+        let task = tokio::spawn(async move {
+            handle_http(
+                server,
+                st,
+                mh,
+                sec,
+                "192.0.2.17:10001".parse().unwrap(),
+                true,
+                9090,
+            )
+            .await
+            .unwrap();
+        });
+        let req1 = format!(
+            "GET {} HTTP/1.1\r\nHost: home.example.com:9443\r\nCookie: {cookie}\r\nAccept-Encoding: gzip\r\n\r\n",
+            f.path("/dashboard.js")
+        );
+        client.write_all(req1.as_bytes()).await.unwrap();
+        let mut raw1 = vec![0u8; 65536];
+        let mut collected = Vec::new();
+        let (head_len, content_len) = loop {
+            let n = client.read(&mut raw1).await.unwrap();
+            assert!(n > 0);
+            collected.extend_from_slice(&raw1[..n]);
+            if let Some(pos) = collected.windows(4).position(|w| w == b"\r\n\r\n") {
+                let h = String::from_utf8_lossy(&collected[..pos]);
+                let cl: usize = header_values(&h, "content-length")[0].parse().unwrap();
+                if collected.len() >= pos + 4 + cl {
+                    break (pos + 4, cl);
+                }
+            }
+        };
+        let head1 = String::from_utf8_lossy(&collected[..head_len]).into_owned();
+        assert!(head1.starts_with("HTTP/1.1 200 OK"), "{head1}");
+        assert!(head1.contains("Connection: keep-alive"), "{head1}");
+        assert!(head1.contains("Content-Encoding: gzip"), "{head1}");
+        assert!(
+            content_len < include_bytes!("dashboard.js").len(),
+            "gzipped JS should be smaller"
+        );
+        let etag = header_values(&head1, "etag")[0].to_string();
+
+        // 2. Second request on the SAME keep-alive connection with If-None-Match gets 304.
+        let req2 = format!(
+            "GET {} HTTP/1.1\r\nHost: home.example.com:9443\r\nCookie: {cookie}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n",
+            f.path("/dashboard.js")
+        );
+        client.write_all(req2.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = String::new();
+        client.read_to_string(&mut rest).await.unwrap();
+        task.await.unwrap();
+        assert!(rest.starts_with("HTTP/1.1 304 Not Modified"), "{rest}");
+        assert!(rest.contains("Connection: close"), "{rest}");
+
+        // 3. Unauthenticated request with valid ETag must still return 401.
+        let unauth = f
+            .request(
+                "GET",
+                &f.path("/dashboard.js"),
+                "",
+                &format!("If-None-Match: {etag}\r\n"),
+                true,
+            )
+            .await;
+        assert!(unauth.starts_with("HTTP/1.1 401 "), "{unauth}");
+    }
 }
 
 #[derive(Serialize)]
@@ -803,6 +884,125 @@ fn scoped_asset(asset: &str, entry: &str) -> String {
         .replace("src=\"/", &format!("src=\"/{entry}/"))
         .replace("__ENTRY_PATH__", entry)
 }
+
+const MAX_KEEPALIVE_REQUESTS: usize = 100;
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_HANDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECTION_MAX_LIFETIME: Duration = Duration::from_secs(300);
+
+struct CachedAsset {
+    plain: Vec<u8>,
+    gzip: Vec<u8>,
+    etag: String,
+}
+
+struct CachedAssetEntry {
+    entry_path: String,
+    assets: std::collections::HashMap<&'static str, Arc<CachedAsset>>,
+}
+
+fn cached_static_asset(
+    key: &'static str,
+    entry_path: &str,
+    build: impl FnOnce() -> Vec<u8>,
+) -> Arc<CachedAsset> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CachedAssetEntry>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CachedAssetEntry {
+            entry_path: String::new(),
+            assets: std::collections::HashMap::new(),
+        })
+    });
+    {
+        let guard = cache.lock().unwrap();
+        if guard.entry_path == entry_path {
+            if let Some(asset) = guard.assets.get(key) {
+                return Arc::clone(asset);
+            }
+        }
+    }
+    let plain = build();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &plain);
+    let etag = format!("\"{}\"", web_security::hex(&digest.as_ref()[..8]));
+    let gzip = if plain.len() >= 256 {
+        crate::gzip::compress(&plain)
+    } else {
+        Vec::new()
+    };
+    let asset = Arc::new(CachedAsset { plain, gzip, etag });
+    let mut guard = cache.lock().unwrap();
+    if guard.entry_path != entry_path {
+        guard.entry_path = entry_path.to_owned();
+        guard.assets.clear();
+    }
+    guard.assets.insert(key, Arc::clone(&asset));
+    asset
+}
+
+fn accepts_gzip(head: &str) -> bool {
+    header_values(head, "accept-encoding").iter().any(|value| {
+        value.split(',').any(|part| {
+            let mut tokens = part.trim().split(';');
+            let encoding = tokens.next().unwrap_or("").trim();
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            !tokens.any(|param| {
+                param
+                    .trim()
+                    .strip_prefix("q=")
+                    .or_else(|| param.trim().strip_prefix("Q="))
+                    .is_some_and(|q| q.trim().parse::<f32>().ok() == Some(0.0))
+            })
+        })
+    })
+}
+
+fn if_none_match_matches(head: &str, etag: &str) -> bool {
+    header_values(head, "if-none-match").iter().any(|value| {
+        value.split(',').any(|candidate| {
+            let trimmed = candidate.trim();
+            trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag)
+        })
+    })
+}
+
+fn client_wants_keep_alive(head: &str) -> bool {
+    let version = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(2))
+        .unwrap_or("");
+    let connection_tokens: Vec<&str> = header_values(head, "connection")
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    if version.eq_ignore_ascii_case("HTTP/1.1") {
+        !connection_tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("close"))
+    } else {
+        false
+    }
+}
+
+struct HttpConn<'a, S> {
+    stream: &'a mut S,
+    keep_alive: bool,
+    accept_gzip: bool,
+}
+
+impl<S> HttpConn<'_, S> {
+    fn connection_header(&self) -> &'static str {
+        if self.keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n"
+        } else {
+            "Connection: close\r\n"
+        }
+    }
+}
 fn management_request_allowed(head: &str, security: &Security, sid: &str) -> bool {
     let origins = header_values(head, "origin");
     let tokens = header_values(head, "x-management-token");
@@ -819,8 +1019,8 @@ fn terminal_request_allowed(head: &str, security: &Security, sid: &str) -> bool 
         && security.terminal_csrf_valid(sid, tokens[0])
         && valid_request_origin("POST", head, true)
 }
-async fn terminal_json(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn terminal_json<S: AsyncWrite + Unpin>(
+    stream: &mut HttpConn<'_, S>,
     result: Result<serde_json::Value, (u16, String)>,
 ) -> io::Result<()> {
     let (status, value) = match result {
@@ -848,8 +1048,8 @@ async fn terminal_json(
     .await
 }
 
-async fn operation_json(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn operation_json<S: AsyncWrite + Unpin>(
+    stream: &mut HttpConn<'_, S>,
     outcome: impl Into<management_operations::SharedOutcome>,
 ) -> io::Result<()> {
     let outcome = outcome.into();
@@ -943,8 +1143,8 @@ async fn mihomo_operation(
         Err(error) => (400, serde_json::json!({"ok":false,"error":error})),
     }
 }
-async fn terminal_page(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn terminal_page<S: AsyncWrite + Unpin>(
+    conn: &mut HttpConn<'_, S>,
     body: &str,
     allow_same_origin_frame: bool,
     allow_same_origin_child_frames: bool,
@@ -965,12 +1165,29 @@ async fn terminal_page(
         "DENY"
     };
     let csp = format!("default-src 'none'; script-src 'self' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; style-src 'self' 'unsafe-inline' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; connect-src 'self' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; img-src 'self' data: blob: https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; frame-src {frame_source}https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; font-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors {frame_ancestors}");
-    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: {}\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: {}\r\n\r\n", body.len(), frame_option, csp);
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.flush().await
+    let compressed = if conn.accept_gzip && body.len() >= 1024 {
+        let gz = crate::gzip::compress(body.as_bytes());
+        (gz.len() < body.len()).then_some(gz)
+    } else {
+        None
+    };
+    let (encoding_line, payload) = match compressed.as_deref() {
+        Some(gz) => ("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n", gz),
+        None => ("", body.as_bytes()),
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: {}\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: {}\r\n\r\n",
+        payload.len(),
+        encoding_line,
+        conn.connection_header(),
+        frame_option,
+        csp
+    );
+    conn.stream.write_all(header.as_bytes()).await?;
+    conn.stream.write_all(payload).await?;
+    conn.stream.flush().await
 }
-async fn not_found(stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+async fn not_found<S: AsyncWrite + Unpin>(stream: &mut HttpConn<'_, S>) -> io::Result<()> {
     write_response(
         stream,
         "404 Not Found",
@@ -978,6 +1195,40 @@ async fn not_found(stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         b"Not Found",
     )
     .await
+}
+
+async fn write_static_asset<S: AsyncWrite + Unpin>(
+    conn: &mut HttpConn<'_, S>,
+    req_head: &str,
+    content_type: &str,
+    asset: &CachedAsset,
+) -> io::Result<()> {
+    if if_none_match_matches(req_head, &asset.etag) {
+        let hdr = format!(
+            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nVary: Accept-Encoding\r\n{}Cache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n\r\n",
+            asset.etag,
+            conn.connection_header()
+        );
+        conn.stream.write_all(hdr.as_bytes()).await?;
+        return conn.stream.flush().await;
+    }
+    let use_gzip = conn.accept_gzip && !asset.gzip.is_empty() && asset.gzip.len() < asset.plain.len();
+    let (encoding_line, body) = if use_gzip {
+        ("Content-Encoding: gzip\r\n", asset.gzip.as_slice())
+    } else {
+        ("", asset.plain.as_slice())
+    };
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}ETag: {}\r\nVary: Accept-Encoding\r\n{}Cache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n\r\n",
+        content_type,
+        body.len(),
+        encoding_line,
+        asset.etag,
+        conn.connection_header()
+    );
+    conn.stream.write_all(hdr.as_bytes()).await?;
+    conn.stream.write_all(body).await?;
+    conn.stream.flush().await
 }
 
 pub async fn run_web_server(
@@ -1010,7 +1261,7 @@ pub async fn run_web_server(
                 let (st,mh,sec) = (state.clone(),mihomo.clone(),security.clone());
                 tokio::spawn(async move {
                     let _permit=permit;
-                    let _=tokio::time::timeout(Duration::from_secs(30), handle_http(stream,st,mh,sec,peer,false,listen_addr.port())).await;
+                    let _=tokio::time::timeout(CONNECTION_MAX_LIFETIME, handle_http(stream,st,mh,sec,peer,false,listen_addr.port())).await;
                 });
             }
             result = async { match tls_listener.as_ref() { Some(l) => l.accept().await, None => std::future::pending().await } } => {
@@ -1025,7 +1276,7 @@ pub async fn run_web_server(
                     if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5),tls.accept(stream)).await {
                         let domain=sec.settings.read().unwrap().bound_domain.clone();
                         if !domain.is_empty() && !stream.get_ref().1.server_name().is_some_and(|s| s.eq_ignore_ascii_case(&domain)) { return; }
-                        let _=tokio::time::timeout(Duration::from_secs(30),handle_http(stream,st,mh,sec,peer,true,listen_addr.port())).await;
+                        let _=tokio::time::timeout(CONNECTION_MAX_LIFETIME,handle_http(stream,st,mh,sec,peer,true,listen_addr.port())).await;
                     }
                 });
             }
@@ -1093,17 +1344,17 @@ async fn configure_https(
     *security.listener_status.write().unwrap() = status;
 }
 
-async fn write_response(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn write_response<S: AsyncWrite + Unpin>(
+    conn: &mut HttpConn<'_, S>,
     status: &str,
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    write_response_with_cookie(stream, status, content_type, body, None).await
+    write_response_with_cookie(conn, status, content_type, body, None).await
 }
 
-async fn write_response_with_cookie(
-    stream: &mut (impl AsyncWrite + Unpin),
+async fn write_response_with_cookie<S: AsyncWrite + Unpin>(
+    conn: &mut HttpConn<'_, S>,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -1113,16 +1364,28 @@ async fn write_response_with_cookie(
         Some(c) => format!("Set-Cookie: {}\r\n", c),
         None => String::new(),
     };
+    let compressed = if conn.accept_gzip && body.len() >= 2048 && content_type.starts_with("application/json") {
+        let gz = crate::gzip::compress(body);
+        (gz.len() < body.len()).then_some(gz)
+    } else {
+        None
+    };
+    let (encoding_line, payload) = match compressed.as_deref() {
+        Some(gz) => ("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n", gz),
+        None => ("", body),
+    };
     let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n\r\n",
         status,
         content_type,
-        body.len(),
-        cookie_line
+        payload.len(),
+        encoding_line,
+        cookie_line,
+        conn.connection_header()
     );
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
+    conn.stream.write_all(hdr.as_bytes()).await?;
+    conn.stream.write_all(payload).await?;
+    conn.stream.flush().await
 }
 
 async fn handle_http(
@@ -1136,90 +1399,157 @@ async fn handle_http(
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let mut header_end = None;
-    let mut content_len = 0usize;
 
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > 540_672 {
-            return write_response(
-                &mut stream,
-                "413 Payload Too Large",
-                "application/json",
-                br#"{"error":"request too large"}"#,
-            )
-            .await;
-        }
-        if header_end.is_none() {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                if pos > 16_384 {
-                    return Ok(());
-                }
-                header_end = Some(pos + 4);
-                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                let mut length_seen = false;
-                for line in hdr_str.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("transfer-encoding") {
-                            return Ok(());
+    for request_index in 0..MAX_KEEPALIVE_REQUESTS {
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        let read_timeout = if request_index == 0 {
+            REQUEST_HANDLE_TIMEOUT
+        } else {
+            KEEPALIVE_IDLE_TIMEOUT
+        };
+
+        let read_complete = tokio::time::timeout(read_timeout, async {
+            loop {
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if pos > 16_384 {
+                            return Ok::<bool, io::Error>(false);
                         }
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            if length_seen {
-                                return Ok(());
-                            }
-                            length_seen = true;
-                            content_len = match v.trim().parse::<usize>() {
-                                Ok(n) if n <= 524_288 => n,
-                                Ok(_) => {
-                                    return write_response(
-                                        &mut stream,
-                                        "413 Payload Too Large",
-                                        "application/json",
-                                        br#"{"error":"request too large"}"#,
-                                    )
-                                    .await;
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        let mut length_seen = false;
+                        for line in hdr_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                                    return Ok(false);
                                 }
-                                _ => return Ok(()),
-                            };
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    if length_seen {
+                                        return Ok(false);
+                                    }
+                                    length_seen = true;
+                                    content_len = match v.trim().parse::<usize>() {
+                                        Ok(n) if n <= 524_288 => n,
+                                        Ok(_) => {
+                                            let mut conn = HttpConn {
+                                                stream: &mut stream,
+                                                keep_alive: false,
+                                                accept_gzip: false,
+                                            };
+                                            write_response(
+                                                &mut conn,
+                                                "413 Payload Too Large",
+                                                "application/json",
+                                                br#"{"error":"request too large"}"#,
+                                            )
+                                            .await?;
+                                            return Ok(false);
+                                        }
+                                        _ => return Ok(false),
+                                    };
+                                }
+                            } else {
+                                return Ok(false);
+                            }
                         }
-                    } else {
-                        return Ok(());
+                    } else if buf.len() > 16_384 {
+                        return Ok(false);
                     }
                 }
-            } else if buf.len() > 16_384 {
-                return Ok(());
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        return Ok(true);
+                    }
+                }
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > 540_672 {
+                    let mut conn = HttpConn {
+                        stream: &mut stream,
+                        keep_alive: false,
+                        accept_gzip: false,
+                    };
+                    write_response(
+                        &mut conn,
+                        "413 Payload Too Large",
+                        "application/json",
+                        br#"{"error":"request too large"}"#,
+                    )
+                    .await?;
+                    return Ok(false);
+                }
             }
+        })
+        .await;
+
+        let Ok(Ok(true)) = read_complete else {
+            return Ok(());
+        };
+        let end = match header_end {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        let req_head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let body = buf[end..end + content_len].to_vec();
+        buf.drain(..end + content_len);
+        if buf.capacity() > 65_536 && buf.is_empty() {
+            buf = Vec::with_capacity(4096);
         }
-        if let Some(end) = header_end {
-            if buf.len() >= end + content_len {
-                break;
+
+        let keep_alive = secure
+            && request_index + 1 < MAX_KEEPALIVE_REQUESTS
+            && client_wants_keep_alive(&req_head);
+        let mut conn = HttpConn {
+            stream: &mut stream,
+            keep_alive,
+            accept_gzip: accepts_gzip(&req_head),
+        };
+        let handled = tokio::time::timeout(
+            REQUEST_HANDLE_TIMEOUT,
+            handle_http_request(
+                &mut conn, &req_head, &body, &state, &mihomo, &security, peer, secure, http_port,
+            ),
+        )
+        .await;
+        match handled {
+            Ok(Ok(())) => {
+                if !conn.keep_alive {
+                    return Ok(());
+                }
             }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(()),
         }
     }
+    Ok(())
+}
 
-    let end = match header_end {
-        Some(e) => e,
-        None => return Ok(()),
-    };
-    let req_head = String::from_utf8_lossy(&buf[..end]);
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_request<S: AsyncWrite + Unpin>(
+    stream: &mut HttpConn<'_, S>,
+    req_head: &str,
+    body: &[u8],
+    state: &Arc<AppState>,
+    mihomo: &Arc<MihomoManager>,
+    security: &Arc<Security>,
+    peer: SocketAddr,
+    secure: bool,
+    http_port: u16,
+) -> io::Result<()> {
     let mut first = req_head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let raw_path = first.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or(raw_path);
-    let body = &buf[end..buf.len().min(end + content_len)];
-    if buf.len() < end + content_len {
-        return Ok(());
-    }
     let (entry_path, bound_domain, https_port) = {
         let s = security.settings.read().unwrap();
         (s.entry_path.clone(), s.bound_domain.clone(), s.https_port)
     };
-    if !host_allowed(&req_head, &bound_domain) {
-        return not_found(&mut stream).await;
+    if !host_allowed(req_head, &bound_domain) {
+        return not_found(stream).await;
     }
     let prefix = format!("/{entry_path}");
     let path = if path == prefix {
@@ -1227,12 +1557,13 @@ async fn handle_http(
     } else if path.starts_with(&(prefix.clone() + "/")) {
         &path[prefix.len()..]
     } else {
-        return not_found(&mut stream).await;
+        return not_found(stream).await;
     };
     if !secure {
+        stream.keep_alive = false;
         if method == "GET" {
             let destination = if bound_domain.is_empty() {
-                header_values(&req_head, "host")
+                header_values(req_head, "host")
                     .first()
                     .and_then(|h| h.split(':').next())
                     .unwrap_or("home.local")
@@ -1245,26 +1576,26 @@ async fn handle_http(
                 destination, https_port, entry_path, path
             );
             let reply=format!("HTTP/1.1 308 Permanent Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",location);
-            return stream.write_all(reply.as_bytes()).await;
+            return stream.stream.write_all(reply.as_bytes()).await;
         }
         return write_response(
-            &mut stream,
+            stream,
             "426 Upgrade Required",
             "application/json",
             br#"{"error":"HTTPS required"}"#,
         )
         .await;
     }
-    if !valid_request_origin(method, &req_head, secure) {
+    if !valid_request_origin(method, req_head, secure) {
         return write_response(
-            &mut stream,
+            stream,
             "403 Forbidden",
             "application/json",
             br#"{"error":"request rejected"}"#,
         )
         .await;
     }
-    let sid = extract_session_cookie(&req_head, secure);
+    let sid = extract_session_cookie(req_head, secure);
     let authed = sid
         .as_deref()
         .map(|t| security.session_valid(t, secure))
@@ -1273,13 +1604,11 @@ async fn handle_http(
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             if authed {
-                return terminal_page(
-                    &mut stream,
-                    &scoped_asset(UI_HTML, &entry_path),
-                    false,
-                    true,
-                )
-                .await;
+                let page = cached_static_asset("/ui.html", &entry_path, || {
+                    scoped_asset(UI_HTML, &entry_path).into_bytes()
+                });
+                let html = std::str::from_utf8(&page.plain).unwrap_or("");
+                return terminal_page(stream, html, false, true).await;
             }
             let disguised = security.settings.read().unwrap().disguise_login;
             let page = if disguised {
@@ -1298,36 +1627,35 @@ async fn handle_http(
                     .replace("请输入管理密码。", "请输入管理员密码登录。")
                     .replace("</svg>加密连接</p>", "</svg>安全管理平台</p>")
             };
-            return terminal_page(&mut stream, &scoped_asset(&page, &entry_path), false, false)
-                .await;
+            return terminal_page(stream, &scoped_asset(&page, &entry_path), false, false).await;
         }
         ("GET", "/login.css") => {
-            return write_response(
-                &mut stream,
-                "200 OK",
-                "text/css; charset=utf-8",
-                include_bytes!("login.css"),
-            )
-            .await;
+            let asset = cached_static_asset("/login.css", &entry_path, || {
+                include_bytes!("login.css").to_vec()
+            });
+            return write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await;
         }
         ("GET", "/login-ui.js") => {
-            return write_response(
-                &mut stream,
-                "200 OK",
+            let asset = cached_static_asset("/login-ui.js", &entry_path, || {
+                scoped_asset(include_str!("login-ui.js"), &entry_path).into_bytes()
+            });
+            return write_static_asset(
+                stream,
+                req_head,
                 "application/javascript; charset=utf-8",
-                scoped_asset(include_str!("login-ui.js"), &entry_path).as_bytes(),
+                &asset,
             )
             .await;
         }
         ("GET", "/favicon.ico") => {
-            return write_response(&mut stream, "204 No Content", "image/x-icon", b"").await
+            return write_response(stream, "204 No Content", "image/x-icon", b"").await
         }
         ("GET", "/api/auth/config") => {
             return write_response(
-                &mut stream,
+                stream,
                 "200 OK",
                 "application/json",
-                security.public_config(&state).to_string().as_bytes(),
+                security.public_config(state).to_string().as_bytes(),
             )
             .await
         }
@@ -1338,7 +1666,7 @@ async fn handle_http(
                 serde_json::json!({"authenticated":false})
             };
             return write_response(
-                &mut stream,
+                stream,
                 "200 OK",
                 "application/json",
                 data.to_string().as_bytes(),
@@ -1364,7 +1692,7 @@ async fn handle_http(
                         if secure { "; Secure" } else { "" }
                     );
                     write_response_with_cookie(
-                        &mut stream,
+                        stream,
                         "200 OK",
                         "application/json",
                         br#"{"ok":true}"#,
@@ -1381,7 +1709,7 @@ async fn handle_http(
                         _ => "401 Unauthorized",
                     };
                     write_response(
-                        &mut stream,
+                        stream,
                         status,
                         "application/json",
                         serde_json::json!({"ok":false,"error":error})
@@ -1395,7 +1723,7 @@ async fn handle_http(
         ("POST", "/api/auth/bootstrap") => {
             if body.len() > 4096 {
                 return write_response(
-                    &mut stream,
+                    stream,
                     "413 Payload Too Large",
                     "application/json",
                     "{\"error\":\"请求过大\"}".as_bytes(),
@@ -1405,7 +1733,7 @@ async fn handle_http(
             let result = match serde_json::from_slice::<BootstrapPasswordReq>(body) {
                 Ok(request) => security.initialize_password(
                     secure,
-                    &state,
+                    state,
                     &request.password,
                     &request.confirmation,
                 ),
@@ -1421,7 +1749,7 @@ async fn handle_http(
                         if secure { "; Secure" } else { "" }
                     );
                     write_response_with_cookie(
-                        &mut stream,
+                        stream,
                         "200 OK",
                         "application/json",
                         br#"{"ok":true}"#,
@@ -1436,7 +1764,7 @@ async fn handle_http(
                         _ => "400 Bad Request",
                     };
                     write_response(
-                        &mut stream,
+                        stream,
                         status,
                         "application/json",
                         serde_json::json!({"ok":false,"error":error})
@@ -1449,10 +1777,9 @@ async fn handle_http(
         }
         ("POST", "/api/auth/logout") => {
             if !authed
-                || !management_request_allowed(&req_head, &security, sid.as_deref().unwrap_or(""))
+                || !management_request_allowed(req_head, security, sid.as_deref().unwrap_or(""))
             {
-                return terminal_json(&mut stream, Err((403, "请求验证失败，请刷新页面".into())))
-                    .await;
+                return terminal_json(stream, Err((403, "请求验证失败，请刷新页面".into()))).await;
             }
             security.revoke(sid.as_deref());
             let cookie = format!(
@@ -1461,7 +1788,7 @@ async fn handle_http(
                 if secure { "; Secure" } else { "" }
             );
             return write_response_with_cookie(
-                &mut stream,
+                stream,
                 "200 OK",
                 "application/json",
                 br#"{"ok":true}"#,
@@ -1475,7 +1802,7 @@ async fn handle_http(
     // All remaining /api/* endpoints require valid login session
     if !authed {
         return write_response(
-            &mut stream,
+            stream,
             "401 Unauthorized",
             "application/json",
             br#"{"ok":false,"error":"unauthorized"}"#,
@@ -1485,14 +1812,10 @@ async fn handle_http(
     if path.starts_with("/api/terminal/") {
         let owner = sid.as_deref().unwrap();
         if body.len() > 24 * 1024 {
-            return terminal_json(&mut stream, Err((413, "终端请求过大".into()))).await;
+            return terminal_json(stream, Err((413, "终端请求过大".into()))).await;
         }
-        if method == "POST" && !terminal_request_allowed(&req_head, &security, owner) {
-            return terminal_json(
-                &mut stream,
-                Err((403, "终端请求验证失败，请刷新页面".into())),
-            )
-            .await;
+        if method == "POST" && !terminal_request_allowed(req_head, security, owner) {
+            return terminal_json(stream, Err((403, "终端请求验证失败，请刷新页面".into()))).await;
         }
         let result: Result<serde_json::Value, (u16, String)> = match (method, path) {
             ("GET", "/api/terminal/config") => Ok(serde_json::json!({
@@ -1509,7 +1832,7 @@ async fn handle_http(
                     {
                         Ok(()) => security
                             .terminals
-                            .open(owner, &security, request.cols, request.rows)
+                            .open(owner, security, request.cols, request.rows)
                             .map(|r| serde_json::to_value(r).unwrap())
                             .map_err(|(c, e)| (c, e.into())),
                         Err(e) => Err(e),
@@ -1541,12 +1864,11 @@ async fn handle_http(
             }
             _ => Err((404, "接口不存在".into())),
         };
-        return terminal_json(&mut stream, result).await;
+        return terminal_json(stream, result).await;
     }
-    if method == "POST"
-        && !management_request_allowed(&req_head, &security, sid.as_deref().unwrap())
+    if method == "POST" && !management_request_allowed(req_head, security, sid.as_deref().unwrap())
     {
-        return terminal_json(&mut stream, Err((403, "请求验证失败，请刷新页面".into()))).await;
+        return terminal_json(stream, Err((403, "请求验证失败，请刷新页面".into()))).await;
     }
 
     if method == "POST"
@@ -1574,7 +1896,7 @@ async fn handle_http(
     {
         if path.starts_with("/api/mihomo/ad-rules/") && body.len() > 4096 {
             return operation_json(
-                &mut stream,
+                stream,
                 (
                     413,
                     serde_json::json!({"ok":false,"error":"策略请求超过大小限制"}),
@@ -1589,100 +1911,165 @@ async fn handle_http(
             Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
             Err(response) => response.into(),
         };
-        return operation_json(&mut stream, response).await;
+        return operation_json(stream, response).await;
     }
 
     match (method, path) {
         ("GET", "/api/components") => {
-            terminal_json(&mut stream, Ok(mihomo.component_snapshot().await)).await
+            terminal_json(stream, Ok(mihomo.component_snapshot().await)).await
         }
         ("GET", "/api/components/directories") => {
-            let manager=mihomo.clone();
-            let value=tokio::task::spawn_blocking(move ||manager.component_directories()).await;
-            terminal_json(&mut stream, value.map_err(|_|(500,"无法读取存储目录".into()))).await
+            let manager = mihomo.clone();
+            let value = tokio::task::spawn_blocking(move || manager.component_directories()).await;
+            terminal_json(stream, value.map_err(|_| (500, "无法读取存储目录".into()))).await
         }
         ("POST", "/api/components/directory/check") => {
-            #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Check {path:String, #[serde(default)] id:Option<String>}
-            let request=serde_json::from_slice::<Check>(body);
-            let result=match request {
-                Ok(request) if request.path.len()<=4096 => {
-                    tokio::task::spawn_blocking(move ||MihomoManager::component_directory_check(&request.path,request.id.as_deref())).await
-                        .map_err(|_|(500,"目录检查失败".into()))
-                },
-                _=>Err((400,"目录参数无效".into())),
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Check {
+                path: String,
+                #[serde(default)]
+                id: Option<String>,
+            }
+            let request = serde_json::from_slice::<Check>(body);
+            let result = match request {
+                Ok(request) if request.path.len() <= 4096 => tokio::task::spawn_blocking(move || {
+                    MihomoManager::component_directory_check(&request.path, request.id.as_deref())
+                })
+                .await
+                .map_err(|_| (500, "目录检查失败".into())),
+                _ => Err((400, "目录参数无效".into())),
             };
             match result {
-                Ok(value) if value["ok"]==false => operation_json(&mut stream,(400,value)).await,
-                result=>terminal_json(&mut stream,result).await,
+                Ok(value) if value["ok"] == false => operation_json(stream, (400, value)).await,
+                result => terminal_json(stream, result).await,
             }
         }
         ("GET", "/api/mihomo/operations") => {
-            let id = raw_path.split_once('?').and_then(|(_, query)| query.strip_prefix("id="))
+            let id = raw_path
+                .split_once('?')
+                .and_then(|(_, query)| query.strip_prefix("id="))
                 .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
                 .unwrap_or("");
-            operation_json(&mut stream, management_operations::operations().poll_shared(sid.as_deref().unwrap(), id)).await
+            operation_json(
+                stream,
+                management_operations::operations().poll_shared(sid.as_deref().unwrap(), id),
+            )
+            .await
         }
         ("GET", "/api/diagnostics") => {
-            terminal_json(&mut stream, crate::diagnostics::snapshot(mihomo.clone(), security.clone()).await).await
+            terminal_json(
+                stream,
+                crate::diagnostics::snapshot(mihomo.clone(), security.clone()).await,
+            )
+            .await
         }
         ("GET", "/api/rules/providers") => {
-            terminal_json(&mut stream, Ok(crate::rule_tools::providers(&mihomo).await)).await
+            terminal_json(stream, Ok(crate::rule_tools::providers(mihomo).await)).await
         }
         ("POST", "/api/rules/inspect") => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Inspect { domain: String }
+            struct Inspect {
+                domain: String,
+            }
             let result = match serde_json::from_slice::<Inspect>(body) {
-                Ok(request) => crate::rule_tools::inspect(&mihomo, &request.domain).await.map_err(|error| (400, error)),
+                Ok(request) => crate::rule_tools::inspect(mihomo, &request.domain)
+                    .await
+                    .map_err(|error| (400, error)),
                 Err(_) => Err((400, "域名查询参数无效".into())),
             };
-            terminal_json(&mut stream, result).await
+            terminal_json(stream, result).await
         }
         ("GET", "/api/project/update" | "/api/project/update/status") => {
-            let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), "status".into(), Vec::new(), mihomo.settings().binary_path).await;
-            terminal_json(&mut stream, result).await
+            let result = crate::project_update::request(
+                state.state_path.clone(),
+                sid.clone().unwrap(),
+                "status".into(),
+                Vec::new(),
+                mihomo.settings().binary_path,
+            )
+            .await;
+            terminal_json(stream, result).await
         }
         ("POST", "/api/project/update/download") => {
             let proxy = match crate::project_update::download_proxy(body) {
-                Ok(proxy) => proxy, Err(error) => return terminal_json(&mut stream, Err(error)).await,
+                Ok(proxy) => proxy,
+                Err(error) => return terminal_json(stream, Err(error)).await,
             };
             let settings = mihomo.settings();
             let profile = match crate::project::DownloadProfile::from_settings(&settings, proxy) {
-                Ok(profile) => profile, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
+                Ok(profile) => profile,
+                Err(error) => return terminal_json(stream, Err((400, error.into()))).await,
             };
             let owner = sid.as_ref().unwrap().clone();
             let worker_owner = owner.clone();
             let state_path = state.state_path.clone();
             let response = match management_operations::operations().start(&owner, async move {
-                let result = crate::project_update::download_candidate(state_path, worker_owner, settings.binary_path, profile).await;
-                match result { Ok(value) => (200, value), Err((code, error)) => (code, serde_json::json!({"ok":false,"error":error})) }
+                let result = crate::project_update::download_candidate(
+                    state_path,
+                    worker_owner,
+                    settings.binary_path,
+                    profile,
+                )
+                .await;
+                match result {
+                    Ok(value) => (200, value),
+                    Err((code, error)) => (code, serde_json::json!({"ok":false,"error":error})),
+                }
             }) {
                 Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
                 Err(response) => response.into(),
             };
-            operation_json(&mut stream, response).await
+            operation_json(stream, response).await
         }
-        ("POST", "/api/project/update/begin" | "/api/project/update/chunk" | "/api/project/update/validate" | "/api/project/update/install" | "/api/project/update/rollback") => {
+        (
+            "POST",
+            "/api/project/update/begin"
+            | "/api/project/update/chunk"
+            | "/api/project/update/validate"
+            | "/api/project/update/install"
+            | "/api/project/update/rollback",
+        ) => {
             let action = path.rsplit('/').next().unwrap().to_owned();
-            let result = crate::project_update::request(state.state_path.clone(), sid.clone().unwrap(), action, body.to_vec(), mihomo.settings().binary_path).await;
-            terminal_json(&mut stream, result).await
+            let result = crate::project_update::request(
+                state.state_path.clone(),
+                sid.clone().unwrap(),
+                action,
+                body.to_vec(),
+                mihomo.settings().binary_path,
+            )
+            .await;
+            terminal_json(stream, result).await
         }
         ("GET", "/api/project/version") => {
-            terminal_json(&mut stream, Ok(serde_json::json!({"ok":true,"version":crate::project::version(),"repository_url":crate::project::REPOSITORY_URL}))).await
+            terminal_json(
+                stream,
+                Ok(serde_json::json!({"ok":true,"version":crate::project::version(),"repository_url":crate::project::REPOSITORY_URL})),
+            )
+            .await
         }
         ("GET", "/api/project/releases/latest") => {
             let proxy = match crate::project::proxy_query(raw_path) {
-                Ok(proxy) => proxy, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
+                Ok(proxy) => proxy,
+                Err(error) => return terminal_json(stream, Err((400, error.into()))).await,
             };
-            let profile = match crate::project::DownloadProfile::from_settings(&mihomo.settings(), proxy) {
-                Ok(profile) => profile, Err(error) => return terminal_json(&mut stream, Err((400, error.into()))).await,
+            let profile = match crate::project::DownloadProfile::from_settings(
+                &mihomo.settings(),
+                proxy,
+            ) {
+                Ok(profile) => profile,
+                Err(error) => return terminal_json(stream, Err((400, error.into()))).await,
             };
-            let result = crate::project::release_checker().latest(&profile).await.map(|status| serde_json::to_value(status).unwrap());
-            terminal_json(&mut stream, result.map_err(|error| (502, error.into()))).await
+            let result = crate::project::release_checker()
+                .latest(&profile)
+                .await
+                .map(|status| serde_json::to_value(status).unwrap());
+            terminal_json(stream, result.map_err(|error| (502, error.into()))).await
         }
         ("GET", "/api/session") => {
             terminal_json(
-                &mut stream,
+                stream,
                 Ok(serde_json::json!({"csrf":security.management_csrf(sid.as_deref().unwrap())})),
             )
             .await
@@ -1692,7 +2079,7 @@ async fn handle_http(
             view["csrf"] = serde_json::json!(security.management_csrf(sid.as_deref().unwrap()));
             view["https_public_enabled"] =
                 serde_json::json!(security.settings.read().unwrap().public_enabled);
-            terminal_json(&mut stream, Ok(view)).await
+            terminal_json(stream, Ok(view)).await
         }
         ("POST", "/api/access") => {
             let prepared = async {
@@ -1710,16 +2097,17 @@ async fn handle_http(
             .await;
             let next = match prepared {
                 Ok(next) => next,
-                Err(error) => return terminal_json(&mut stream, Err(error)).await,
+                Err(error) => return terminal_json(stream, Err(error)).await,
             };
             let owner = sid.as_ref().unwrap().clone();
             let worker_owner = owner.clone();
+            let security_task = security.clone();
             let response = match management_operations::operations().start(&owner, async move {
-                let _transition = security.transition.lock().await;
-                if !security.session_valid(&worker_owner, true) {
+                let _transition = security_task.transition.lock().await;
+                if !security_task.session_valid(&worker_owner, true) {
                     return (401, serde_json::json!({"ok":false,"error":"登录已过期"}));
                 }
-                match security.access.apply(next).await {
+                match security_task.access.apply(next).await {
                     Ok(view) => (200, view),
                     Err((code, error)) => (code, serde_json::json!({"ok":false,"error":error})),
                 }
@@ -1727,94 +2115,97 @@ async fn handle_http(
                 Ok(operation) => operation.wait_shared(Duration::from_secs(20)).await,
                 Err(response) => response.into(),
             };
-            operation_json(&mut stream, response).await
+            operation_json(stream, response).await
         }
         ("GET", "/brand-icon.svg") => {
-            write_response(
-                &mut stream,
-                "200 OK",
-                "image/svg+xml; charset=utf-8",
-                include_bytes!("brand-icon.svg"),
-            )
-            .await
+            let asset = cached_static_asset("/brand-icon.svg", &entry_path, || {
+                include_bytes!("brand-icon.svg").to_vec()
+            });
+            write_static_asset(stream, req_head, "image/svg+xml; charset=utf-8", &asset).await
         }
         ("GET", "/dashboard.css") => {
-            write_response(
-                &mut stream,
-                "200 OK",
-                "text/css; charset=utf-8",
-                include_bytes!("dashboard.css"),
-            )
-            .await
+            let asset = cached_static_asset("/dashboard.css", &entry_path, || {
+                include_bytes!("dashboard.css").to_vec()
+            });
+            write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await
         }
         ("GET", "/dashboard.js") => {
-            write_response(
-                &mut stream,
-                "200 OK",
+            let asset = cached_static_asset("/dashboard.js", &entry_path, || {
+                scoped_asset(include_str!("dashboard.js"), &entry_path).into_bytes()
+            });
+            write_static_asset(
+                stream,
+                req_head,
                 "application/javascript; charset=utf-8",
-                scoped_asset(include_str!("dashboard.js"), &entry_path).as_bytes(),
+                &asset,
             )
             .await
         }
         ("GET", "/terminal") => {
-            terminal_page(
-                &mut stream,
-                &scoped_asset(include_str!("terminal.html"), &entry_path),
-                true,
-                true,
-            )
-            .await
+            let page = cached_static_asset("/terminal.html", &entry_path, || {
+                scoped_asset(include_str!("terminal.html"), &entry_path).into_bytes()
+            });
+            let html = std::str::from_utf8(&page.plain).unwrap_or("");
+            terminal_page(stream, html, true, true).await
         }
         ("GET", "/terminal-ui.js") | ("GET", "/vendor/xterm.js") => {
-            let script = if path == "/terminal-ui.js" {
-                scoped_asset(include_str!("terminal-ui.js"), &entry_path)
+            let asset = if path == "/terminal-ui.js" {
+                cached_static_asset("/terminal-ui.js", &entry_path, || {
+                    scoped_asset(include_str!("terminal-ui.js"), &entry_path).into_bytes()
+                })
             } else {
-                include_str!("vendor/xterm.js").to_string()
+                cached_static_asset("/vendor/xterm.js", &entry_path, || {
+                    include_bytes!("vendor/xterm.js").to_vec()
+                })
             };
-            write_response(
-                &mut stream,
-                "200 OK",
+            write_static_asset(
+                stream,
+                req_head,
                 "application/javascript; charset=utf-8",
-                script.as_bytes(),
+                &asset,
             )
             .await
         }
         ("GET", "/terminal.css") | ("GET", "/vendor/xterm.css") => {
-            let css = if path == "/terminal.css" {
-                include_str!("terminal.css")
+            let asset = if path == "/terminal.css" {
+                cached_static_asset("/terminal.css", &entry_path, || {
+                    include_bytes!("terminal.css").to_vec()
+                })
             } else {
-                include_str!("vendor/xterm.css")
+                cached_static_asset("/vendor/xterm.css", &entry_path, || {
+                    include_bytes!("vendor/xterm.css").to_vec()
+                })
             };
-            write_response(
-                &mut stream,
-                "200 OK",
-                "text/css; charset=utf-8",
-                css.as_bytes(),
-            )
-            .await
+            write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await
         }
         ("GET", "/mihomo-ui.js") | ("GET", "/security-ui.js") | ("GET", "/components-ui.js") => {
-            let script = if path == "/mihomo-ui.js" {
-                include_str!("mihomo-ui.js")
+            let asset = if path == "/mihomo-ui.js" {
+                cached_static_asset("/mihomo-ui.js", &entry_path, || {
+                    scoped_asset(include_str!("mihomo-ui.js"), &entry_path).into_bytes()
+                })
             } else if path == "/components-ui.js" {
-                include_str!("components-ui.js")
+                cached_static_asset("/components-ui.js", &entry_path, || {
+                    scoped_asset(include_str!("components-ui.js"), &entry_path).into_bytes()
+                })
             } else {
-                include_str!("security-ui.js")
+                cached_static_asset("/security-ui.js", &entry_path, || {
+                    scoped_asset(include_str!("security-ui.js"), &entry_path).into_bytes()
+                })
             };
-            write_response(
-                &mut stream,
-                "200 OK",
+            write_static_asset(
+                stream,
+                req_head,
                 "application/javascript; charset=utf-8",
-                scoped_asset(script, &entry_path).as_bytes(),
+                &asset,
             )
             .await
         }
         ("GET", "/api/security/settings") => {
             write_response(
-                &mut stream,
+                stream,
                 "200 OK",
                 "application/json",
-                security.view(&state).to_string().as_bytes(),
+                security.view(state).to_string().as_bytes(),
             )
             .await
         }
@@ -1835,12 +2226,12 @@ async fn handle_http(
                     return Err((401, "登录已过期".into()));
                 }
                 security
-                    .apply(patch, &state, http_port)
+                    .apply(patch, state, http_port)
                     .map_err(|e| (400, e))?;
                 Ok(serde_json::json!({"ok":true}))
             }
             .await;
-            terminal_json(&mut stream, result).await
+            terminal_json(stream, result).await
         }
         ("POST", "/api/auth/password") => {
             let result = async {
@@ -1866,12 +2257,13 @@ async fn handle_http(
                 Ok(serde_json::json!({"ok":true}))
             }
             .await;
-            terminal_json(&mut stream, result).await
+            terminal_json(stream, result).await
         }
         ("GET", "/api/status") => {
             let (rss_kb, cpu_affinity) = read_proc_status();
             let sys_cpu_realtime_percent = state.system_metrics.cpu_realtime_percent();
-            let sys_cpu_average_24h = state.system_metrics.cpu_average_24h();
+            let (sys_cpu_average_24h, sys_cpu_coverage_secs) =
+                state.system_metrics.cpu_24h_summary();
             let temperature = crate::temperature::temperature_reading().await;
             let sys_temperature_celsius = temperature.as_ref().map(|reading| reading.celsius);
             let sys_temperature_label = temperature
@@ -1888,7 +2280,7 @@ async fn handle_http(
                 sys_cpu_realtime_percent,
                 sys_cpu_average_24h,
                 sys_cpu_percent: sys_cpu_average_24h,
-                sys_cpu_coverage_secs: state.system_metrics.cpu_coverage_seconds_24h(),
+                sys_cpu_coverage_secs,
                 sys_temperature_celsius,
                 sys_temperature_label,
                 sys_temperature_source,
@@ -1899,7 +2291,7 @@ async fn handle_http(
                 mihomo: mihomo.status().await,
             };
             let json = serde_json::to_vec(&resp).unwrap_or_default();
-            write_response(&mut stream, "200 OK", "application/json", &json).await
+            write_response(stream, "200 OK", "application/json", &json).await
         }
         ("GET", "/api/traffic") => {
             let result = match traffic_query(raw_path) {
@@ -1909,7 +2301,7 @@ async fn handle_http(
             match result {
                 Ok(value) => {
                     write_response(
-                        &mut stream,
+                        stream,
                         "200 OK",
                         "application/json",
                         value.to_string().as_bytes(),
@@ -1918,7 +2310,7 @@ async fn handle_http(
                 }
                 Err(error) => {
                     write_response(
-                        &mut stream,
+                        stream,
                         "400 Bad Request",
                         "application/json",
                         serde_json::json!({"error":error}).to_string().as_bytes(),
@@ -1929,18 +2321,40 @@ async fn handle_http(
         }
         ("GET", "/api/mihomo/connections") => {
             let result = mihomo.runtime_connections().await;
-            let (status,response)=match result {
-                Ok(connections)=>("200 OK",serde_json::json!({"ok":true,"runtime":connections})),
-                Err(error)=>("503 Service Unavailable",serde_json::json!({"ok":false,"error":error})),
+            let (status, response) = match result {
+                Ok(connections) => ("200 OK", serde_json::json!({"ok":true,"runtime":connections})),
+                Err(error) => (
+                    "503 Service Unavailable",
+                    serde_json::json!({"ok":false,"error":error}),
+                ),
             };
-            write_response(&mut stream,status,"application/json",response.to_string().as_bytes()).await
+            write_response(
+                stream,
+                status,
+                "application/json",
+                response.to_string().as_bytes(),
+            )
+            .await
         }
         ("GET", "/api/mihomo/runtime" | "/api/mihomo/overview") => {
             let result = if path.ends_with("/overview") {
-                mihomo.runtime_overview().await.map(|value| serde_json::to_value(value).unwrap())
+                mihomo
+                    .runtime_overview()
+                    .await
+                    .map(|value| serde_json::to_value(value).unwrap())
             } else {
-                let version = reqwest::Url::parse(&format!("https://localhost{raw_path}")).ok().and_then(|url| url.query_pairs().find(|(key, _)| key == "topology_version").map(|(_, value)| value.into_owned())).filter(|version| version.len() <= 128);
-                mihomo.runtime_conditional(version.as_deref()).await.map(|value| serde_json::to_value(value).unwrap())
+                let version = reqwest::Url::parse(&format!("https://localhost{raw_path}"))
+                    .ok()
+                    .and_then(|url| {
+                        url.query_pairs()
+                            .find(|(key, _)| key == "topology_version")
+                            .map(|(_, value)| value.into_owned())
+                    })
+                    .filter(|version| version.len() <= 128);
+                mihomo
+                    .runtime_conditional(version.as_deref())
+                    .await
+                    .map(|value| serde_json::to_value(value).unwrap())
             };
             let (status, response) = match result {
                 Ok(runtime) => ("200 OK", serde_json::json!({"ok":true, "runtime":runtime})),
@@ -1950,7 +2364,7 @@ async fn handle_http(
                 ),
             };
             write_response(
-                &mut stream,
+                stream,
                 status,
                 "application/json",
                 response.to_string().as_bytes(),
@@ -1960,7 +2374,7 @@ async fn handle_http(
         ("GET", "/api/mihomo/ad-block-records") => match mihomo.ad_block_records().await {
             Ok(records) => {
                 write_response(
-                    &mut stream,
+                    stream,
                     "200 OK",
                     "application/json",
                     serde_json::json!({"ok":true,"records":records,"storage":mihomo.ad_block_writer.stats()})
@@ -1972,7 +2386,7 @@ async fn handle_http(
             Err(_) => {
                 let response = serde_json::json!({"ok":false,"error":"拦截记录读取失败"});
                 write_response(
-                    &mut stream,
+                    stream,
                     "500 Internal Server Error",
                     "application/json",
                     response.to_string().as_bytes(),
@@ -1988,9 +2402,9 @@ async fn handle_http(
                 "ad_rules": mihomo.ad_rules_status()
             });
             let json = response.to_string();
-            write_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await
+            write_response(stream, "200 OK", "application/json", json.as_bytes()).await
         }
-        _ => write_response(&mut stream, "404 Not Found", "text/plain", b"not found").await,
+        _ => write_response(stream, "404 Not Found", "text/plain", b"not found").await,
     }
 }
 

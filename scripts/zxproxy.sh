@@ -157,21 +157,68 @@ rotate_log_file() {
     [ ! -f "$LOG_FILE" ] || mv "$LOG_FILE" "$LOG_FILE.1"
 }
 
+open_log_fd() {
+    command exec 3>>"$LOG_FILE" || return 1
+    LOG_FD_OPEN=1
+    return 0
+}
+
+close_log_fd() {
+    if [ "${LOG_FD_OPEN:-0}" -eq 1 ]; then
+        command exec 3>&- || :
+        LOG_FD_OPEN=0
+    fi
+}
+
+log_uptime_sec() {
+    if [ -r /proc/uptime ] && read -r _up _ < /proc/uptime; then
+        _up=${_up%%.*}
+        case $_up in
+            ''|*[!0-9]*) return 1 ;;
+            *) NOW_SEC=$_up; return 0 ;;
+        esac
+    fi
+    return 1
+}
+
 log_writer() {
-    # Read the application's pipe and open each output line independently, so
-    # files can rotate at day boundaries and size limits without restarting
-    # Meridian or interrupting proxy sessions.
+    # Read the application's pipe with a persistent output descriptor and
+    # throttled date checks (at most once per minute via /proc/uptime), so
+    # files rotate at day boundaries and size limits without forking `date`
+    # or reopening USB storage on every log line.
     LC_ALL=C
     export LC_ALL
     umask 077
     LOG_FILE=
     LOG_BYTES=0
     LOG_DISABLED=0
+    LOG_FD_OPEN=0
+    TODAY=
+    NEXT_DATE_CHECK=0
+    LINES_SINCE_DATE=0
+    trap 'close_log_fd; exit 0' TERM INT
 
     while IFS= read -r line || [ -n "$line" ]; do
-        TODAY=$(date +%Y-%m-%d)
+        NEED_DATE=0
+        if [ -z "$TODAY" ]; then
+            NEED_DATE=1
+        elif log_uptime_sec; then
+            [ "$NOW_SEC" -lt "$NEXT_DATE_CHECK" ] || NEED_DATE=1
+        else
+            LINES_SINCE_DATE=$((LINES_SINCE_DATE + 1))
+            [ "$LINES_SINCE_DATE" -lt 64 ] || NEED_DATE=1
+        fi
+        if [ "$NEED_DATE" -eq 1 ]; then
+            TODAY=$(date +%Y-%m-%d)
+            LINES_SINCE_DATE=0
+            if log_uptime_sec; then
+                NEXT_DATE_CHECK=$((NOW_SEC + 60))
+            fi
+        fi
+
         NEXT_LOG="$LOG_DIR/meridian-$TODAY.log"
         if [ "$NEXT_LOG" != "$LOG_FILE" ]; then
+            close_log_fd
             LOG_FILE=$NEXT_LOG
             LOG_BYTES=0
             [ ! -f "$LOG_FILE" ] || LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null)
@@ -181,7 +228,11 @@ log_writer() {
                 rotate_log_file
                 LOG_BYTES=0
             fi
-            LOG_DISABLED=0
+            if open_log_fd; then
+                LOG_DISABLED=0
+            else
+                LOG_DISABLED=1
+            fi
         fi
 
         # Cap an individual line so even a malformed diagnostic cannot make
@@ -192,19 +243,25 @@ log_writer() {
         LINE_BYTES=$((${#line} + 1))
         if [ "$LOG_DISABLED" -eq 0 ] && [ "$LOG_BYTES" -gt 0 ] \
             && [ $((LOG_BYTES + LINE_BYTES)) -gt 5242880 ]; then
+            close_log_fd
             rotate_log_file
             LOG_BYTES=0
+            if ! open_log_fd; then
+                LOG_DISABLED=1
+            fi
         fi
         if [ "$LOG_DISABLED" -eq 0 ]; then
-            if printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null; then
+            if printf '%s\n' "$line" >&3 2>/dev/null; then
                 LOG_BYTES=$((LOG_BYTES + LINE_BYTES))
             else
                 # Keep draining the pipe if storage fills; this avoids a
                 # broken-pipe failure in the router service process.
+                close_log_fd
                 LOG_DISABLED=1
             fi
         fi
     done
+    close_log_fd
 }
 
 is_wd_pid_running() {

@@ -5,10 +5,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 const AD_BLOCK_PROVIDER: &str = "__zxproxy_ads";
+const AD_BLOCK_RULE_MATCH: &str = "ruleset(__zxproxy_ads)";
 const MAX_AD_LOG_LINE: usize = 16 * 1024;
 const MAX_AD_LOG_BUFFER: usize = 256 * 1024;
 const MAX_CONTROLLER_BYTES: usize = 8 * 1024 * 1024;
-const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(2);
+const CONNECTIONS_CACHE_TTL: Duration = Duration::from_secs(2);
+const TOPOLOGY_CACHE_TTL: Duration = Duration::from_secs(12);
 const CONTROLLER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNTIME_READ_BUDGET: Duration = Duration::from_secs(3);
 
@@ -382,16 +384,25 @@ impl Read for ControllerBodyReader {
     }
 }
 
+#[derive(Deserialize)]
+struct AdLogLine<'a> {
+    #[serde(borrow)]
+    message: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    payload: Option<std::borrow::Cow<'a, str>>,
+}
+
 fn parse_ad_block_log_line(line: &[u8]) -> Option<crate::storage::AdBlockRecord> {
-    let value: Value = serde_json::from_slice(line).ok()?;
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("payload").and_then(Value::as_str))?;
+    // Fast zero-allocation pre-filter: >99% of controller info logs are regular
+    // traffic and never mention the dedicated ad rule provider.
+    if !contains_ascii_case_insensitive(line, AD_BLOCK_PROVIDER.as_bytes()) {
+        return None;
+    }
+    let parsed: AdLogLine<'_> = serde_json::from_slice(line).ok()?;
+    let message = parsed.message.as_deref().or(parsed.payload.as_deref())?;
     let lower = message.to_ascii_lowercase();
-    let provider_match = format!("ruleset({})", AD_BLOCK_PROVIDER);
-    let rule_at = lower.find(&provider_match)?;
-    let after_rule = &lower[rule_at + provider_match.len()..];
+    let rule_at = lower.find(AD_BLOCK_RULE_MATCH)?;
+    let after_rule = &lower[rule_at + AD_BLOCK_RULE_MATCH.len()..];
     let using = after_rule.find(" using ")?;
     let action = after_rule[using + " using ".len()..]
         .split_whitespace()
@@ -463,7 +474,7 @@ impl MihomoManager {
     /// matches against the dedicated ad rule provider routed to REJECT.
     pub async fn run_ad_block_log_capture(self: Arc<Self>) {
         loop {
-            if !self.ad_rules_status().enabled {
+            if !self.settings.read().unwrap().ad_rules_enabled || !self.ad_rules_status().enabled {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
@@ -521,24 +532,27 @@ impl MihomoManager {
                 continue;
             }
             pending.extend_from_slice(&chunk);
-            while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-                let mut line = pending.drain(..=newline).collect::<Vec<_>>();
+            let mut offset = 0usize;
+            while let Some(rel) = pending[offset..].iter().position(|&byte| byte == b'\n') {
+                let end = offset + rel;
+                let mut line = &pending[offset..end];
+                offset = end + 1;
                 if line.len() > MAX_AD_LOG_LINE {
                     continue;
                 }
-                if line.last() == Some(&b'\n') {
-                    line.pop();
+                if let Some(stripped) = line.strip_suffix(b"\r") {
+                    line = stripped;
                 }
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if let Some(record) = parse_ad_block_log_line(&line) {
+                if let Some(record) = parse_ad_block_log_line(line) {
                     let generation = self.ad_block_writer.generation();
                     records.push((generation, record));
                     if records.len() >= 32 {
                         self.flush_ad_block_records(&mut records);
                     }
                 }
+            }
+            if offset > 0 {
+                pending.drain(..offset);
             }
             if pending.len() > MAX_AD_LOG_LINE {
                 pending.clear();
@@ -677,7 +691,7 @@ impl MihomoManager {
             if cached.identity == identity
                 && cached.epoch == epoch
                 && (!detailed || cached.detailed)
-                && cached.created.elapsed() < RUNTIME_CACHE_TTL
+                && cached.created.elapsed() < CONNECTIONS_CACHE_TTL
             {
                 return cached.value.clone();
             }
@@ -962,7 +976,7 @@ impl MihomoManager {
         if let Some(cached) = cache.as_ref() {
             if cached.identity == identity
                 && cached.epoch == epoch
-                && cached.created.elapsed() < RUNTIME_CACHE_TTL
+                && cached.created.elapsed() < TOPOLOGY_CACHE_TTL
             {
                 return cached.value.clone();
             }
@@ -1198,6 +1212,14 @@ mod tests {
             let line = serde_json::json!({"message":message}).to_string();
             assert!(parse_ad_block_log_line(line.as_bytes()).is_none(), "{message}");
         }
+        // Payload-only structured events and case-insensitive provider names still match.
+        let payload_event = serde_json::json!({
+            "payload": "[UDP] 192.168.5.20:51001 --> Track.Example.com:443 match RuleSet(__ZXPROXY_ADS) using REJECT"
+        });
+        let record = parse_ad_block_log_line(payload_event.to_string().as_bytes()).unwrap();
+        assert_eq!(record.host, "track.example.com");
+        // Fast pre-filter rejects non-matching lines before JSON parsing.
+        assert!(parse_ad_block_log_line(b"not json at all without provider").is_none());
     }
 
     #[tokio::test]

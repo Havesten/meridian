@@ -2,16 +2,12 @@ mod access;
 mod blocking;
 mod config;
 mod diagnostics;
-mod dns;
-mod fakeip;
-mod hy2;
+mod gzip;
 mod mihomo;
-mod outbound;
 mod project;
 mod project_update;
 mod proxy;
 mod quanx;
-mod reality;
 mod rule_tools;
 mod storage;
 mod sys;
@@ -20,13 +16,11 @@ mod temperature;
 mod terminal;
 mod traffic;
 mod traffic_runtime;
-mod vless;
 mod web;
 mod web_security;
 
-use fakeip::{DomainRules, FakeIpPool};
 use proxy::AppState;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -125,20 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
-    let pool = Arc::new(FakeIpPool::new(Ipv4Addr::new(198, 19, 240, 0), 4096));
-    let rules = Arc::new(DomainRules::new(Vec::new()));
-    let state = Arc::new(AppState::new(
-        Vec::new(),
-        Vec::new(),
-        None,
-        saved_pw_hash,
-        Arc::clone(&pool),
-        Arc::clone(&rules),
-        lan_if.clone(),
-        0,
-        0,
-        state_path,
-    ));
+    let state = Arc::new(AppState::new(saved_pw_hash, state_path));
     let mihomo = Arc::new(mihomo::MihomoManager::new(mihomo_home, lan_if.clone()));
 
     // Pin Tokio worker threads to 2 (exact match for Dual Cortex-A53)
@@ -147,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async move {
+    let exit_error: Option<String> = rt.block_on(async move {
         if let Err(error) = mihomo.component_boot().await {
             mihomo.component_abort_boot(error.clone());
             eprintln!("[components] startup configuration unavailable: {error}");
@@ -158,10 +139,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let st_web = Arc::clone(&state);
         let mihomo_web = Arc::clone(&mihomo);
-        let web_task = tokio::spawn(async move {
-            if let Err(e) = web::run_web_server(web_listen, st_web, mihomo_web).await {
-                eprintln!("[web] fatal: {}", e);
-            }
+        let mut web_task = tokio::spawn(async move {
+            web::run_web_server(web_listen, st_web, mihomo_web).await
         });
 
         let mihomo_supervisor = Arc::clone(&mihomo);
@@ -188,7 +167,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut web_failed: Option<String> = None;
         tokio::select! {
+            result = &mut web_task => {
+                let reason = match result {
+                    Ok(Err(e)) => format!("web server fatal error: {e}"),
+                    Ok(Ok(())) => "web server exited unexpectedly".to_string(),
+                    Err(e) => format!("web server task failed: {e}"),
+                };
+                eprintln!("[web] {reason}; initiating clean shutdown for watchdog restart.");
+                web_failed = Some(reason);
+            }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("[sys] SIGINT received, shutting down cleanly.");
             }
@@ -203,14 +192,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // Always clean up transparent proxy iptables chain on exit so router traffic is never stranded
-        web_task.abort();
+        if web_failed.is_none() {
+            web_task.abort();
+            let _ = web_task.await;
+        }
         mihomo_task.abort();
         mihomo_quanx_task.abort();
         traffic_task.abort();
         metrics_task.abort();
         ad_block_log_task.abort();
         let _ = tokio::join!(
-            web_task,
             mihomo_task,
             mihomo_quanx_task,
             traffic_task,
@@ -231,7 +222,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[storage] could not flush ad records: {error}");
         }
         mihomo.flush_traffic().await;
+        web_failed
     });
 
+    if let Some(error) = exit_error {
+        return Err(std::io::Error::other(error).into());
+    }
     Ok(())
 }

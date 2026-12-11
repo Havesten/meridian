@@ -10,10 +10,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LEGACY_BYTES: u64 = 64 * 1024 * 1024;
-const AD_BLOCK_RECORD_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
-const MAX_DATABASE_CONNECTIONS: usize = 8;
+const AD_BLOCK_RECORD_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+const MAX_DATABASE_CONNECTIONS: usize = 2;
 const MAX_ASYNC_STORAGE_JOBS: usize = 4;
 const AD_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const AD_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 
 struct CachedConnection {
     connection: Connection,
@@ -142,6 +143,8 @@ fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Connection, Strin
             "PRAGMA journal_mode=DELETE;
              PRAGMA synchronous=FULL;
              PRAGMA foreign_keys=ON;
+             PRAGMA cache_size=-512;
+             PRAGMA temp_store=MEMORY;
              CREATE TABLE IF NOT EXISTS app_config (
                  config_key TEXT PRIMARY KEY NOT NULL,
                  json_value BLOB NOT NULL,
@@ -151,7 +154,9 @@ fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Connection, Strin
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  occurred_at INTEGER NOT NULL,
                  host TEXT NOT NULL
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_ad_block_records_occurred_id
+                 ON ad_block_records(occurred_at DESC, id DESC);",
         )
         .map_err(|e| format!("initialize SQLite database: {e}"))?;
     #[cfg(unix)]
@@ -484,7 +489,7 @@ impl AdBlockWriter {
                 clear_pending: false,
                 clear_replies: Vec::new(),
                 flush_replies: Vec::new(),
-                next_attempt: Instant::now() + Duration::from_secs(2),
+                next_attempt: Instant::now() + AD_BATCH_FLUSH_INTERVAL,
                 stopping: false,
                 committed_revision: 0,
                 records_cache: None,
@@ -820,7 +825,7 @@ fn ad_record_worker(queue: Arc<AdQueue>) {
                 {
                     Instant::now()
                 } else {
-                    Instant::now() + Duration::from_secs(2)
+                    Instant::now() + AD_BATCH_FLUSH_INTERVAL
                 };
             }
             Err(error) => {

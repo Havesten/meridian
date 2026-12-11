@@ -495,23 +495,32 @@ fn record_sample(monitor: &TrafficMonitor, core: Option<(String, Counters)>, at_
     record_sample_with_stamp(monitor, core, at_unix, None);
 }
 
+fn cached_boot_id() -> &'static str {
+    static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .as_str()
+}
+
 fn record_sample_with_stamp(
     monitor: &TrafficMonitor,
     core: Option<(String, Counters)>,
     at_unix: u64,
     stamp: Option<SampleStamp>,
 ) {
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let boot_id = cached_boot_id();
     if boot_id.is_empty() {
         return;
     }
     let wan = read_wan();
     let sample = TelemetrySample {
         at_unix,
-        boot_id,
+        boot_id: boot_id.to_owned(),
         core_session: core.as_ref().map(|value| value.0.clone()),
         proxy: core.map(|value| value.1),
         wan_interface: wan.as_ref().map(|value| value.0.clone()),
