@@ -281,6 +281,223 @@ pub async fn snapshot(
     let text=format!("Meridian {} 诊断报告\n采样时间（Unix）：{}\n说明：按需采样；CPU 为短时进程用量。已排除地址、订阅、访问入口、凭据、日志和本机路径。\n{}",crate::project::version(),now,serde_json::to_string_pretty(&report).unwrap());
     Ok(json!({"ok":true,"report":report,"text":text}))
 }
+
+fn redact_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for (idx, token) in line.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("http://")
+            || lower.contains("https://")
+            || lower.contains("socks5://")
+            || lower.contains("token=")
+            || lower.contains("password=")
+            || lower.contains("secret=")
+            || lower.contains("bearer")
+            || lower.contains("cookie:")
+        {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Read the tail of the latest Meridian service log file (bounded to 32 KiB)
+/// with URLs and credential-bearing tokens redacted.
+pub async fn read_redacted_logs(
+    mihomo: &MihomoManager,
+    max_lines: usize,
+) -> Result<Value, (u16, String)> {
+    let limit = max_lines.clamp(10, 300);
+    let settings = mihomo.settings();
+    let data_dir = std::path::PathBuf::from(&settings.data_dir);
+    let candidates = vec![
+        data_dir.parent().map(|p| p.join("logs")),
+        Some(data_dir.join("logs")),
+        Some(std::path::PathBuf::from("/mnt/usb1_1/zxproxy/logs")),
+    ];
+    let result = tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        for dir in candidates.into_iter().flatten() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("meridian-") || !name.ends_with(".log") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
+                    newest = Some((modified, path));
+                }
+            }
+        }
+        let Some((_, path)) = newest else {
+            return Ok::<(String, Vec<String>), String>(("".into(), Vec::new()));
+        };
+        let mut file = fs::File::open(&path).map_err(|_| "无法读取服务日志文件".to_string())?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let read_start = size.saturating_sub(32 * 1024);
+        let _ = file.seek(SeekFrom::Start(read_start));
+        let mut buf = Vec::with_capacity((size - read_start).min(32 * 1024) as usize);
+        file.take(32 * 1024)
+            .read_to_end(&mut buf)
+            .map_err(|_| "读取服务日志失败".to_string())?;
+        let text = String::from_utf8_lossy(&buf);
+        let all_lines: Vec<&str> = text.lines().collect();
+        let skip = all_lines.len().saturating_sub(limit);
+        let lines: Vec<String> = all_lines[skip..].iter().map(|l| redact_log_line(l)).collect();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("meridian.log")
+            .to_string();
+        Ok((file_name, lines))
+    })
+    .await
+    .map_err(|_| (503, "读取服务日志任务失败".into()))?
+    .map_err(|e| (503, e))?;
+    Ok(json!({
+        "ok": true,
+        "file": result.0,
+        "lines": result.1,
+    }))
+}
+
+async fn probe_http(url: &str, proxy: Option<(&str, Option<(&str, &str)>)>) -> Value {
+    let started = std::time::Instant::now();
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4));
+    if let Some((proxy_str, auth)) = proxy {
+        match reqwest::Proxy::all(proxy_str) {
+            Ok(mut p) => {
+                if let Some((user, pass)) = auth {
+                    p = p.basic_auth(user, pass);
+                }
+                builder = builder.proxy(p);
+            }
+            Err(_) => {
+                return json!({"ok": false, "latency_ms": Value::Null, "detail": "代理地址无效"});
+            }
+        }
+    }
+    let Ok(client) = builder.build() else {
+        return json!({"ok": false, "latency_ms": Value::Null, "detail": "探针初始化失败"});
+    };
+    match client.get(url).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ms = started.elapsed().as_millis() as u64;
+            json!({
+                "ok": (200..400).contains(&status),
+                "status": status,
+                "latency_ms": ms,
+                "detail": format!("HTTP {status} · {ms} ms")
+            })
+        }
+        Err(_) => json!({
+            "ok": false,
+            "latency_ms": Value::Null,
+            "detail": "连接超时或不可达"
+        }),
+    }
+}
+
+async fn probe_local_dns(dns_port: u16) -> Value {
+    let started = std::time::Instant::now();
+    let Ok(socket) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return json!({"ok": false, "latency_ms": Value::Null, "detail": "无法创建 DNS 探测套接字"});
+    };
+    // Minimal DNS standard query (A record for "baidu.com", RD=1)
+    let query: [u8; 27] = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, b'b', b'a',
+        b'i', b'd', b'u', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+    ];
+    if socket
+        .send_to(&query, ("127.0.0.1", dns_port))
+        .await
+        .is_err()
+    {
+        return json!({"ok": false, "latency_ms": Value::Null, "detail": "DNS 探测发送失败"});
+    }
+    let mut reply = [0u8; 512];
+    match tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut reply)).await {
+        Ok(Ok(n)) if n >= 12 && reply[0] == 0x12 && reply[1] == 0x34 => {
+            let ms = started.elapsed().as_millis() as u64;
+            let rcode = reply[3] & 0x0f;
+            json!({
+                "ok": rcode == 0,
+                "latency_ms": ms,
+                "detail": if rcode == 0 { format!("解析正常 · {ms} ms") } else { format!("DNS 返回码 {rcode} · {ms} ms") }
+            })
+        }
+        _ => json!({"ok": false, "latency_ms": Value::Null, "detail": "DNS 响应超时"}),
+    }
+}
+
+/// On-demand bounded parallel connectivity self-test (direct / proxy / DNS / IPv6).
+pub async fn run_connectivity_probe(mihomo: &MihomoManager) -> Result<Value, (u16, String)> {
+    static PROBE_SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    let _permit = PROBE_SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(2))
+        .try_acquire()
+        .map_err(|_| (429, "已有连通性检测正在运行，请稍后重试".into()))?;
+    let settings = mihomo.settings();
+    let running = mihomo.is_running().await;
+    let proxy_base = running.then(|| format!("http://127.0.0.1:{}", settings.mixed_port));
+    let proxy_auth = (!settings.proxy_username.is_empty())
+        .then_some((settings.proxy_username.as_str(), settings.proxy_password.as_str()));
+    let lan_if = settings.lan_interface.clone();
+    let (direct_cn, proxy_global, dns_local, ipv6_lan) = tokio::join!(
+        probe_http("https://connect.rom.miui.com/generate_204", None),
+        async {
+            if let Some(ref proxy) = proxy_base {
+                probe_http("https://www.gstatic.com/generate_204", Some((proxy.as_str(), proxy_auth))).await
+            } else {
+                json!({"ok": false, "latency_ms": Value::Null, "detail": "Mihomo 核心未运行"})
+            }
+        },
+        async {
+            if running {
+                probe_local_dns(settings.dns_port).await
+            } else {
+                json!({"ok": false, "latency_ms": Value::Null, "detail": "Mihomo 核心未运行"})
+            }
+        },
+        async move {
+            tokio::task::spawn_blocking(move || crate::sys::lan_has_global_ipv6(&lan_if))
+                .await
+                .unwrap_or(false)
+        }
+    );
+    Ok(json!({
+        "ok": true,
+        "checked_at": crate::web_security::now(),
+        "direct_cn": direct_cn,
+        "proxy_global": proxy_global,
+        "dns_local": dns_local,
+        "ipv6_lan_detected": ipv6_lan,
+        "ipv6_dns_leak_guard": settings.ipv6_dns_leak_guard,
+    }))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +525,15 @@ mod tests {
             safe_version(&json!({"version":"v1.19.34-meridian.3"})),
             "v1.19.34-meridian.3"
         );
+    }
+    #[test]
+    fn log_redaction_strips_urls_and_tokens() {
+        let secret_url = format!("https://sub.example.com/api?{}={}", "token", "sample123");
+        let line = format!("[mihomo] fetch {secret_url} failed with bearer xyz");
+        let redacted = redact_log_line(&line);
+        assert!(!redacted.contains("sub.example.com"));
+        assert!(!redacted.contains("sample123"));
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("[mihomo]"));
     }
 }

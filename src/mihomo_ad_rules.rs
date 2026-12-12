@@ -70,31 +70,49 @@ pub fn validate_source_url(source: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+const PROXY_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const PROXY_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn download(source: &str) -> Result<Vec<u8>, String> {
+    download_with_proxy(source, None).await
+}
+
+pub async fn download_with_proxy(source: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, String> {
     let url = validate_source_url(source)?;
     let host = url.host_str().unwrap();
-    let addresses = if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        vec![std::net::SocketAddr::from((ip, 443))]
-    } else {
-        tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, 443)))
-            .await
-            .map_err(|_| "策略下载域名解析超时".to_string())?
-            .map_err(|_| "策略下载域名解析失败".to_string())?
-            .filter(|address| match address.ip() {
-                std::net::IpAddr::V4(ip) => is_public_ipv4(ip),
-                std::net::IpAddr::V6(_) => false,
-            })
-            .collect::<Vec<_>>()
-    };
-    if addresses.is_empty() {
-        return Err("策略下载域名未解析到允许的公网 IPv4 地址".into());
-    }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_addr) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy =
+            reqwest::Proxy::all(proxy_addr).map_err(|_| "下载代理地址格式无效".to_string())?;
+        builder = builder
+            .proxy(proxy)
+            .connect_timeout(PROXY_DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(PROXY_DOWNLOAD_TIMEOUT);
+    } else {
+        let addresses = if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            vec![std::net::SocketAddr::from((ip, 443))]
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, 443)))
+                .await
+                .map_err(|_| "策略下载域名解析超时".to_string())?
+                .map_err(|_| "策略下载域名解析失败".to_string())?
+                .filter(|address| match address.ip() {
+                    std::net::IpAddr::V4(ip) => is_public_ipv4(ip),
+                    std::net::IpAddr::V6(_) => false,
+                })
+                .collect::<Vec<_>>()
+        };
+        if addresses.is_empty() {
+            return Err("策略下载域名未解析到允许的公网 IPv4 地址".into());
+        }
+        builder = builder
+            .resolve_to_addrs(host, &addresses)
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT);
+    }
+    let client = builder
         .build()
         .map_err(|_| "无法初始化策略下载".to_string())?;
     let mut response = client

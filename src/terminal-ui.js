@@ -27,6 +27,7 @@
   let captchaRequired = false;
   let generation = 0;
   let leaving = false;
+  let idlePolls = 0;
 
   function notice(text) { message.textContent = text || ''; }
   function setState(label, connected) {
@@ -124,6 +125,7 @@
       if (data.id !== id || !Number.isSafeInteger(data.cursor) || data.cursor < cursor) throw new Error('终端游标异常，请重新连接');
       await writeOutput(data.output);
       if (generation !== version || session !== id) return;
+      idlePolls = data.output ? 0 : Math.min(idlePolls + 1, 8);
       if(data.input_notice)notice(data.input_notice);
       cursor = data.cursor;
       if (data.truncated) notice('输出过快，部分早期内容已丢弃。可按 Ctrl+C 停止持续输出。');
@@ -136,7 +138,8 @@
       api('/api/terminal/close', {id}, true).catch(() => {});
     } finally {
       exchanging = false;
-      schedule(queuedInput ? 20 : document.hidden ? 1500 : 400);
+      const idleDelay = idlePolls >= 4 ? 1000 : idlePolls >= 2 ? 500 : 250;
+      schedule(queuedInput ? 20 : document.hidden ? 10000 : idleDelay);
     }
   }
 
@@ -147,6 +150,7 @@
       return;
     }
     queuedInput += data;
+    idlePolls = 0;
     schedule(20);
   }
 
@@ -247,7 +251,7 @@
   });
   window.addEventListener('pagehide', () => { leaving = true; closeSession(true); password.value = ''; });
   window.addEventListener('pageshow', event => { leaving = false; if (event.persisted) notice('离开页面时会话已关闭，请重新连接'); });
-  document.addEventListener('visibilitychange', () => schedule(document.hidden ? 1500 : 0));
+  document.addEventListener('visibilitychange', () => schedule(document.hidden ? 10000 : 0));
 
   (async () => {
     try {

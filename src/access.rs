@@ -126,7 +126,10 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err("拒绝链接访问配置目录".into());
     }
     read_regular(path, 256)?;
-    let temporary = path.with_extension("conf.new");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("conf.{}.{}.new", std::process::id(), seq));
+    let _ = fs::remove_file(&temporary);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -188,9 +191,9 @@ fn proxy_config(path: &Path) -> ProxyConfig {
 }
 
 /// Mihomo's home is fixed by AppState, never supplied by an HTTP request.
-/// Hosts without the router helper (including local tests) have no WAN policy.
+/// Hosts without SR7410 mode enabled or without the router helper have no WAN policy.
 pub async fn pause_proxy_for_home(home: &Path) -> Result<(), String> {
-    if !Path::new(SCRIPT).exists() {
+    if !crate::platform::sr7410_enabled() || !Path::new(SCRIPT).exists() {
         return Ok(());
     }
     validate_router_home(home)?;
@@ -198,7 +201,7 @@ pub async fn pause_proxy_for_home(home: &Path) -> Result<(), String> {
     AccessManager::new(state.to_str()).pause_proxy().await
 }
 pub async fn reconcile_for_home(home: &Path) -> Result<(), String> {
-    if !Path::new(SCRIPT).exists() {
+    if !crate::platform::sr7410_enabled() || !Path::new(SCRIPT).exists() {
         return Ok(());
     }
     validate_router_home(home)?;

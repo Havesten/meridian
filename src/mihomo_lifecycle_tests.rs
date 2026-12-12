@@ -604,7 +604,7 @@ async fn real_core_running_probe_accepts_failed_empty_provider_with_silent_loggi
 async fn core_diagnostics_are_bounded_and_never_retain_raw_secrets() {
     let (mut writer, reader) = tokio::io::duplex(8192);
     let saved = Arc::new(Mutex::new(Vec::new()));
-    capture_core_diagnostics(reader, Arc::clone(&saved));
+    capture_core_diagnostics(reader, Arc::clone(&saved), Arc::new(AtomicBool::new(true)));
     writer
         .write_all(b"error parse https://secret-user:secret-password@private.example/config\n")
         .await

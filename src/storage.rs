@@ -14,7 +14,8 @@ const AD_BLOCK_RECORD_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const MAX_DATABASE_CONNECTIONS: usize = 2;
 const MAX_ASYNC_STORAGE_JOBS: usize = 4;
 const AD_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const AD_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const AD_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const AD_BATCH_MAX_SIZE: usize = 64;
 
 struct CachedConnection {
     connection: Connection,
@@ -159,6 +160,14 @@ fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Connection, Strin
                  ON ad_block_records(occurred_at DESC, id DESC);",
         )
         .map_err(|e| format!("initialize SQLite database: {e}"))?;
+    // Enable incremental auto_vacuum once for existing databases so deleted
+    // ad-block records and replaced blobs can reclaim flash pages cleanly.
+    let auto_vacuum: i64 = connection
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .unwrap_or(0);
+    if auto_vacuum == 0 {
+        let _ = connection.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -405,6 +414,7 @@ pub fn clear_ad_block_records(db_path: &Path) -> Result<(), String> {
         connection
             .execute("DELETE FROM ad_block_records", [])
             .map_err(|e| format!("clear ad block records: {e}"))?;
+        let _ = connection.execute_batch("PRAGMA incremental_vacuum(64);");
         Ok(())
     })
 }
@@ -549,7 +559,7 @@ impl AdBlockWriter {
             state.next_sequence = state.next_sequence.wrapping_add(1);
             state.pending.push_back(QueuedAdRecord { sequence, record });
         }
-        if state.pending.len() >= 32 && state.last_error.is_empty() {
+        if state.pending.len() >= AD_BATCH_MAX_SIZE && state.last_error.is_empty() {
             state.next_attempt = Instant::now();
         }
         self.queue.changed.notify_one();
@@ -745,10 +755,16 @@ fn ad_record_worker(queue: Arc<AdQueue>) {
                 let records: Vec<_> = state
                     .pending
                     .iter()
-                    .take(32)
+                    .take(AD_BATCH_MAX_SIZE)
                     .map(|item| item.record.clone())
                     .collect();
-                let through = state.pending.iter().take(32).last().unwrap().sequence;
+                let through = state
+                    .pending
+                    .iter()
+                    .take(AD_BATCH_MAX_SIZE)
+                    .last()
+                    .unwrap()
+                    .sequence;
                 state.in_flight_through = Some(through);
                 break AdWriteAction::Append {
                     generation: state.generation,
@@ -772,17 +788,29 @@ fn ad_record_worker(queue: Arc<AdQueue>) {
             }
             let connection = &connection.as_ref().unwrap().connection;
             match &action {
-                AdWriteAction::Prune => connection
-                    .execute(
-                        "DELETE FROM ad_block_records WHERE occurred_at < ?1",
-                        [timestamp().saturating_sub(AD_BLOCK_RECORD_RETENTION_SECS)],
-                    )
-                    .map(|_| ())
-                    .map_err(|e| format!("prune expired ad block records: {e}")),
-                AdWriteAction::Clear { .. } => connection
-                    .execute("DELETE FROM ad_block_records", [])
-                    .map(|_| ())
-                    .map_err(|e| format!("clear ad block records: {e}")),
+                AdWriteAction::Prune => {
+                    let res = connection
+                        .execute(
+                            "DELETE FROM ad_block_records WHERE occurred_at < ?1",
+                            [timestamp().saturating_sub(AD_BLOCK_RECORD_RETENTION_SECS)],
+                        )
+                        .map(|_| ())
+                        .map_err(|e| format!("prune expired ad block records: {e}"));
+                    if res.is_ok() {
+                        let _ = connection.execute_batch("PRAGMA incremental_vacuum(32);");
+                    }
+                    res
+                }
+                AdWriteAction::Clear { .. } => {
+                    let res = connection
+                        .execute("DELETE FROM ad_block_records", [])
+                        .map(|_| ())
+                        .map_err(|e| format!("clear ad block records: {e}"));
+                    if res.is_ok() {
+                        let _ = connection.execute_batch("PRAGMA incremental_vacuum(64);");
+                    }
+                    res
+                }
                 AdWriteAction::Append { records, .. } => {
                     append_ad_records_on_connection(connection, records)
                 }
@@ -1223,8 +1251,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let initial = records(0, 32);
-        let additional = records(32, 600);
+        let initial = records(0, AD_BATCH_MAX_SIZE);
+        let additional = records(AD_BATCH_MAX_SIZE, 600);
         writer.enqueue(initial);
         tokio::time::timeout(Duration::from_secs(2), async {
             while writer
@@ -1242,7 +1270,10 @@ mod tests {
         .unwrap();
         writer.enqueue(additional);
         assert_eq!(writer.stats().pending, MAX_PENDING_AD_RECORDS);
-        assert_eq!(writer.stats().dropped, 120);
+        assert_eq!(
+            writer.stats().dropped,
+            (AD_BATCH_MAX_SIZE + 600 - MAX_PENDING_AD_RECORDS) as u64
+        );
         locked.execute_batch("ROLLBACK").unwrap();
         writer.flush().await.unwrap();
         let committed: u64 = locked
@@ -1256,7 +1287,10 @@ mod tests {
             committed, 512,
             "in-flight rows must be reserved, rather than both committed and counted as dropped"
         );
-        assert_eq!(committed + writer.stats().dropped, 632);
+        assert_eq!(
+            committed + writer.stats().dropped,
+            (AD_BATCH_MAX_SIZE + 600) as u64
+        );
         assert_eq!(
             writer.records(500).await.unwrap().len(),
             MAX_AD_BLOCK_RECORDS

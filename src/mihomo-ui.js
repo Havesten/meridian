@@ -16,6 +16,7 @@ const mhLabels = {Selector:'手动选择', URLTest:'自动测速', Fallback:'故
 function showMihomoTab(name) {
   const descriptions = {overview:['概览','设备与网络运行状态。'],policies:['分流策略','管理策略组与代理出口。'],subscriptions:['订阅节点','管理订阅及节点状态。'],dns:['DNS','配置解析模式与上游服务。'],rules:['规则','管理分流配置与规则源。'],blocking:['拦截列表','管理域名拦截与 DNS 归零规则。'],traffic:['流量统计','查看用量与上传、下载占比。'],settings:['运行设置','配置服务、端口与定时任务。'],access:['访问控制','管理远程入口与登录保护。'],terminal:['SSH 终端','管理设备终端会话。'],ads:['广告拦截','管理广告域名策略。'],about:['关于','版本信息与软件更新。']};
   if (!descriptions[name]) return;
+  if(name==='terminal' && !window.sr7410Enabled){toast('请先启用 ZTE SR7410 平台扩展');return;}
   if(name!==mhCurrentTab)cancelMihomoConnections();
   mhCurrentTab = name;
   const terminalPane = document.querySelector('[data-mh-pane="terminal"]');
@@ -131,7 +132,10 @@ async function runAdRules(operation){
   adRulesBusy=true;++adRulesStatusRequest;updateAdRulesControls();
   try{
     const endpoint=operation==='import'?'/api/mihomo/ad-rules/import':'/api/mihomo/ad-rules/validate';
-    const r=await apiFetch(endpoint,{method:'POST',body:JSON.stringify({url})});
+    const useProxyEl = document.getElementById('ad-rules-use-proxy');
+    const payload = {url};
+    if (useProxyEl) payload.use_proxy = !!useProxyEl.checked;
+    const r=await apiFetch(endpoint,{method:'POST',body:JSON.stringify(payload)});
     const d=await r.json();
     if(!r.ok||d.ok===false)throw new Error(d.error||'策略校验失败');
     if(d.result_omitted){if(d.ad_rules)renderAdRulesState(d.ad_rules);preview.textContent=operation==='import'?'导入完成，策略状态已刷新。':'校验完成，详细结果未保留，可重新验证。';return;}
@@ -341,17 +345,36 @@ async function loadMihomoConnections(showError=false){
   mhConnectionsTarget=target;
   mhConnectionsLoading=true;
   const body=target.querySelector('tbody');
-  if(body)body.innerHTML='<tr><td colspan="3" class="muted">正在读取活动连接…</td></tr>';
+  if(body)body.innerHTML='<tr><td colspan="4" class="muted">正在读取活动连接…</td></tr>';
   try{
     const response=await apiFetch('/api/mihomo/connections',{signal:controller.signal});const data=await response.json();
     if(!response.ok||!data.ok)throw new Error(data.error||'连接状态加载失败');
     if(sequence!==mhConnectionsSequence||tab!==mhCurrentTab||!target.open||!target.closest('[data-mh-pane]')||target.closest('[data-mh-pane]').hidden)return;
     mhRuntime={...mhRuntime,connections:data.runtime.connections||[]};
-    const html=mhRuntime.connections.map(c=>'<tr><td>'+esc(c.host||c.destination)+'<div class="muted mh-caption">'+esc(c.source)+'</div></td><td>'+esc(c.rule+(c.rule_payload?' · '+c.rule_payload:''))+'</td><td>'+esc((c.chains||[]).join(' ← '))+'</td></tr>').join('')||'<tr><td colspan="3" class="muted">暂无活动连接</td></tr>';
+    const html=mhRuntime.connections.map(c=>'<tr><td>'+esc(c.host||c.destination)+'<div class="muted mh-caption">'+esc(c.source)+'</div></td><td>'+esc(c.rule+(c.rule_payload?' · '+c.rule_payload:''))+'</td><td>'+esc((c.chains||[]).join(' ← '))+'</td><td>'+(c.id?'<button class="sec sm" data-name="'+esc(c.id)+'" data-command="closeMihomoConnection(this)">断开</button>':'—')+'</td></tr>').join('')||'<tr><td colspan="4" class="muted">暂无活动连接</td></tr>';
     if(body)body.innerHTML=html;
   }catch(error){
-    if(error.name!=='AbortError'&&sequence===mhConnectionsSequence&&body){body.innerHTML='<tr><td colspan="3" class="muted">'+esc(error.message||'连接状态加载失败')+'</td></tr>';if(showError)toast(error.message);}
+    if(error.name!=='AbortError'&&sequence===mhConnectionsSequence&&body){body.innerHTML='<tr><td colspan="4" class="muted">'+esc(error.message||'连接状态加载失败')+'</td></tr>';if(showError)toast(error.message);}
   }finally{if(sequence===mhConnectionsSequence){mhConnectionsLoading=false;mhConnectionsController=null;mhConnectionsTarget=null;}}
+}
+
+async function closeMihomoConnection(button) {
+  const id = button?.dataset?.name || '';
+  if (!id) return;
+  button.disabled = true;
+  try {
+    await mihomoControl('/api/mihomo/connections/close', {id});
+    toast('连接已断开');
+    loadMihomoConnections(false);
+  } catch (error) { toast(error.message || '断开连接失败'); button.disabled = false; }
+}
+
+async function closeAllMihomoConnections() {
+  try {
+    await mihomoControl('/api/mihomo/connections/close', {});
+    toast('已断开全部连接');
+    loadMihomoConnections(false);
+  } catch (error) { toast(error.message || '断开连接失败'); }
 }
 
 function renderMihomoPolicies() {
@@ -468,6 +491,51 @@ async function testMihomoGroup() {
   button.dataset.name = mhSelectedGroup;
   await testMihomoNode(button);
   button.textContent = '测试当前出口';
+}
+
+async function testMihomoGroupAll() {
+  const button = document.getElementById('mh-test-group-all');
+  if (!mhSelectedGroup || (button && button.disabled)) return;
+  if (typeof componentRequireBase === 'function' && !componentRequireBase()) return;
+  if (button) { button.disabled = true; button.textContent = '测速中…'; }
+  try {
+    const d = await mihomoControl('/api/mihomo/group/test', {group: mhSelectedGroup});
+    const delays = d.delays && typeof d.delays === 'object' ? d.delays : {};
+    let okCount = 0;
+    for (const node of mhRuntime.nodes) {
+      if (Object.prototype.hasOwnProperty.call(delays, node.name)) {
+        const ms = Number(delays[node.name]);
+        if (Number.isFinite(ms) && ms > 0) { node.delay_ms = ms; node.alive = true; okCount++; }
+        else { node.alive = false; }
+      }
+    }
+    renderMihomoCandidates();
+    renderMihomoNodes();
+    toast(mhSelectedGroup + ' 批量测速完成（' + okCount + ' 个可用）');
+  } catch (error) { toast('批量测速失败：' + error.message); }
+  finally { if (button) { button.disabled = false; button.textContent = '批量测速'; } }
+}
+
+async function saveAdRulesSchedule() {
+  const url = (document.getElementById('ad-rules-url')?.value || '').trim();
+  const useProxy = !!document.getElementById('ad-rules-use-proxy')?.checked;
+  const autoUpdate = !!document.getElementById('ad-rules-auto-update')?.checked;
+  const hours = Number(document.getElementById('ad-rules-hours')?.value) || 24;
+  try {
+    const d = await mihomoControl('/api/mihomo/settings/patch', {
+      ad_rules_source_url: url,
+      ad_rules_use_proxy: useProxy,
+      ad_rules_auto_update: autoUpdate,
+      ad_rules_update_interval_hours: hours
+    });
+    if (d.settings) {
+      for (const k of ['ad_rules_source_url','ad_rules_use_proxy','ad_rules_auto_update','ad_rules_update_interval_hours']) {
+        if (mihomoSettings) mihomoSettings[k] = d.settings[k];
+        if (mhSavedSettings) mhSavedSettings[k] = d.settings[k];
+      }
+    }
+    toast('更新计划已保存');
+  } catch (error) { toast(error.message || '保存失败'); }
 }
 
 function renderMihomoDns(dns) {
@@ -686,7 +754,7 @@ function renderTrafficSummary(data) {
 
 async function loadTrafficStats(force=false) {
   if(document.hidden||window.securityNavigationPending)return;
-  if(!force&&(mhTrafficLoading||Date.now()-mhTrafficLastRequest<15000))return;
+  if(!force&&(mhTrafficLoading||Date.now()-mhTrafficLastRequest<30000))return;
   if(!force&&!readRetryReady('/api/traffic'))return;
   const request=++mhTrafficRequest;mhTrafficLoading=true;mhTrafficLastRequest=Date.now();
   const pane=document.querySelector('[data-mh-pane=traffic]');pane.setAttribute('aria-busy','true');

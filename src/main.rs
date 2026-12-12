@@ -4,6 +4,7 @@ mod config;
 mod diagnostics;
 mod gzip;
 mod mihomo;
+mod platform;
 mod project;
 mod project_update;
 mod proxy;
@@ -91,10 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(mut st) = config::load_saved_state(sp) {
             st.admin_password_hash.clear();
             config::save_state_atomic(sp, &st)?;
-            println!("[auth] admin password reset to default (admin) in {}", sp);
+            println!(
+                "[auth] admin password cleared in {}; open the login page to initialize a new password",
+                sp
+            );
         } else {
             println!(
-                "[auth] no saved state at {}, password is already default (admin)",
+                "[auth] no saved state at {}, open the login page to initialize a new password",
                 sp
             );
         }
@@ -119,6 +123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
+    platform::init_from_state_path(state_path.as_deref());
     let state = Arc::new(AppState::new(saved_pw_hash, state_path));
     let mihomo = Arc::new(mihomo::MihomoManager::new(mihomo_home, lan_if.clone()));
 
@@ -221,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(error) = mihomo.ad_block_writer.shutdown().await {
             eprintln!("[storage] could not flush ad records: {error}");
         }
+        state.system_metrics.flush().await;
         mihomo.flush_traffic().await;
         web_failed
     });

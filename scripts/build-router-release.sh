@@ -34,7 +34,7 @@ AR_aarch64_unknown_linux_musl=${AR_aarch64_unknown_linux_musl:-aarch64-linux-gnu
 # musl on 64-bit AArch64. Disable SQLite's large-file compatibility aliases
 # (large files are native on AArch64) so the resulting binary remains musl
 # compatible and fully static.
-CFLAGS_aarch64_unknown_linux_musl=${CFLAGS_aarch64_unknown_linux_musl:--DSQLITE_DISABLE_LFS -U_FILE_OFFSET_BITS -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0}
+CFLAGS_aarch64_unknown_linux_musl=${CFLAGS_aarch64_unknown_linux_musl:--Os -DSQLITE_DISABLE_LFS -U_FILE_OFFSET_BITS -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_JSON1 -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_UTF16 -DSQLITE_OMIT_COMPLETE -DSQLITE_OMIT_EXPLAIN}
 export CC_aarch64_unknown_linux_musl AR_aarch64_unknown_linux_musl
 export CFLAGS_aarch64_unknown_linux_musl
 cargo build --release --target "$TARGET" --locked

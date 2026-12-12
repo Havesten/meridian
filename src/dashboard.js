@@ -465,11 +465,25 @@ function renderMihomoSettings(s) {
   document.getElementById('mh-download-proxy').disabled = s.clear_download_proxy===true;
   document.getElementById('mh-default-policy').innerHTML = policyHtml(s.default_policy || 'PROXY');
   document.getElementById('mh-daily-time').value = s.daily_restart_time || '04:00';
-  document.getElementById('mh-geo-hours').value = s.geo_update_interval_hours || 24;
+  document.getElementById('mh-geo-hours').value = s.geo_update_interval_hours || 168;
   document.getElementById('mh-mixed-port').value = s.mixed_port || 2335;
   document.getElementById('mh-redir-port').value = s.redir_port || 12346;
   document.getElementById('mh-dns-port').value = s.dns_port || 15354;
   renderMihomoDns(s.dns || {});
+  const ipv6GuardEl = document.getElementById('mh-ipv6-dns-guard');
+  if (ipv6GuardEl) ipv6GuardEl.checked = !!s.ipv6_dns_leak_guard;
+  const closeSwitchEl = document.getElementById('mh-close-on-switch');
+  if (closeSwitchEl) closeSwitchEl.checked = !!s.close_connections_on_switch;
+  const bypassEl = document.getElementById('mh-lan-bypass');
+  if (bypassEl) bypassEl.value = Array.isArray(s.lan_bypass_clients) ? s.lan_bypass_clients.join('\n') : '';
+  const adUrlEl = document.getElementById('ad-rules-url');
+  if (adUrlEl && typeof s.ad_rules_source_url === 'string' && s.ad_rules_source_url.trim()) adUrlEl.value = s.ad_rules_source_url;
+  const adProxyEl = document.getElementById('ad-rules-use-proxy');
+  if (adProxyEl && typeof s.ad_rules_use_proxy === 'boolean') adProxyEl.checked = s.ad_rules_use_proxy;
+  const adAutoEl = document.getElementById('ad-rules-auto-update');
+  if (adAutoEl && typeof s.ad_rules_auto_update === 'boolean') adAutoEl.checked = s.ad_rules_auto_update;
+  const adHoursEl = document.getElementById('ad-rules-hours');
+  if (adHoursEl && s.ad_rules_update_interval_hours) adHoursEl.value = s.ad_rules_update_interval_hours;
   document.getElementById('mh-enabled').checked = !!s.enabled;
   document.getElementById('mh-quanx-enabled').checked = !!s.quanx_auto_update;
   document.getElementById('mh-daily-enabled').checked = !!s.daily_restart_enabled;
@@ -542,6 +556,15 @@ function readMihomoSettings() {
   s.geo_auto_update = document.getElementById('mh-geo-enabled').checked;
   s.route_cn_direct = document.getElementById('mh-cn-direct').checked;
   s.redirect_enabled = document.getElementById('mh-redirect-enabled').checked;
+  const ipv6GuardEl = document.getElementById('mh-ipv6-dns-guard');
+  if (ipv6GuardEl && (typeof mihomoSettings?.ipv6_dns_leak_guard === 'boolean' || ipv6GuardEl.checked)) s.ipv6_dns_leak_guard = ipv6GuardEl.checked;
+  const closeSwitchEl = document.getElementById('mh-close-on-switch');
+  if (closeSwitchEl && (typeof mihomoSettings?.close_connections_on_switch === 'boolean' || closeSwitchEl.checked)) s.close_connections_on_switch = closeSwitchEl.checked;
+  const bypassEl = document.getElementById('mh-lan-bypass');
+  if (bypassEl) {
+    const clients = bypassEl.value.split(/\n/).map(v => v.trim()).filter(Boolean);
+    if (Array.isArray(mihomoSettings?.lan_bypass_clients) || clients.length) s.lan_bypass_clients = clients;
+  }
   s.proxy_providers = [...document.querySelectorAll('.mh-proxy-row')].map(row => ({
     name: row.querySelector('[data-field="name"]').value.trim(),
     url: row.querySelector('[data-field="url"]').value.trim(),
@@ -756,6 +779,12 @@ async function refresh(force=false) {
     element('s-rss').textContent=s.rss_kb?(s.rss_kb/1024).toFixed(1)+' MiB':'—';
     element('s-up-time').textContent=fmtTime(s.uptime_secs);
     element('default-pw-warn').hidden=!s.is_default_password;
+    if(typeof s.sr7410_enabled==='boolean')applyPlatformMode(s.sr7410_enabled);
+    const ipv6Hint=document.getElementById('ipv6-lan-hint');
+    if(ipv6Hint){
+      if(s.ipv6_lan_detected)ipv6Hint.textContent=mihomoSettings?.ipv6_dns_leak_guard?'检测到局域网公网 IPv6，IPv6 DNS 防护已启用。':'检测到局域网公网 IPv6，建议启用 IPv6 DNS 防护以防止双栈绕过。';
+      else ipv6Hint.textContent='局域网未检测到公网 IPv6。';
+    }
     if(s.mihomo)renderMihomoStatus(s.mihomo);
     if(s.traffic)renderCoreTraffic(s);
     element('refresh-status').textContent='最近同步 '+new Date().toLocaleTimeString();
@@ -788,6 +817,12 @@ function flattenAccess(data){return {...data.settings,...data.status,...data.acc
 function renderAccessSettings(data){
   const s=flattenAccess(data);accessSettings=s;
   if(typeof s.csrf==='string')managementToken=s.csrf;
+  const publicState=s.https_public_enabled ?? securitySettings?.public_enabled;
+  element('access-https-status').textContent=publicState===undefined?'请在安全设置中配置 HTTPS 面板。':(publicState?'公网已开启':'公网已关闭')+' · HTTPS '+(s.https_port||securitySettings?.https_port||location.port||443);
+  if(s.sr7410_disabled){
+    const form=document.getElementById('access-form');if(form)form.hidden=true;
+    return;
+  }
   const ssh=typeof s.ssh_wan_effective==='boolean'?s.ssh_wan_effective:!!s.ssh_wan_enabled;
   const proxy=typeof s.proxy_wan_effective==='boolean'?s.proxy_wan_effective:!!s.proxy_wan_enabled;
   const unavailable=s.available===false||!!s.last_error;
@@ -797,8 +832,6 @@ function renderAccessSettings(data){
   element('access-save').disabled=unavailable;
   element('access-ssh-status').textContent='端口 '+(s.ssh_port||22)+' · '+(unavailable?'状态不可用':ssh?'公网已开启':'公网已关闭');
   element('access-proxy-status').textContent='端口 '+(s.proxy_port||mihomoSettings?.mixed_port||2335)+' · '+(unavailable?'状态不可用':proxy?'公网已开启':'公网已关闭');
-  const publicState=s.https_public_enabled ?? securitySettings?.public_enabled;
-  element('access-https-status').textContent=publicState===undefined?'请在安全设置中配置 HTTPS 面板。':(publicState?'公网已开启':'公网已关闭')+' · HTTPS '+(s.https_port||securitySettings?.https_port||location.port||443);
   element('access-status').textContent=s.warning||s.message||(!(s.proxy_auth_ready??s.proxy_password_configured)?'启用公网代理前须确认代理认证生效。':'公网代理认证已就绪。');
   if(s.last_error)element('access-error').textContent=s.last_error;
 }
@@ -855,7 +888,144 @@ async function submitAccess(payload,captcha){
 }
 
 // Only fixed, named actions are dispatched. Attribute contents are never evaluated as code.
-const actions={showMihomoTab,loadMihomoRuntime,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate,requestProgramMaintenance,cancelProgramMaintenance,confirmProgramMaintenance};
+function applyPlatformMode(enabled) {
+  window.sr7410Enabled = !!enabled;
+  const navTerminal = document.getElementById('nav-terminal');
+  if (navTerminal) navTerminal.hidden = !window.sr7410Enabled;
+  const accessForm = document.getElementById('access-form');
+  if (accessForm) accessForm.hidden = !window.sr7410Enabled;
+  const secWebSsh = document.getElementById('sec-webssh-guard-row');
+  if (secWebSsh) secWebSsh.hidden = !window.sr7410Enabled;
+  const srSwitch = document.getElementById('sr7410-mode-enabled');
+  if (srSwitch && document.activeElement !== srSwitch) srSwitch.checked = window.sr7410Enabled;
+  if (!window.sr7410Enabled && typeof mhCurrentTab === 'string' && mhCurrentTab === 'terminal') {
+    showMihomoTab('settings');
+  }
+}
+
+async function toggleSr7410Mode() {
+  const sw = document.getElementById('sr7410-mode-enabled');
+  if (!sw) return;
+  const enabled = !!sw.checked;
+  sw.disabled = true;
+  try {
+    const r = await apiFetch('/api/platform', {method:'POST', body:JSON.stringify({sr7410_enabled: enabled})});
+    const d = await r.json();
+    if (!r.ok || d.ok === false) throw new Error(d.error || '切换失败');
+    applyPlatformMode(d.sr7410_enabled);
+    toast(d.sr7410_enabled ? '已启用 ZTE SR7410 平台扩展' : '已关闭 ZTE SR7410 平台扩展');
+    refresh(true);
+  } catch (e) {
+    sw.checked = !enabled;
+    toast(e.message || '切换失败');
+  } finally { sw.disabled = false; }
+}
+
+async function loadLanClients() {
+  const box = document.getElementById('lan-clients-list');
+  if (box) box.textContent = '正在扫描局域网设备…';
+  try {
+    const r = await apiFetch('/api/lan/clients');
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || '扫描失败');
+    const list = Array.isArray(d.clients) ? d.clients : [];
+    if (!list.length) { if (box) box.textContent = '未发现活跃设备。'; return; }
+    if (box) {
+      box.innerHTML = list.map(c =>
+        '<button type="button" class="sec sm" style="margin:2px 4px 2px 0" data-name="' + esc(c.ip) + '" data-command="appendLanBypass(this.dataset.name)">+ ' + esc(c.ip) + ' (' + esc(c.mac) + ')</button>'
+      ).join('');
+    }
+  } catch (e) { if (box) box.textContent = e.message || '扫描失败'; }
+}
+
+function appendLanBypass(value) {
+  const area = document.getElementById('mh-lan-bypass');
+  if (!area || !value) return;
+  const current = area.value.split(/\n/).map(v => v.trim()).filter(Boolean);
+  if (!current.includes(value)) { current.push(value); area.value = current.join('\n'); }
+  toast('已添加 ' + value + '，保存后生效');
+}
+
+async function exportConfigBackup() {
+  try {
+    const r = await apiFetch('/api/backup/export');
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || '导出失败');
+    const blob = new Blob([JSON.stringify(d.backup, null, 2)], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'meridian-backup-' + new Date().toISOString().slice(0,10) + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('配置备份已导出');
+  } catch (e) { toast(e.message || '导出失败'); }
+}
+
+function triggerConfigRestore() {
+  const input = document.getElementById('backup-restore-file');
+  if (input) { input.value = ''; input.click(); }
+}
+
+async function handleConfigRestoreFile(file) {
+  if (!file) return;
+  if (file.size > 512 * 1024) { toast('备份文件超过 512 KiB 限制'); return; }
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const r = await apiFetch('/api/backup/restore', {method:'POST', body:JSON.stringify(parsed)});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || '恢复失败');
+    if (d.settings) acceptSavedMihomoSettings(d, mhSavedSettings || {}, new Map());
+    if (typeof d.sr7410_enabled === 'boolean') applyPlatformMode(d.sr7410_enabled);
+    toast('配置已恢复并生效');
+  } catch (e) { toast(e.message || '恢复失败'); }
+}
+
+async function runConnectivityProbe() {
+  const btn = document.getElementById('probe-run');
+  const status = document.getElementById('probe-status');
+  const list = document.getElementById('probe-result');
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = '正在检测连通性…';
+  try {
+    const r = await apiFetch('/api/diagnostics/probe', {method:'POST', body:'{}'});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || '检测失败');
+    if (list) {
+      list.hidden = false;
+      list.innerHTML = [
+        ['国内直连', (d.direct_cn?.ok ? '正常 · ' : '异常 · ') + (d.direct_cn?.detail || '—')],
+        ['代理链路', (d.proxy_global?.ok ? '正常 · ' : '异常 · ') + (d.proxy_global?.detail || '—')],
+        ['本地 DNS', (d.dns_local?.ok ? '正常 · ' : '异常 · ') + (d.dns_local?.detail || '—')],
+        ['IPv6 状态', d.ipv6_lan_detected ? (d.ipv6_dns_leak_guard ? '公网 IPv6（已防护）' : '公网 IPv6（未防护）') : '无公网 IPv6']
+      ].map(([k, v]) => '<div><dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd></div>').join('');
+    }
+    if (status) status.textContent = '检测完成 · ' + new Date().toLocaleTimeString();
+  } catch (e) { if (status) status.textContent = e.message || '检测失败'; }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function loadServiceLogs() {
+  const btn = document.getElementById('service-logs-load');
+  const status = document.getElementById('service-logs-status');
+  const out = document.getElementById('service-logs-output');
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = '正在加载日志…';
+  try {
+    const r = await apiFetch('/api/diagnostics/logs?lines=200');
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || '加载失败');
+    const lines = Array.isArray(d.lines) ? d.lines : [];
+    if (out) out.value = lines.length ? lines.join('\n') : '暂无日志。';
+    if (status) status.textContent = (d.file ? d.file + ' · ' : '') + lines.length + ' 行（已脱敏）';
+  } catch (e) { if (status) status.textContent = e.message || '加载失败'; }
+  finally { if (btn) btn.disabled = false; }
+}
+
+const actions={showMihomoTab,loadMihomoRuntime,loadMihomoConnections,closeMihomoConnection,closeAllMihomoConnections,toggleMihomoRedirect,saveMihomoSettings,addMihomoGroup,removeMihomoPolicy,refreshMihomoProvider,setMihomoGroup,selectMihomoNode,testMihomoNode,testMihomoGroup,testMihomoGroupAll,saveAdRulesSchedule,addMihomoProxyProvider,addMihomoRuleProvider,removeMihomoProvider,updateQuanxRules,mihomoAction,openSecuritySettings,closeSecuritySettings,randomSecurityPath,saveSecuritySettings,openPwModal,closePwModal,submitChangePw,toggleTheme,doLogout,toggleSidebar,loadAccessSettings,cancelBlockingEdit,blockingEntryAction,saveBlockingSettings,loadTrafficStats,validateAdRules,importAdRules,loadAdBlockRecords,clearAdBlockRecords,checkProjectUpdates,downloadProjectUpdate,resumeManagementOperations,loadRuleProviders,refreshRuleSource,inspectDomainRules,loadDiagnostics,copyDiagnostics,loadPackageUpdate,uploadPackageUpdate,installPackageUpdate,rollbackPackageUpdate,requestProgramMaintenance,cancelProgramMaintenance,confirmProgramMaintenance,loadLanClients,appendLanBypass,exportConfigBackup,triggerConfigRestore,runConnectivityProbe,loadServiceLogs};
 if(typeof componentActions==='object')Object.assign(actions,componentActions);
 function dispatchCommand(target){
   const match=/^([A-Za-z][A-Za-z0-9]*)\((.*)\)$/.exec(target.dataset.command||'');if(!match||!Object.prototype.hasOwnProperty.call(actions,match[1]))return;
@@ -865,19 +1035,20 @@ function dispatchCommand(target){
 }
 document.addEventListener('click',event=>{const target=event.target.closest('[data-command]');if(target&&!target.disabled)dispatchCommand(target);});
 document.addEventListener('input',event=>{if(event.target.dataset.input==='renderMihomoCandidates')renderMihomoCandidates();if(event.target.dataset.input==='renderMihomoNodes')renderMihomoNodes();if(event.target.id==='blocking-search')renderBlockingEntries();if(event.target.id==='mh-binary'){const unset=!event.target.value.trim();element('mh-binary-repository').hidden=!unset;element('mh-binary-help').hidden=!unset;}});
-document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='mh-clear-download-proxy')element('mh-download-proxy').disabled=event.target.checked;if(event.target.id==='package-update-file')packageFileChanged();if(event.target.id==='project-update-proxy')projectProxyChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);});
+document.addEventListener('change',event=>{if(event.target.id==='blocking-match-type')updateBlockingMatchHelp();if(event.target.id==='mh-blocking-enabled')markBlockingDraft();if(event.target.id==='mh-quanx-active')updateQuanxControls();if(event.target.id==='mh-clear-download-proxy')element('mh-download-proxy').disabled=event.target.checked;if(event.target.id==='package-update-file')packageFileChanged();if(event.target.id==='project-update-proxy')projectProxyChanged();if(['traffic-period','traffic-month'].includes(event.target.id))loadTrafficStats(true);if(event.target.id==='sr7410-mode-enabled')toggleSr7410Mode();if(event.target.id==='backup-restore-file'&&event.target.files?.[0])handleConfigRestoreFile(event.target.files[0]);});
 document.addEventListener('keydown',event=>{if(event.key==='Escape'){closePwModal();closeSecuritySettings();toggleSidebar(false);}if(event.key==='Enter'&&event.target.id==='pw-new2')submitChangePw();});
 element('access-form').addEventListener('submit',requestAccessSave);
 element('proxy-auth-form').addEventListener('submit',saveProxyAuth);
 element('blocking-entry-form').addEventListener('submit',submitBlockingEntry);
 element('rule-inspect-form').addEventListener('submit',event=>{event.preventDefault();inspectDomainRules();});
+let dashboardPollTick=0;
 function stopDashboardPolling(){if(refreshTimer!==null){clearInterval(refreshTimer);refreshTimer=null;}}
-function startDashboardPolling(){if(!dashboardReady||!dashboardActive||document.hidden||refreshTimer!==null)return;refreshTimer=setInterval(()=>{refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}
+function startDashboardPolling(){if(!dashboardReady||!dashboardActive||document.hidden||refreshTimer!==null)return;refreshTimer=setInterval(()=>{dashboardPollTick++;const onOverview=typeof mhCurrentTab==='string'?mhCurrentTab==='overview':true;if(onOverview||dashboardPollTick%6===0)refresh();loadMihomoRuntime();if(!document.querySelector('[data-mh-pane=traffic]').hidden)loadTrafficStats();},5000);}
 function resumeDashboardPolling(){if(!dashboardReady||!dashboardActive||document.hidden)return;startDashboardPolling();refresh(true);loadMihomoRuntime(true);if(pendingOperations.size&&!operationWaiters.size)resumeManagementOperations();}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopDashboardPolling();else resumeDashboardPolling();});
 window.addEventListener('pageshow',()=>{dashboardActive=true;resumeDashboardPolling();});
 window.addEventListener('pagehide',()=>{dashboardActive=false;stopDashboardPolling();if(pendingCaptchaResult){pendingCaptchaResult.reject(new Error('页面已离开'));pendingCaptchaResult=null;}for(const id of ['access-password','proxy-auth-password','sec-current_password','sec-captcha_key','sec-private_key_pem','pw-old','pw-new','pw-new2'])element(id).value='';});
 (async()=>{
-  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion(),typeof loadComponents==='function'?loadComponents():Promise.resolve()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();dashboardReady=true;startDashboardPolling();}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
+  try{let theme='light';try{theme=localStorage.getItem('meridian_theme')||'light';}catch(_){}applyTheme(theme==='dark'?'dark':'light');const r=await apiFetch('/api/auth/status');const d=await r.json();if(!r.ok||!d.authenticated){clearPendingOperations();showLogin();return;}await sessionToken();element('app-view').hidden=false;restoreOperationRecords();showMihomoTab('overview');await Promise.all([refresh(),loadMihomoSettings(),loadProjectVersion()]);renderProxyAuth(mihomoSettings||{});if(pendingOperations.size)resumeManagementOperations();dashboardReady=true;startDashboardPolling();}catch(e){element('app-view').hidden=false;element('mihomo-error').textContent=e.message||'工作台加载失败，请刷新页面';}
 })();
 

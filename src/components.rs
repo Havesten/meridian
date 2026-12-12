@@ -197,6 +197,7 @@ async fn receive_component(
     let mut guard_schedule = DownloadGuardSchedule::new(started);
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut received = 0u64;
+    let mut write_buf = Vec::with_capacity(128 * 1024);
     while let Some(chunk) = response
         .chunk()
         .await
@@ -209,17 +210,29 @@ async fn receive_component(
         if guard_schedule.due(next, Instant::now()) {
             recheck()?;
         }
+        digest.update(&chunk);
+        write_buf.extend_from_slice(&chunk);
+        if write_buf.len() >= 128 * 1024 {
+            let mut target = file.try_clone().map_err(|_| "组件临时文件不可写")?;
+            let bytes = std::mem::replace(&mut write_buf, Vec::with_capacity(128 * 1024));
+            component_storage_io(move || {
+                target
+                    .write_all(&bytes)
+                    .map_err(|_| "组件写入失败，请检查存储空间".to_string())
+            })
+            .await?;
+        }
+        received = next;
+        progress.received(received);
+    }
+    if !write_buf.is_empty() {
         let mut target = file.try_clone().map_err(|_| "组件临时文件不可写")?;
-        let bytes = chunk.clone();
         component_storage_io(move || {
             target
-                .write_all(&bytes)
+                .write_all(&write_buf)
                 .map_err(|_| "组件写入失败，请检查存储空间".to_string())
         })
         .await?;
-        digest.update(&chunk);
-        received = next;
-        progress.received(received);
     }
     progress.phase("verifying");
     if received != item.size_bytes
@@ -462,6 +475,16 @@ impl DirectoryGuard {
             return Err("无法读取存储空间".into());
         }
         let stat = unsafe { stat.assume_init() };
+        if !probe && (stat.f_flag & libc::ST_RDONLY != 0) {
+            return Err("目录为只读文件系统".into());
+        }
+        if !probe {
+            if let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) {
+                if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+                    return Err("目录不可写".into());
+                }
+            }
+        }
         let guard = Self {
             path,
             file,
@@ -1124,8 +1147,12 @@ impl MihomoManager {
         if enabled == Some(true) || auto_start == Some(true) {
             for id in IDS {
                 if next.get(id).enabled || next.get(id).auto_start {
-                    let installed = next.get(id).installed.as_ref().ok_or("请先下载所需组件")?;
-                    verify_installed(installed)?;
+                    let installed = next
+                        .get(id)
+                        .installed
+                        .clone()
+                        .ok_or("请先下载所需组件")?;
+                    component_storage_io(move || verify_installed(&installed).map(|_| ())).await?;
                 }
             }
         }
@@ -1259,6 +1286,9 @@ impl MihomoManager {
         self.save_components(&next).await?;
         let mut settings = self.settings();
         settings.enabled = next.base.enabled;
+        if !settings.enabled {
+            settings.redirect_enabled = false;
+        }
         if let Some(base) = &next.base.installed {
             settings.binary_path = base.binary_path.clone();
             if settings.data_dir.trim().is_empty() {
@@ -1400,10 +1430,11 @@ impl MihomoManager {
     pub(crate) fn component_directories(&self) -> Value {
         let mut paths = vec![self.home.parent().unwrap_or(&self.home).to_path_buf()];
         if let Ok(all) = mounts() {
+            let sr7410 = crate::platform::sr7410_enabled();
             paths.extend(all.into_iter().map(|m| m.identity.point).filter(|p| {
                 p.starts_with("/mnt")
                     || p.starts_with("/media")
-                    || p.starts_with("/Plugin")
+                    || (sr7410 && p.starts_with("/Plugin"))
                     || p.starts_with("/opt")
             }));
         }
@@ -1422,7 +1453,7 @@ impl MihomoManager {
         paths.dedup();
         let directories: Vec<_> = paths
             .iter()
-            .filter_map(|p| DirectoryGuard::open(&p.to_string_lossy(), true).ok())
+            .filter_map(|p| DirectoryGuard::open(&p.to_string_lossy(), false).ok())
             .map(|g| g.view(&g.path.to_string_lossy()))
             .collect();
         json!({"ok":true,"directories":directories})
@@ -1577,6 +1608,15 @@ impl MihomoManager {
         if let Some(port) = *port {
             return Ok(port);
         }
+        // Prefer a dedicated loopback port outside Linux's ephemeral range
+        // (32768-60999) so helper restarts do not collide with outbound sockets.
+        for candidate in 23500..=23599u16 {
+            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                drop(listener);
+                *port = Some(candidate);
+                return Ok(candidate);
+            }
+        }
         let listener =
             std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "无法分配组件通信端口")?;
         let chosen = listener
@@ -1642,14 +1682,15 @@ impl MihomoManager {
         if id == "tun" {
             self.clear_tun_bypass().await?;
         }
-        let installed = c.installed.as_ref().ok_or("请先下载所需组件")?;
-        let guard = verify_installed(installed)?;
+        let installed = c.installed.clone().ok_or("请先下载所需组件")?;
+        let installed_check = installed.clone();
+        let guard = component_storage_io(move || verify_installed(&installed_check)).await?;
         let root = component_root(&guard)?;
         let group = owned_dir(&root, id)?;
         let data = owned_dir(&group, "data")?;
         fs::set_permissions(&data, fs::Permissions::from_mode(0o700))
             .map_err(|_| "无法保护组件数据目录")?;
-        let real_data = component_data_dir(installed);
+        let real_data = component_data_dir(&installed);
         let socket = self.home.join(format!("{id}-controller.sock"));
         if socket.as_os_str().len() > 100 {
             return Err("组件控制目录路径过长".into());
@@ -1693,7 +1734,7 @@ impl MihomoManager {
             value["dns"] = json!({"enable":true,"enhanced-mode":"redir-host","nameserver":[format!("udp://127.0.0.1:{}",settings.dns_port)]});
             value["tun"] = json!({"enable":true,"device":cfg.tun_settings.interface_name,"stack":cfg.tun_settings.stack,
                 "auto-route":cfg.tun_settings.auto_route,"strict-route":cfg.tun_settings.strict_route,
-                "inet4-address":["198.18.0.1/30"],"auto-detect-interface":true,"auto-redirect":false,
+                "inet4-address":["198.19.0.1/30"],"auto-detect-interface":true,"auto-redirect":false,
                 "dns-hijack":["any:53"],"iproute2-table-index":TUN_TABLE,"iproute2-rule-index":TUN_RULE});
         }
         let path = real_data.join("config.json");
@@ -1729,7 +1770,7 @@ impl MihomoManager {
         }
         guard.recheck()?;
         if id == "tun" {
-            self.prepare_tun_network(&cfg.tun_settings, installed, &path)
+            self.prepare_tun_network(&cfg.tun_settings, &installed, &path)
                 .await?;
         }
         let child = match command.spawn() {
@@ -1788,7 +1829,8 @@ impl MihomoManager {
                 if !response.status().is_success() {
                     return None;
                 }
-                let v: Value = response.json().await.ok()?;
+                let body = response.bytes().await.ok()?;
+                let v: Value = serde_json::from_slice(&body).ok()?;
                 if v["component_id"] != id
                     || v["component_ready"] != true
                     || (id == "quic" && v["bridge_ready"] != true)
@@ -1997,8 +2039,8 @@ impl MihomoManager {
         }
         let cfg = self.components.settings.read().unwrap().clone();
         if cfg.managed {
-            let base = cfg.base.installed.as_ref().ok_or("请先下载基础代理组")?;
-            verify_installed(base)?;
+            let base = cfg.base.installed.clone().ok_or("请先下载基础代理组")?;
+            component_storage_io(move || verify_installed(&base).map(|_| ())).await?;
             if !cfg.base.enabled {
                 return Err("基础代理组尚未启用".into());
             }

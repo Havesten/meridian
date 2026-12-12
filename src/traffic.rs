@@ -10,7 +10,7 @@ use time::{Date, Month, OffsetDateTime};
 const DAY: u64 = 86_400;
 const OFFSET: u64 = 28_800;
 const MAX_SAMPLE_GAP: u64 = 90;
-const FLUSH_SECONDS: u64 = 300;
+const FLUSH_SECONDS: u64 = 900;
 const FORMAT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,8 +262,9 @@ impl TrafficStore {
         });
         let old_proxy = self.stored.proxy_baseline.take();
         let old_wan = self.stored.wan_baseline.take();
-        self.record_scope(old_proxy.as_ref(), proxy.as_ref(), sample.at_unix, true);
-        self.record_scope(old_wan.as_ref(), wan.as_ref(), sample.at_unix, false);
+        let proxy_changed = self.record_scope(old_proxy.as_ref(), proxy.as_ref(), sample.at_unix, true);
+        let wan_changed = self.record_scope(old_wan.as_ref(), wan.as_ref(), sample.at_unix, false);
+        let first_sample = self.stored.observed_since_unix.is_none();
         self.stored.proxy_baseline = proxy;
         self.stored.wan_baseline = wan;
         self.stored
@@ -271,7 +272,9 @@ impl TrafficStore {
             .get_or_insert(sample.at_unix);
         self.stored.last_sample_unix = Some(sample.at_unix);
         self.last_flush_unix.get_or_insert(sample.at_unix);
-        self.dirty = true;
+        if first_sample || proxy_changed || wan_changed {
+            self.dirty = true;
+        }
         Ok(())
     }
 
@@ -281,35 +284,36 @@ impl TrafficStore {
         current: Option<&Baseline>,
         now: u64,
         proxy: bool,
-    ) {
+    ) -> bool {
         let current_day = day_index(now);
         let Some((previous, current)) = previous.zip(current) else {
             account(self.stored.days.entry(current_day).or_default(), proxy).partial = true;
-            return;
+            return true;
         };
         let elapsed = now.saturating_sub(previous.at_unix);
         if previous.identity != current.identity {
             account(self.stored.days.entry(current_day).or_default(), proxy).partial = true;
-            return;
+            return true;
         }
         let Some(delta) = current.counters.delta(previous.counters) else {
             account(self.stored.days.entry(current_day).or_default(), proxy).partial = true;
-            return;
+            return true;
         };
         if elapsed == 0 {
-            return;
+            return false;
         }
+        let has_bytes = delta.upload_bytes > 0 || delta.download_bytes > 0;
         if elapsed > MAX_SAMPLE_GAP {
             let item = account(self.stored.days.entry(current_day).or_default(), proxy);
             item.bytes.add(delta);
             item.partial = true;
-            return;
+            return true;
         }
         if day_index(previous.at_unix) == current_day {
             let item = account(self.stored.days.entry(current_day).or_default(), proxy);
             item.bytes.add(delta);
             item.coverage_seconds = item.coverage_seconds.saturating_add(elapsed);
-            return;
+            return has_bytes;
         }
         // At most one day boundary for a normal 15/30s sample. Attribution is an
         // estimate from interval length, explicitly exposed in summary.
@@ -339,6 +343,7 @@ impl TrafficStore {
         item.bytes.add(after_bytes);
         item.coverage_seconds = item.coverage_seconds.saturating_add(after);
         item.estimated_boundary = true;
+        true
     }
 
     pub fn flush_if_due(&mut self, now_unix: u64) -> Result<bool, String> {
@@ -370,9 +375,12 @@ impl TrafficStore {
         {
             return Err("流量历史目标不安全，停止写入".into());
         }
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temporary = self
             .path
-            .with_extension(format!("json.{}.new", std::process::id()));
+            .with_extension(format!("json.{}.{}.new", std::process::id(), seq));
+        let _ = fs::remove_file(&temporary);
         let bytes = serde_json::to_vec(&self.stored).map_err(|_| "流量历史序列化失败")?;
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -572,7 +580,7 @@ mod tests {
             store.record(sample(now, 100, 200)).unwrap();
             store.record(sample(now + 30, 130, 260)).unwrap();
             assert!(!store.flush_if_due(now + 30).unwrap());
-            assert!(store.flush_if_due(now + 300).unwrap());
+            assert!(store.flush_if_due(now + FLUSH_SECONDS).unwrap());
         }
         let mut store = TrafficStore::load(&path).unwrap();
         store.record(sample(now + 30, 130, 260)).unwrap();

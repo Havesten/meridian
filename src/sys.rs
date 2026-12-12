@@ -266,6 +266,16 @@ fn run_iptables(args: &[&str]) -> bool {
     require_iptables(args, Instant::now() + IPTABLES_COMMAND_TIMEOUT).is_ok()
 }
 
+fn run_ip6tables(args: &[&str]) -> bool {
+    firewall_command(
+        std::ffi::OsStr::new("ip6tables"),
+        args,
+        IPTABLES_COMMAND_TIMEOUT,
+        MAX_IPTABLES_OUTPUT,
+    )
+    .is_ok_and(|out| out.status.success())
+}
+
 pub fn clear_web_firewall() {
     while run_iptables(&["-D", "INPUT", "-j", "SMARTHOME"]) {}
     let _ = run_iptables(&["-F", "SMARTHOME"]);
@@ -275,16 +285,22 @@ pub fn clear_web_firewall() {
 pub fn configure_web_firewall(
     http: u16,
     https: u16,
+    lan_if: &str,
     wan: &str,
     public: bool,
 ) -> Result<(), String> {
+    let lan_iface = if !lan_if.is_empty() && validate_lan_interface_name(lan_if).is_ok() {
+        lan_if
+    } else {
+        "br0"
+    };
     let _ = run_iptables(&["-N", "SMARTHOME"]);
     if !run_iptables(&["-F", "SMARTHOME"]) {
         return Err("无法配置 Web 访问防火墙".into());
     }
     for port in [http, https] {
         let p = port.to_string();
-        for interface in ["lo", "br0"] {
+        for interface in ["lo", lan_iface] {
             if !run_iptables(&[
                 "-A",
                 "SMARTHOME",
@@ -337,6 +353,182 @@ pub fn configure_web_firewall(
 
 const MIHOMO_CHAIN: &str = "ZXMIHOMO";
 const MIHOMO_QUIC_CHAIN: &str = "ZXMIHOMO_QUIC";
+const MIHOMO_IPV6_DNS_CHAIN: &str = "ZXMIHOMO6";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BypassClient {
+    Ipv4(std::net::Ipv4Addr),
+    Mac(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct LanClient {
+    pub ip: String,
+    pub mac: String,
+    pub interface: String,
+    pub reachable: bool,
+}
+
+/// Validate a single LAN bypass target: either an IPv4 address or a 6-octet MAC address.
+pub fn validate_bypass_client(raw: &str) -> Result<BypassClient, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("绕过客户端格式无效（请填写 IPv4 地址或 MAC 地址）".into());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+        if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(format!("绕过 IP 地址无效：{}", trimmed));
+        }
+        return Ok(BypassClient::Ipv4(ip));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let normalized = trimmed.to_ascii_lowercase();
+        if normalized == "00:00:00:00:00:00" || normalized == "ff:ff:ff:ff:ff:ff" {
+            return Err(format!("绕过 MAC 地址无效：{}", trimmed));
+        }
+        return Ok(BypassClient::Mac(normalized));
+    }
+    Err(format!(
+        "绕过客户端格式无效（请填写 IPv4 或 xx:xx:xx:xx:xx:xx MAC 地址）：{}",
+        trimmed
+    ))
+}
+
+/// Read `/proc/net/arp` to discover LAN devices without spawning any subprocess.
+pub fn discover_lan_clients(lan_if: &str) -> Vec<LanClient> {
+    let Ok(raw) = std::fs::read_to_string("/proc/net/arp") else {
+        return Vec::new();
+    };
+    parse_proc_net_arp(&raw, lan_if)
+}
+
+fn parse_proc_net_arp(raw: &str, lan_if: &str) -> Vec<LanClient> {
+    let mut clients = Vec::new();
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let ip = cols[0];
+        let flags = cols[2];
+        let mac = cols[3].to_ascii_lowercase();
+        let iface = cols[5];
+        if !lan_if.is_empty() && iface != lan_if {
+            continue;
+        }
+        if ip.parse::<std::net::Ipv4Addr>().is_err() || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        let flag_num = u32::from_str_radix(flags.trim_start_matches("0x"), 16).unwrap_or(0);
+        clients.push(LanClient {
+            ip: ip.to_string(),
+            mac,
+            interface: iface.to_string(),
+            reachable: (flag_num & 0x2) != 0,
+        });
+    }
+    clients.sort_by(|a, b| a.ip.cmp(&b.ip));
+    clients.dedup_by(|a, b| a.ip == b.ip && a.mac == b.mac);
+    clients
+}
+
+/// Detect whether the configured LAN interface has a global unicast IPv6 address (first byte 0x20..=0x3f).
+pub fn lan_has_global_ipv6(lan_if: &str) -> bool {
+    if lan_if.is_empty() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string("/proc/net/if_inet6") else {
+        return false;
+    };
+    parse_lan_has_global_ipv6(&raw, lan_if)
+}
+
+fn parse_lan_has_global_ipv6(raw: &str, lan_if: &str) -> bool {
+    raw.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 || cols[5] != lan_if || cols[0].len() < 2 {
+            return false;
+        }
+        let first_byte = u8::from_str_radix(&cols[0][0..2], 16).unwrap_or(0);
+        // Global unicast IPv6 addresses have first byte in 0x20..=0x3f.
+        (0x20..=0x3f).contains(&first_byte)
+    })
+}
+
+pub fn disable_ipv6_dns_guard() {
+    let Ok(out) = firewall_command(
+        std::ffi::OsStr::new("ip6tables"),
+        &["-t", "filter", "-S", "FORWARD"],
+        IPTABLES_COMMAND_TIMEOUT,
+        MAX_IPTABLES_OUTPUT,
+    ) else {
+        return;
+    };
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(tokens) = capture_rule_tokens(line) {
+                if targets_capture_chain(&tokens, MIHOMO_IPV6_DNS_CHAIN) {
+                    let mut del = vec!["-t".to_string(), "filter".to_string(), "-D".to_string()];
+                    del.extend(tokens.into_iter().skip(1));
+                    let refs: Vec<&str> = del.iter().map(String::as_str).collect();
+                    let _ = run_ip6tables(&refs);
+                }
+            }
+        }
+    }
+    let _ = run_ip6tables(&["-t", "filter", "-F", MIHOMO_IPV6_DNS_CHAIN]);
+    let _ = run_ip6tables(&["-t", "filter", "-X", MIHOMO_IPV6_DNS_CHAIN]);
+}
+
+pub fn enable_ipv6_dns_guard(lan_if: &str) -> Result<(), String> {
+    validate_existing_lan_interface(lan_if)?;
+    disable_ipv6_dns_guard();
+    if !run_ip6tables(&["-t", "filter", "-N", MIHOMO_IPV6_DNS_CHAIN]) {
+        return Err("创建 IPv6 DNS 防泄漏规则链失败（设备可能不支持 ip6tables）".into());
+    }
+    let mut ok = true;
+    for proto in ["udp", "tcp"] {
+        for port in ["53", "853"] {
+            ok &= run_ip6tables(&[
+                "-t",
+                "filter",
+                "-A",
+                MIHOMO_IPV6_DNS_CHAIN,
+                "-p",
+                proto,
+                "--dport",
+                port,
+                "-j",
+                "REJECT",
+            ]);
+        }
+    }
+    ok &= run_ip6tables(&[
+        "-t",
+        "filter",
+        "-I",
+        "FORWARD",
+        "1",
+        "-i",
+        lan_if,
+        "!",
+        "-o",
+        lan_if,
+        "-j",
+        MIHOMO_IPV6_DNS_CHAIN,
+    ]);
+    if !ok {
+        disable_ipv6_dns_guard();
+        return Err("写入 IPv6 DNS 防泄漏规则失败".into());
+    }
+    Ok(())
+}
 const MAX_CAPTURE_RULES: usize = 4096;
 const REDIRECT_STATUS_CACHE_TTL: Duration = Duration::from_secs(15);
 const LAN_INTERFACES_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -710,7 +902,10 @@ fn clear_capture_rules(native: bool) -> Result<(), String> {
 
 /// Remove only this program's redirect chains, on every previously used interface.
 pub fn disable_all_mihomo_redirects() -> Result<(), String> {
-    capture_mutation_with(capture_mutation_lock(), || clear_capture_rules(false))
+    capture_mutation_with(capture_mutation_lock(), || {
+        disable_ipv6_dns_guard();
+        clear_capture_rules(false)
+    })
 }
 
 pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
@@ -738,7 +933,11 @@ pub fn disable_mihomo_redirect(_lan_if: &str) -> Result<(), String> {
 }
 
 pub async fn disable_all_mihomo_redirects_async() -> Result<(), String> {
-    capture_mutation_async_with(capture_mutation_lock(), || clear_capture_rules(false)).await
+    capture_mutation_async_with(capture_mutation_lock(), || {
+        disable_ipv6_dns_guard();
+        clear_capture_rules(false)
+    })
+    .await
 }
 
 pub async fn enable_mihomo_redirect_async(
@@ -746,8 +945,18 @@ pub async fn enable_mihomo_redirect_async(
     dns_port: u16,
     redir_port: u16,
 ) -> Result<(), String> {
+    enable_mihomo_redirect_with_options_async(lan_if, dns_port, redir_port, Vec::new(), false).await
+}
+
+pub async fn enable_mihomo_redirect_with_options_async(
+    lan_if: String,
+    dns_port: u16,
+    redir_port: u16,
+    bypass_clients: Vec<String>,
+    ipv6_dns_guard: bool,
+) -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), move || {
-        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port)
+        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port, &bypass_clients, ipv6_dns_guard)
     })
     .await
 }
@@ -759,16 +968,38 @@ pub async fn ensure_mihomo_redirect_async(
     dns_port: u16,
     redir_port: u16,
 ) -> Result<(), String> {
+    ensure_mihomo_redirect_with_options_async(lan_if, dns_port, redir_port, Vec::new(), false).await
+}
+
+pub async fn ensure_mihomo_redirect_with_options_async(
+    lan_if: String,
+    dns_port: u16,
+    redir_port: u16,
+    bypass_clients: Vec<String>,
+    ipv6_dns_guard: bool,
+) -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), move || {
         validate_existing_lan_interface(&lan_if)?;
         let deadline = Instant::now() + CAPTURE_OPERATION_TIMEOUT;
         let nat = capture_rule_snapshot_with("nat", deadline, &mut iptables_output)?;
         let filter = capture_rule_snapshot_with("filter", deadline, &mut iptables_output)?;
-        if mihomo_redirect_snapshot_complete(&nat, &filter, &lan_if, dns_port, redir_port) {
+        if mihomo_redirect_snapshot_complete_with_bypass(
+            &nat,
+            &filter,
+            &lan_if,
+            dns_port,
+            redir_port,
+            &bypass_clients,
+        ) {
             record_mihomo_redirect_cache(&lan_if, true);
+            if ipv6_dns_guard {
+                let _ = enable_ipv6_dns_guard(&lan_if);
+            } else {
+                disable_ipv6_dns_guard();
+            }
             return Ok(());
         }
-        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port)
+        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port, &bypass_clients, ipv6_dns_guard)
     })
     .await
 }
@@ -803,6 +1034,17 @@ fn mihomo_redirect_snapshot_complete(
     dns_port: u16,
     redir_port: u16,
 ) -> bool {
+    mihomo_redirect_snapshot_complete_with_bypass(nat, filter, lan_if, dns_port, redir_port, &[])
+}
+
+fn mihomo_redirect_snapshot_complete_with_bypass(
+    nat: &str,
+    filter: &str,
+    lan_if: &str,
+    dns_port: u16,
+    redir_port: u16,
+    bypass_clients: &[String],
+) -> bool {
     if validate_lan_interface_name(lan_if).is_err()
         || !snapshot_has_chain(nat, MIHOMO_CHAIN)
         || !snapshot_has_chain(filter, MIHOMO_QUIC_CHAIN)
@@ -818,6 +1060,27 @@ fn mihomo_redirect_snapshot_complete(
             .collect::<Vec<_>>()
     };
     let mut expected_nat = Vec::new();
+    let mut expected_filter = Vec::new();
+    for raw in bypass_clients {
+        let Ok(client) = validate_bypass_client(raw) else {
+            return false;
+        };
+        match client {
+            BypassClient::Ipv4(ip) => {
+                expected_nat.push(expected(format!("-A {MIHOMO_CHAIN} -s {ip}/32 -j RETURN")));
+                expected_filter.push(expected(format!("-A {MIHOMO_QUIC_CHAIN} -s {ip}/32 -j RETURN")));
+            }
+            BypassClient::Mac(mac) => {
+                let mac_upper = mac.to_ascii_uppercase();
+                expected_nat.push(expected(format!(
+                    "-A {MIHOMO_CHAIN} -m mac --mac-source {mac_upper} -j RETURN"
+                )));
+                expected_filter.push(expected(format!(
+                    "-A {MIHOMO_QUIC_CHAIN} -m mac --mac-source {mac_upper} -j RETURN"
+                )));
+            }
+        }
+    }
     for protocol in ["udp", "tcp"] {
         expected_nat.push(expected(format!(
             "-A {MIHOMO_CHAIN} -p {protocol} --dport 53 -j REDIRECT --to-ports {dns_port}"
@@ -826,6 +1089,7 @@ fn mihomo_redirect_snapshot_complete(
     for cidr in [
         "0.0.0.0/8",
         "10.0.0.0/8",
+        "100.64.0.0/10",
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
@@ -837,6 +1101,9 @@ fn mihomo_redirect_snapshot_complete(
     }
     expected_nat.push(expected(format!(
         "-A {MIHOMO_CHAIN} -p tcp -j REDIRECT --to-ports {redir_port}"
+    )));
+    expected_filter.push(expected(format!(
+        "-A {MIHOMO_QUIC_CHAIN} -p udp --dport 443 -j REJECT"
     )));
     let owned_nat: Vec<_> = nat_rules
         .iter()
@@ -861,10 +1128,7 @@ fn mihomo_redirect_snapshot_complete(
             == [expected(format!(
                 "-A PREROUTING -i {lan_if} -j {MIHOMO_CHAIN}"
             ))]
-        && owned_filter
-            == [expected(format!(
-                "-A {MIHOMO_QUIC_CHAIN} -p udp --dport 443 -j REJECT"
-            ))]
+        && owned_filter == expected_filter
         && filter_references
             == [expected(format!(
                 "-A FORWARD -i {lan_if} ! -o {lan_if} -j {MIHOMO_QUIC_CHAIN}"
@@ -890,7 +1154,7 @@ pub async fn is_mihomo_redirect_enabled_cached_async(lan_if: String) -> Result<b
 
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || {
-        enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port)
+        enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port, &[], false)
     })
 }
 
@@ -898,9 +1162,15 @@ fn enable_mihomo_redirect_unlocked(
     lan_if: &str,
     dns_port: u16,
     redir_port: u16,
+    bypass_clients: &[String],
+    ipv6_dns_guard: bool,
 ) -> Result<(), String> {
     // Reject stale/missing interfaces before even reading or changing iptables.
     validate_existing_lan_interface(lan_if)?;
+    let parsed_bypass: Vec<BypassClient> = bypass_clients
+        .iter()
+        .map(|raw| validate_bypass_client(raw))
+        .collect::<Result<_, _>>()?;
     clear_capture_rules(true)?;
     clear_capture_rules(false)?;
     if !run_iptables(&["-t", "nat", "-N", MIHOMO_CHAIN]) {
@@ -911,6 +1181,51 @@ fn enable_mihomo_redirect_unlocked(
     let redir = redir_port.to_string();
     let mut ok = true;
     ok &= run_iptables(&["-t", "filter", "-N", MIHOMO_QUIC_CHAIN]);
+    for client in &parsed_bypass {
+        match client {
+            BypassClient::Ipv4(ip) => {
+                let src = format!("{ip}/32");
+                ok &= run_iptables(&["-t", "nat", "-A", MIHOMO_CHAIN, "-s", &src, "-j", "RETURN"]);
+                ok &= run_iptables(&[
+                    "-t",
+                    "filter",
+                    "-A",
+                    MIHOMO_QUIC_CHAIN,
+                    "-s",
+                    &src,
+                    "-j",
+                    "RETURN",
+                ]);
+            }
+            BypassClient::Mac(mac) => {
+                let mac_upper = mac.to_ascii_uppercase();
+                ok &= run_iptables(&[
+                    "-t",
+                    "nat",
+                    "-A",
+                    MIHOMO_CHAIN,
+                    "-m",
+                    "mac",
+                    "--mac-source",
+                    &mac_upper,
+                    "-j",
+                    "RETURN",
+                ]);
+                ok &= run_iptables(&[
+                    "-t",
+                    "filter",
+                    "-A",
+                    MIHOMO_QUIC_CHAIN,
+                    "-m",
+                    "mac",
+                    "--mac-source",
+                    &mac_upper,
+                    "-j",
+                    "RETURN",
+                ]);
+            }
+        }
+    }
     ok &= run_iptables(&[
         "-t",
         "filter",
@@ -942,6 +1257,7 @@ fn enable_mihomo_redirect_unlocked(
     for cidr in [
         "0.0.0.0/8",
         "10.0.0.0/8",
+        "100.64.0.0/10",
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
@@ -992,6 +1308,13 @@ fn enable_mihomo_redirect_unlocked(
             Ok(()) => "写入 Mihomo 防火墙规则失败，变更已清理".into(),
             Err(error) => format!("写入 Mihomo 防火墙规则失败；清理失败：{error}"),
         });
+    }
+    if ipv6_dns_guard {
+        if let Err(err) = enable_ipv6_dns_guard(lan_if) {
+            eprintln!("[sys] warn: {err}");
+        }
+    } else {
+        disable_ipv6_dns_guard();
     }
     record_mihomo_redirect_cache(lan_if, true);
     Ok(())
@@ -1211,5 +1534,38 @@ mod tests {
             capture_cleanup_plan(&oversized, "", true).nat.len(),
             MAX_CAPTURE_RULES
         );
+    }
+
+    #[test]
+    fn bypass_client_validation_and_arp_and_ipv6_parsers() {
+        assert_eq!(
+            validate_bypass_client("192.0.2.20").unwrap(),
+            BypassClient::Ipv4("192.0.2.20".parse().unwrap())
+        );
+        assert_eq!(
+            validate_bypass_client("AA:BB:CC:DD:EE:FF").unwrap(),
+            BypassClient::Mac("aa:bb:cc:dd:ee:ff".into())
+        );
+        assert!(validate_bypass_client("0.0.0.0").is_err());
+        assert!(validate_bypass_client("00:00:00:00:00:00").is_err());
+        assert!(validate_bypass_client("not-an-ip").is_err());
+
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                   192.0.2.20       0x1         0x2         aa:bb:cc:dd:ee:ff     *        br0\n\
+                   192.0.2.21       0x1         0x0         00:00:00:00:00:00     *        br0\n\
+                   192.0.2.22       0x1         0x2         11:22:33:44:55:66     *        wan0\n";
+        let clients = parse_proc_net_arp(arp, "br0");
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].ip, "192.0.2.20");
+        assert_eq!(clients[0].mac, "aa:bb:cc:dd:ee:ff");
+        assert!(clients[0].reachable);
+
+        let if_inet6 = "fe800000000000000000000000000001 05 40 20 80 br0\n\
+                        240e0000000000000000000000000001 05 40 00 80 br0\n";
+        assert!(parse_lan_has_global_ipv6(if_inet6, "br0"));
+        assert!(!parse_lan_has_global_ipv6(
+            "fe800000000000000000000000000001 05 40 20 80 br0\n",
+            "br0"
+        ));
     }
 }

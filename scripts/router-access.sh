@@ -22,16 +22,18 @@ port() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -ge 1 ] && [ "$1" -le
 load_policy() {
     SSH_WAN=1; PROXY_WAN=0; POLICY_VALID=1
     if [ -e "$POLICY" ] || [ -L "$POLICY" ]; then
-        if ! regular "$POLICY" || ! awk '
+        if ! regular "$POLICY" || ! policy_vals=$(awk '
             NR==1 && $0!="version=1" {exit 1}
             NR==2 && $0!~/^ssh_wan_enabled=[01]$/ {exit 1}
+            NR==2 {ssh=substr($0,17)}
             NR==3 && $0!~/^proxy_wan_enabled=[01]$/ {exit 1}
+            NR==3 {proxy=substr($0,19)}
             NR>3 {exit 1}
-            END {if(NR!=3) exit 1}' "$POLICY"; then
+            END {if(NR!=3) exit 1; print ssh " " proxy}' "$POLICY"); then
             SSH_WAN=0; PROXY_WAN=0; POLICY_VALID=0
         else
-            SSH_WAN=$(awk -F= 'NR==2 {print $2}' "$POLICY")
-            PROXY_WAN=$(awk -F= 'NR==3 {print $2}' "$POLICY")
+            set -- $policy_vals
+            SSH_WAN=$1; PROXY_WAN=$2
         fi
     fi
     regular "$BASE/settings.conf" || return 1
@@ -156,6 +158,22 @@ guarded() {
         "$fw" -C "$child" -p udp -m multiport --dports "$PORTS" -j DROP 2>/dev/null
 }
 bool() { if [ "$1" = 1 ]; then printf true; else printf false; fi; }
+policy_converged() {
+    load_policy || return 1
+    guarded iptables && guarded ip6tables || return 1
+    child4=$(current_child iptables); child6=$(current_child ip6tables)
+    actual_ssh=0; actual_proxy=0
+    if iptables -C "$child4" -i "$WAN" -p tcp -d "$SSH_IP" --dport "$SSH_PORT" -j ACCEPT 2>/dev/null &&
+        iptables -t nat -C PREROUTING -j "$NAT" 2>/dev/null &&
+        iptables -t nat -C "$NAT" -i "$WAN" -p tcp --dport "$SSH_PORT" -j DNAT --to-destination "$SSH_IP:$SSH_PORT" 2>/dev/null; then
+        actual_ssh=1
+    fi
+    if iptables -C "$child4" -i "$WAN" -p tcp --dport "$MIXED" -j ACCEPT 2>/dev/null &&
+        ip6tables -C "$child6" -i "$WAN" -p tcp --dport "$MIXED" -j ACCEPT 2>/dev/null; then
+        actual_proxy=1
+    fi
+    [ "$actual_ssh" = "$SSH_EFFECTIVE" ] && [ "$actual_proxy" = "$PROXY_EFFECTIVE" ]
+}
 status_json() {
     load_policy || return 1
     v4=0; v6=0; actual_ssh=0; actual_proxy=0
@@ -222,9 +240,13 @@ start)
     "$0" _watch v2 >/dev/null 2>&1 </dev/null &
     echo $! > "$PIDFILE"
     ;;
+_watch_tick)
+    acquire_lock || fail
+    policy_converged || apply_rules || fail
+    ;;
 _watch)
     [ "$#" = 2 ] && [ "$2" = v2 ] || fail
-    while :; do "$0" apply >/dev/null 2>&1 || true; sleep 15; done
+    while :; do "$0" _watch_tick >/dev/null 2>&1 || true; sleep 60; done
     ;;
 *) fail;;
 esac

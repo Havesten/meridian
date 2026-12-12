@@ -1417,7 +1417,7 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
         response.status().is_success(),
         "helper DNS followed its rejecting traffic rule"
     );
-    let response: Value = response.json().await.unwrap();
+    let response: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(response["Status"], 0);
     assert_eq!(
         response["Answer"][0]["data"].as_str().unwrap().trim(),

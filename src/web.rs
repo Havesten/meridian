@@ -10,8 +10,27 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-const UI_HTML: &str = include_str!("ui.html");
-const LOGIN_HTML: &str = include_str!("login.html");
+// Pre-compressed static Web UI assets generated at compile time by `build.rs`.
+const UI_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ui.html.gz"));
+const LOGIN_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/login.html.gz"));
+const TERMINAL_HTML_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal.html.gz"));
+const BRAND_ICON_SVG_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/brand-icon.svg.gz"));
+const DASHBOARD_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.css.gz"));
+const TERMINAL_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal.css.gz"));
+const LOGIN_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/login.css.gz"));
+const DASHBOARD_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.js.gz"));
+const MIHOMO_UI_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mihomo-ui.js.gz"));
+const SECURITY_UI_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/security-ui.js.gz"));
+const COMPONENTS_UI_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/components-ui.js.gz"));
+const TERMINAL_UI_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal-ui.js.gz"));
+const LOGIN_UI_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/login-ui.js.gz"));
+const XTERM_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xterm.js.gz"));
+const XTERM_CSS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/xterm.css.gz"));
+
+fn embedded_utf8(gz: &'static [u8]) -> String {
+    let bytes = crate::gzip::decompress(gz).expect("embedded asset gzip is verified at build time");
+    String::from_utf8(bytes).expect("embedded asset is valid utf-8")
+}
 #[cfg(test)]
 #[path = "access_http_tests.rs"]
 mod access_http_tests;
@@ -666,6 +685,8 @@ struct StatusResponse {
     sys_mem_used_kb: u64,
     sys_mem_percent: f64,
     is_default_password: bool,
+    ipv6_lan_detected: bool,
+    sr7410_enabled: bool,
     mihomo: MihomoStatus,
 }
 
@@ -710,6 +731,20 @@ struct MihomoControlReq {
 #[derive(Deserialize)]
 struct MihomoAdRulesReq {
     url: String,
+    #[serde(default)]
+    use_proxy: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CloseConnectionReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformUpdateReq {
+    sr7410_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -891,9 +926,14 @@ const REQUEST_HANDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECTION_MAX_LIFETIME: Duration = Duration::from_secs(300);
 
 struct CachedAsset {
-    plain: Vec<u8>,
-    gzip: Vec<u8>,
+    gzip: std::borrow::Cow<'static, [u8]>,
     etag: String,
+}
+
+impl CachedAsset {
+    fn inflate_plain(&self) -> Vec<u8> {
+        crate::gzip::decompress(&self.gzip).unwrap_or_default()
+    }
 }
 
 struct CachedAssetEntry {
@@ -901,9 +941,35 @@ struct CachedAssetEntry {
     assets: std::collections::HashMap<&'static str, Arc<CachedAsset>>,
 }
 
-fn cached_static_asset(
+/// Zero-heap static asset helper for unscoped files (e.g. 487 KiB xterm.js, CSS, SVG).
+/// Borrows the compile-time pre-compressed bytes directly from `.rodata`.
+fn static_precompressed_asset(key: &'static str, gz: &'static [u8]) -> Arc<CachedAsset> {
+    static STATIC_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, Arc<CachedAsset>>>,
+    > = std::sync::OnceLock::new();
+    let mut guard = STATIC_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(asset) = guard.get(key) {
+        return Arc::clone(asset);
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, gz);
+    let etag = format!("\"{}\"", web_security::hex(&digest.as_ref()[..8]));
+    let asset = Arc::new(CachedAsset {
+        gzip: std::borrow::Cow::Borrowed(gz),
+        etag,
+    });
+    guard.insert(key, Arc::clone(&asset));
+    asset
+}
+
+/// Lazily caches scoped JS/HTML assets compressed once per `entry_path` without
+/// keeping a duplicate uncompressed `plain` copy permanently on the heap.
+fn cached_scoped_asset(
     key: &'static str,
     entry_path: &str,
+    security: &Security,
     build: impl FnOnce() -> Vec<u8>,
 ) -> Arc<CachedAsset> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<CachedAssetEntry>> =
@@ -923,20 +989,22 @@ fn cached_static_asset(
         }
     }
     let plain = build();
-    let digest = ring::digest::digest(&ring::digest::SHA256, &plain);
+    let gzip = crate::gzip::compress(&plain);
+    let digest = ring::digest::digest(&ring::digest::SHA256, &gzip);
     let etag = format!("\"{}\"", web_security::hex(&digest.as_ref()[..8]));
-    let gzip = if plain.len() >= 256 {
-        crate::gzip::compress(&plain)
-    } else {
-        Vec::new()
-    };
-    let asset = Arc::new(CachedAsset { plain, gzip, etag });
-    let mut guard = cache.lock().unwrap();
-    if guard.entry_path != entry_path {
-        guard.entry_path = entry_path.to_owned();
-        guard.assets.clear();
+    let asset = Arc::new(CachedAsset {
+        gzip: std::borrow::Cow::Owned(gzip),
+        etag,
+    });
+    // Guard against a concurrent entry_path rotation overwriting newer cache entries.
+    if security.settings.read().unwrap().entry_path == entry_path {
+        let mut guard = cache.lock().unwrap();
+        if guard.entry_path != entry_path {
+            guard.entry_path = entry_path.to_owned();
+            guard.assets.clear();
+        }
+        guard.assets.insert(key, Arc::clone(&asset));
     }
-    guard.assets.insert(key, Arc::clone(&asset));
     asset
 }
 
@@ -1121,11 +1189,29 @@ async fn mihomo_operation(
             "/api/mihomo/ad-rules/validate" | "/api/mihomo/ad-rules/import" => {
                 let request: MihomoAdRulesReq = serde_json::from_slice(&body).map_err(|_| "策略导入参数无效")?;
                 let report = if path.ends_with("/validate") {
-                    mihomo.validate_ad_rules(&request.url).await?
+                    mihomo.validate_ad_rules_with_proxy(&request.url, request.use_proxy).await?
                 } else {
-                    mihomo.import_ad_rules(&request.url).await?
+                    mihomo.import_ad_rules_with_options(&request.url, request.use_proxy, false).await?
                 };
-                Ok(serde_json::json!({"ok":true,"rule_count":report.rule_count,"preview":report.preview,"ad_rules":mihomo.ad_rules_status()}))
+                Ok(serde_json::json!({"ok":true,"rule_count":report.rule_count,"preview":report.preview,"ad_rules":mihomo.ad_rules_status(),"settings":mihomo.settings_view()}))
+            }
+            "/api/mihomo/connections/close" => {
+                let request: CloseConnectionReq = if body.is_empty() {
+                    CloseConnectionReq::default()
+                } else {
+                    serde_json::from_slice(&body).map_err(|_| "关闭连接参数无效")?
+                };
+                if request.id.trim().is_empty() {
+                    mihomo.close_all_connections().await?;
+                } else {
+                    mihomo.close_connection(&request.id).await?;
+                }
+                Ok(serde_json::json!({"ok":true}))
+            }
+            "/api/mihomo/group/test" => {
+                let request: MihomoControlReq = serde_json::from_slice(&body).map_err(|_| "测速参数无效")?;
+                let delays = mihomo.test_group_delays(&request.group).await?;
+                Ok(serde_json::json!({"ok":true,"group":request.group,"delays":delays}))
             }
             "/api/mihomo/ad-block-records/clear" => {
                 mihomo.clear_ad_block_records().await?;
@@ -1143,9 +1229,19 @@ async fn mihomo_operation(
         Err(error) => (400, serde_json::json!({"ok":false,"error":error})),
     }
 }
-async fn terminal_page<S: AsyncWrite + Unpin>(
+async fn not_found<S: AsyncWrite + Unpin>(stream: &mut HttpConn<'_, S>) -> io::Result<()> {
+    write_response(
+        stream,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"Not Found",
+    )
+    .await
+}
+
+async fn terminal_page_cached<S: AsyncWrite + Unpin>(
     conn: &mut HttpConn<'_, S>,
-    body: &str,
+    asset: &CachedAsset,
     allow_same_origin_frame: bool,
     allow_same_origin_child_frames: bool,
 ) -> io::Result<()> {
@@ -1165,15 +1261,12 @@ async fn terminal_page<S: AsyncWrite + Unpin>(
         "DENY"
     };
     let csp = format!("default-src 'none'; script-src 'self' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; style-src 'self' 'unsafe-inline' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; connect-src 'self' https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; img-src 'self' data: blob: https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; frame-src {frame_source}https://*.geetest.com https://*.geevisit.com https://*.gsensebot.com; font-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors {frame_ancestors}");
-    let compressed = if conn.accept_gzip && body.len() >= 1024 {
-        let gz = crate::gzip::compress(body.as_bytes());
-        (gz.len() < body.len()).then_some(gz)
+    let plain_owned;
+    let (encoding_line, payload): (&str, &[u8]) = if conn.accept_gzip {
+        ("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n", asset.gzip.as_ref())
     } else {
-        None
-    };
-    let (encoding_line, payload) = match compressed.as_deref() {
-        Some(gz) => ("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n", gz),
-        None => ("", body.as_bytes()),
+        plain_owned = asset.inflate_plain();
+        ("", &plain_owned)
     };
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: {}\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: {}\r\n\r\n",
@@ -1186,15 +1279,6 @@ async fn terminal_page<S: AsyncWrite + Unpin>(
     conn.stream.write_all(header.as_bytes()).await?;
     conn.stream.write_all(payload).await?;
     conn.stream.flush().await
-}
-async fn not_found<S: AsyncWrite + Unpin>(stream: &mut HttpConn<'_, S>) -> io::Result<()> {
-    write_response(
-        stream,
-        "404 Not Found",
-        "text/plain; charset=utf-8",
-        b"Not Found",
-    )
-    .await
 }
 
 async fn write_static_asset<S: AsyncWrite + Unpin>(
@@ -1212,11 +1296,12 @@ async fn write_static_asset<S: AsyncWrite + Unpin>(
         conn.stream.write_all(hdr.as_bytes()).await?;
         return conn.stream.flush().await;
     }
-    let use_gzip = conn.accept_gzip && !asset.gzip.is_empty() && asset.gzip.len() < asset.plain.len();
-    let (encoding_line, body) = if use_gzip {
-        ("Content-Encoding: gzip\r\n", asset.gzip.as_slice())
+    let plain_owned;
+    let (encoding_line, body): (&str, &[u8]) = if conn.accept_gzip {
+        ("Content-Encoding: gzip\r\n", asset.gzip.as_ref())
     } else {
-        ("", asset.plain.as_slice())
+        plain_owned = asset.inflate_plain();
+        ("", &plain_owned)
     };
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}ETag: {}\r\nVary: Accept-Encoding\r\n{}Cache-Control: private, no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n\r\n",
@@ -1239,12 +1324,15 @@ pub async fn run_web_server(
     let security = Security::load(state.state_path.as_deref()).map_err(io::Error::other)?;
     let listener = TcpListener::bind(listen_addr).await?;
     let mut changes = security.revision.subscribe();
-    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    // Separate LAN and WAN concurrency pools so WAN connection floods cannot starve LAN management.
+    let lan_slots = Arc::new(tokio::sync::Semaphore::new(48));
+    let wan_slots = Arc::new(tokio::sync::Semaphore::new(24));
     let mut tls_listener = None;
     let mut acceptor = None;
     configure_https(
         &security,
         &state,
+        &mihomo,
         listen_addr,
         &mut tls_listener,
         &mut acceptor,
@@ -1255,20 +1343,36 @@ pub async fn run_web_server(
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, peer) = result?;
+                let (stream, peer) = match result {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("[web] HTTP accept error (continuing): {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 if !is_lan_ipv4(peer.ip()) { continue; }
-                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                let Ok(permit) = lan_slots.clone().try_acquire_owned() else { continue; };
                 let (st,mh,sec) = (state.clone(),mihomo.clone(),security.clone());
                 tokio::spawn(async move {
                     let _permit=permit;
-                    let _=tokio::time::timeout(CONNECTION_MAX_LIFETIME, handle_http(stream,st,mh,sec,peer,false,listen_addr.port())).await;
+                    let _=handle_http(stream,st,mh,sec,peer,false,listen_addr.port()).await;
                 });
             }
             result = async { match tls_listener.as_ref() { Some(l) => l.accept().await, None => std::future::pending().await } } => {
-                let (stream,peer) = result?;
-                let public = security.settings.read().unwrap().public_enabled && state.public_password_ready();
-                if !peer.is_ipv4() || (!is_lan_ipv4(peer.ip()) && !public) { continue; }
-                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                let (stream,peer) = match result {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("[web] HTTPS accept error (continuing): {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let is_lan = is_lan_ipv4(peer.ip());
+                let public = security.is_public_effective(&state);
+                if !peer.is_ipv4() || (!is_lan && !public) { continue; }
+                let pool = if is_lan { &lan_slots } else { &wan_slots };
+                let Ok(permit) = pool.clone().try_acquire_owned() else { continue; };
                 let (st,mh,sec) = (state.clone(),mihomo.clone(),security.clone());
                 let tls = acceptor.as_ref().unwrap().clone();
                 tokio::spawn(async move {
@@ -1276,12 +1380,12 @@ pub async fn run_web_server(
                     if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5),tls.accept(stream)).await {
                         let domain=sec.settings.read().unwrap().bound_domain.clone();
                         if !domain.is_empty() && !stream.get_ref().1.server_name().is_some_and(|s| s.eq_ignore_ascii_case(&domain)) { return; }
-                        let _=tokio::time::timeout(CONNECTION_MAX_LIFETIME,handle_http(stream,st,mh,sec,peer,true,listen_addr.port())).await;
+                        let _=handle_http(stream,st,mh,sec,peer,true,listen_addr.port()).await;
                     }
                 });
             }
             _ = changes.changed() => {
-                configure_https(&security, &state, listen_addr, &mut tls_listener, &mut acceptor).await;
+                configure_https(&security, &state, &mihomo, listen_addr, &mut tls_listener, &mut acceptor).await;
             }
         }
     }
@@ -1290,6 +1394,7 @@ pub async fn run_web_server(
 async fn configure_https(
     security: &Security,
     state: &AppState,
+    mihomo: &MihomoManager,
     http: SocketAddr,
     listener: &mut Option<TcpListener>,
     acceptor: &mut Option<tokio_rustls::TlsAcceptor>,
@@ -1297,8 +1402,7 @@ async fn configure_https(
     *listener = None;
     *acceptor = None;
     let settings = security.settings.read().unwrap().clone();
-    let public =
-        settings.public_enabled && settings.captcha_enabled && state.public_password_ready();
+    let public = security.is_public_effective(state);
     let configured = async {
         let config = web_security::tls_config(&settings)?;
         let socket = TcpListener::bind(SocketAddr::new(http.ip(), settings.https_port))
@@ -1309,13 +1413,19 @@ async fn configure_https(
     .await;
     let mut error = None;
     if !http.ip().is_loopback() {
-        if let Err(e) = crate::sys::configure_web_firewall(
-            http.port(),
-            settings.https_port,
-            &settings.wan_interface,
-            public && configured.is_ok(),
-        ) {
-            error = Some(e);
+        let http_port = http.port();
+        let https_port = settings.https_port;
+        let lan_if = mihomo.settings().lan_interface;
+        let wan_if = settings.wan_interface.clone();
+        let allow_public = public && configured.is_ok();
+        let fw_result = tokio::task::spawn_blocking(move || {
+            crate::sys::configure_web_firewall(http_port, https_port, &lan_if, &wan_if, allow_public)
+        })
+        .await;
+        match fw_result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error = Some(e),
+            Err(_) => error = Some("配置 Web 防火墙任务失败".into()),
         }
     }
     let status = if let Some(error) = error {
@@ -1399,15 +1509,21 @@ async fn handle_http(
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let connection_deadline = tokio::time::Instant::now() + CONNECTION_MAX_LIFETIME;
 
     for request_index in 0..MAX_KEEPALIVE_REQUESTS {
+        let remaining_conn = connection_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_conn.is_zero() {
+            return Ok(());
+        }
         let mut header_end = None;
         let mut content_len = 0usize;
-        let read_timeout = if request_index == 0 {
+        let base_timeout = if request_index == 0 {
             REQUEST_HANDLE_TIMEOUT
         } else {
             KEEPALIVE_IDLE_TIMEOUT
         };
+        let read_timeout = base_timeout.min(remaining_conn);
 
         let read_complete = tokio::time::timeout(read_timeout, async {
             loop {
@@ -1467,7 +1583,10 @@ async fn handle_http(
                     return Ok(false);
                 }
                 buf.extend_from_slice(&tmp[..n]);
-                if buf.len() > 540_672 {
+                let max_buf = header_end
+                    .map(|end| (end + content_len).max(16_388 + 524_288))
+                    .unwrap_or(16_388 + 524_288);
+                if buf.len() > max_buf {
                     let mut conn = HttpConn {
                         stream: &mut stream,
                         keep_alive: false,
@@ -1502,6 +1621,7 @@ async fn handle_http(
 
         let keep_alive = secure
             && request_index + 1 < MAX_KEEPALIVE_REQUESTS
+            && tokio::time::Instant::now() + Duration::from_secs(5) < connection_deadline
             && client_wants_keep_alive(&req_head);
         let mut conn = HttpConn {
             stream: &mut stream,
@@ -1604,18 +1724,23 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             if authed {
-                let page = cached_static_asset("/ui.html", &entry_path, || {
-                    scoped_asset(UI_HTML, &entry_path).into_bytes()
+                let page = cached_scoped_asset("/ui.html", &entry_path, security, || {
+                    scoped_asset(&embedded_utf8(UI_HTML_GZ), &entry_path).into_bytes()
                 });
-                let html = std::str::from_utf8(&page.plain).unwrap_or("");
-                return terminal_page(stream, html, false, true).await;
+                return terminal_page_cached(stream, &page, false, true).await;
             }
             let disguised = security.settings.read().unwrap().disguise_login;
-            let page = if disguised {
-                LOGIN_HTML.to_string()
+            let login_key = if disguised {
+                "/login.html#disguised"
             } else {
-                LOGIN_HTML
-                    .replace(
+                "/login.html#direct"
+            };
+            let page = cached_scoped_asset(login_key, &entry_path, security, || {
+                let raw = embedded_utf8(LOGIN_HTML_GZ);
+                let html = if disguised {
+                    raw
+                } else {
+                    raw.replace(
                         "<title>家庭控制中心</title>",
                         "<title>Meridian 管理平台</title>",
                     )
@@ -1626,18 +1751,18 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                     )
                     .replace("请输入管理密码。", "请输入管理员密码登录。")
                     .replace("</svg>加密连接</p>", "</svg>安全管理平台</p>")
-            };
-            return terminal_page(stream, &scoped_asset(&page, &entry_path), false, false).await;
+                };
+                scoped_asset(&html, &entry_path).into_bytes()
+            });
+            return terminal_page_cached(stream, &page, false, false).await;
         }
         ("GET", "/login.css") => {
-            let asset = cached_static_asset("/login.css", &entry_path, || {
-                include_bytes!("login.css").to_vec()
-            });
+            let asset = static_precompressed_asset("/login.css", LOGIN_CSS_GZ);
             return write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await;
         }
         ("GET", "/login-ui.js") => {
-            let asset = cached_static_asset("/login-ui.js", &entry_path, || {
-                scoped_asset(include_str!("login-ui.js"), &entry_path).into_bytes()
+            let asset = cached_scoped_asset("/login-ui.js", &entry_path, security, || {
+                scoped_asset(&embedded_utf8(LOGIN_UI_JS_GZ), &entry_path).into_bytes()
             });
             return write_static_asset(
                 stream,
@@ -1810,6 +1935,13 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
         .await;
     }
     if path.starts_with("/api/terminal/") {
+        if !crate::platform::sr7410_enabled() {
+            return terminal_json(
+                stream,
+                Err((403, "需先在运行设置中启用 ZTE SR7410 专属模式".into())),
+            )
+            .await;
+        }
         let owner = sid.as_deref().unwrap();
         if body.len() > 24 * 1024 {
             return terminal_json(stream, Err((413, "终端请求过大".into()))).await;
@@ -1891,6 +2023,8 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                 | "/api/mihomo/ad-rules/validate"
                 | "/api/mihomo/ad-rules/import"
                 | "/api/mihomo/ad-block-records/clear"
+                | "/api/mihomo/connections/close"
+                | "/api/mihomo/group/test"
                 | "/api/rules/providers/refresh"
         )
     {
@@ -1963,6 +2097,113 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                 crate::diagnostics::snapshot(mihomo.clone(), security.clone()).await,
             )
             .await
+        }
+        ("GET", "/api/diagnostics/logs") => {
+            let lines = reqwest::Url::parse(&format!("https://localhost{raw_path}"))
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "lines")
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                })
+                .unwrap_or(200);
+            terminal_json(stream, crate::diagnostics::read_redacted_logs(mihomo, lines).await).await
+        }
+        ("POST", "/api/diagnostics/probe") => {
+            terminal_json(stream, crate::diagnostics::run_connectivity_probe(mihomo).await).await
+        }
+        ("GET", "/api/platform") => {
+            terminal_json(
+                stream,
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "sr7410_enabled": crate::platform::sr7410_enabled()
+                })),
+            )
+            .await
+        }
+        ("POST", "/api/platform") => {
+            let result = match serde_json::from_slice::<PlatformUpdateReq>(body) {
+                Ok(req) => {
+                    let next = crate::platform::PlatformSettings {
+                        sr7410_enabled: req.sr7410_enabled,
+                    };
+                    crate::platform::save_settings(state.state_path.as_deref(), next)
+                        .map(|()| {
+                            crate::temperature::invalidate_cache();
+                            serde_json::json!({
+                                "ok": true,
+                                "sr7410_enabled": next.sr7410_enabled
+                            })
+                        })
+                        .map_err(|e| (500, e))
+                }
+                Err(_) => Err((400, "平台模式参数无效".into())),
+            };
+            terminal_json(stream, result).await
+        }
+        ("GET", "/api/lan/clients") => {
+            let lan_if = mihomo.settings().lan_interface;
+            let clients = tokio::task::spawn_blocking(move || {
+                crate::sys::discover_lan_clients(&lan_if)
+            })
+            .await
+            .unwrap_or_default();
+            terminal_json(
+                stream,
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "clients": clients
+                })),
+            )
+            .await
+        }
+        ("GET", "/api/backup/export") => {
+            let mut settings = mihomo.settings_view();
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("proxy_password_configured");
+                obj.remove("download_proxy_configured");
+            }
+            let backup = serde_json::json!({
+                "format": "meridian_backup_v1",
+                "version": crate::project::version(),
+                "exported_at": web_security::now(),
+                "platform": crate::platform::current_settings(),
+                "mihomo_settings": settings,
+            });
+            terminal_json(stream, Ok(serde_json::json!({"ok": true, "backup": backup}))).await
+        }
+        ("POST", "/api/backup/restore") => {
+            let result: Result<serde_json::Value, (u16, String)> = async {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(body).map_err(|_| (400, "备份文件 JSON 格式无效".into()))?;
+                if payload.get("format").and_then(|v| v.as_str()) != Some("meridian_backup_v1") {
+                    return Err((400, "不支持的备份文件格式，请使用 meridian_backup_v1 备份".into()));
+                }
+                let settings_patch = payload
+                    .get("mihomo_settings")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .ok_or((400, "备份文件缺少 mihomo_settings 字段".into()))?;
+                mihomo
+                    .patch_settings(settings_patch)
+                    .await
+                    .map_err(|e| (400, e))?;
+                if let Some(plat_val) = payload.get("platform") {
+                    if let Ok(plat) = serde_json::from_value::<crate::platform::PlatformSettings>(plat_val.clone()) {
+                        let _ = crate::platform::save_settings(state.state_path.as_deref(), plat);
+                        crate::temperature::invalidate_cache();
+                    }
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "settings": mihomo.settings_view(),
+                    "status": mihomo.status().await,
+                    "sr7410_enabled": crate::platform::sr7410_enabled(),
+                }))
+            }
+            .await;
+            terminal_json(stream, result).await
         }
         ("GET", "/api/rules/providers") => {
             terminal_json(stream, Ok(crate::rule_tools::providers(mihomo).await)).await
@@ -2075,6 +2316,18 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             .await
         }
         ("GET", "/api/access") => {
+            if !crate::platform::sr7410_enabled() {
+                return terminal_json(
+                    stream,
+                    Ok(serde_json::json!({
+                        "sr7410_disabled": true,
+                        "status": {"available": false},
+                        "csrf": security.management_csrf(sid.as_deref().unwrap()),
+                        "https_public_enabled": security.settings.read().unwrap().public_enabled,
+                    })),
+                )
+                .await;
+            }
             let mut view = security.access.view().await;
             view["csrf"] = serde_json::json!(security.management_csrf(sid.as_deref().unwrap()));
             view["https_public_enabled"] =
@@ -2082,6 +2335,13 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             terminal_json(stream, Ok(view)).await
         }
         ("POST", "/api/access") => {
+            if !crate::platform::sr7410_enabled() {
+                return terminal_json(
+                    stream,
+                    Err((403, "需先在运行设置中启用 ZTE SR7410 专属模式".into())),
+                )
+                .await;
+            }
             let prepared = async {
                 if body.len() > 24 * 1024 {
                     return Err((413, "请求过大".into()));
@@ -2118,20 +2378,16 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             operation_json(stream, response).await
         }
         ("GET", "/brand-icon.svg") => {
-            let asset = cached_static_asset("/brand-icon.svg", &entry_path, || {
-                include_bytes!("brand-icon.svg").to_vec()
-            });
+            let asset = static_precompressed_asset("/brand-icon.svg", BRAND_ICON_SVG_GZ);
             write_static_asset(stream, req_head, "image/svg+xml; charset=utf-8", &asset).await
         }
         ("GET", "/dashboard.css") => {
-            let asset = cached_static_asset("/dashboard.css", &entry_path, || {
-                include_bytes!("dashboard.css").to_vec()
-            });
+            let asset = static_precompressed_asset("/dashboard.css", DASHBOARD_CSS_GZ);
             write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await
         }
         ("GET", "/dashboard.js") => {
-            let asset = cached_static_asset("/dashboard.js", &entry_path, || {
-                scoped_asset(include_str!("dashboard.js"), &entry_path).into_bytes()
+            let asset = cached_scoped_asset("/dashboard.js", &entry_path, security, || {
+                scoped_asset(&embedded_utf8(DASHBOARD_JS_GZ), &entry_path).into_bytes()
             });
             write_static_asset(
                 stream,
@@ -2142,21 +2398,27 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             .await
         }
         ("GET", "/terminal") => {
-            let page = cached_static_asset("/terminal.html", &entry_path, || {
-                scoped_asset(include_str!("terminal.html"), &entry_path).into_bytes()
+            if !crate::platform::sr7410_enabled() {
+                return write_response(
+                    stream,
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    "需先在运行设置中启用 ZTE SR7410 专属模式".as_bytes(),
+                )
+                .await;
+            }
+            let page = cached_scoped_asset("/terminal.html", &entry_path, security, || {
+                scoped_asset(&embedded_utf8(TERMINAL_HTML_GZ), &entry_path).into_bytes()
             });
-            let html = std::str::from_utf8(&page.plain).unwrap_or("");
-            terminal_page(stream, html, true, true).await
+            terminal_page_cached(stream, &page, true, true).await
         }
         ("GET", "/terminal-ui.js") | ("GET", "/vendor/xterm.js") => {
             let asset = if path == "/terminal-ui.js" {
-                cached_static_asset("/terminal-ui.js", &entry_path, || {
-                    scoped_asset(include_str!("terminal-ui.js"), &entry_path).into_bytes()
+                cached_scoped_asset("/terminal-ui.js", &entry_path, security, || {
+                    scoped_asset(&embedded_utf8(TERMINAL_UI_JS_GZ), &entry_path).into_bytes()
                 })
             } else {
-                cached_static_asset("/vendor/xterm.js", &entry_path, || {
-                    include_bytes!("vendor/xterm.js").to_vec()
-                })
+                static_precompressed_asset("/vendor/xterm.js", XTERM_JS_GZ)
             };
             write_static_asset(
                 stream,
@@ -2168,28 +2430,24 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
         }
         ("GET", "/terminal.css") | ("GET", "/vendor/xterm.css") => {
             let asset = if path == "/terminal.css" {
-                cached_static_asset("/terminal.css", &entry_path, || {
-                    include_bytes!("terminal.css").to_vec()
-                })
+                static_precompressed_asset("/terminal.css", TERMINAL_CSS_GZ)
             } else {
-                cached_static_asset("/vendor/xterm.css", &entry_path, || {
-                    include_bytes!("vendor/xterm.css").to_vec()
-                })
+                static_precompressed_asset("/vendor/xterm.css", XTERM_CSS_GZ)
             };
             write_static_asset(stream, req_head, "text/css; charset=utf-8", &asset).await
         }
         ("GET", "/mihomo-ui.js") | ("GET", "/security-ui.js") | ("GET", "/components-ui.js") => {
             let asset = if path == "/mihomo-ui.js" {
-                cached_static_asset("/mihomo-ui.js", &entry_path, || {
-                    scoped_asset(include_str!("mihomo-ui.js"), &entry_path).into_bytes()
+                cached_scoped_asset("/mihomo-ui.js", &entry_path, security, || {
+                    scoped_asset(&embedded_utf8(MIHOMO_UI_JS_GZ), &entry_path).into_bytes()
                 })
             } else if path == "/components-ui.js" {
-                cached_static_asset("/components-ui.js", &entry_path, || {
-                    scoped_asset(include_str!("components-ui.js"), &entry_path).into_bytes()
+                cached_scoped_asset("/components-ui.js", &entry_path, security, || {
+                    scoped_asset(&embedded_utf8(COMPONENTS_UI_JS_GZ), &entry_path).into_bytes()
                 })
             } else {
-                cached_static_asset("/security-ui.js", &entry_path, || {
-                    scoped_asset(include_str!("security-ui.js"), &entry_path).into_bytes()
+                cached_scoped_asset("/security-ui.js", &entry_path, security, || {
+                    scoped_asset(&embedded_utf8(SECURITY_UI_JS_GZ), &entry_path).into_bytes()
                 })
             };
             write_static_asset(
@@ -2252,7 +2510,6 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                 state
                     .change_admin_password(&req.old_password, &req.new_password)
                     .map_err(|e| (400, e))?;
-                state.persist_state();
                 security.revoke_all();
                 Ok(serde_json::json!({"ok":true}))
             }
@@ -2260,8 +2517,34 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             terminal_json(stream, result).await
         }
         ("GET", "/api/status") => {
-            let (rss_kb, cpu_affinity) = read_proc_status();
-            let sys_cpu_realtime_percent = state.system_metrics.cpu_realtime_percent();
+            let lan_if = mihomo.settings().lan_interface;
+            let metrics = Arc::clone(&state.system_metrics);
+            let proc_stats = tokio::task::spawn_blocking(move || {
+                let (rss_kb, cpu_affinity) = read_proc_status();
+                let sys_cpu_realtime_percent = metrics.cpu_realtime_percent();
+                let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
+                let ipv6_lan_detected = crate::sys::lan_has_global_ipv6(&lan_if);
+                (
+                    rss_kb,
+                    cpu_affinity,
+                    sys_cpu_realtime_percent,
+                    sys_mem_total_kb,
+                    sys_mem_used_kb,
+                    sys_mem_percent,
+                    ipv6_lan_detected,
+                )
+            })
+            .await
+            .unwrap_or((0, "?".into(), None, 0, 0, 0.0, false));
+            let (
+                rss_kb,
+                cpu_affinity,
+                sys_cpu_realtime_percent,
+                sys_mem_total_kb,
+                sys_mem_used_kb,
+                sys_mem_percent,
+                ipv6_lan_detected,
+            ) = proc_stats;
             let (sys_cpu_average_24h, sys_cpu_coverage_secs) =
                 state.system_metrics.cpu_24h_summary();
             let temperature = crate::temperature::temperature_reading().await;
@@ -2272,7 +2555,6 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
             let sys_temperature_source = temperature
                 .as_ref()
                 .map(|reading| reading.source.clone());
-            let (sys_mem_total_kb, sys_mem_used_kb, sys_mem_percent) = read_system_mem();
             let resp = StatusResponse {
                 uptime_secs: state.started_at.elapsed().as_secs(),
                 rss_kb,
@@ -2288,6 +2570,8 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                 sys_mem_used_kb,
                 sys_mem_percent,
                 is_default_password: state.is_default_password(),
+                ipv6_lan_detected,
+                sr7410_enabled: crate::platform::sr7410_enabled(),
                 mihomo: mihomo.status().await,
             };
             let json = serde_json::to_vec(&resp).unwrap_or_default();

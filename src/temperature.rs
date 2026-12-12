@@ -20,11 +20,19 @@ struct Cache {
     refreshing: bool,
 }
 
-pub(crate) async fn temperature_reading() -> Option<TemperatureReading> {
+fn shared_probe() -> Arc<TemperatureProbe> {
     static PROBE: OnceLock<Arc<TemperatureProbe>> = OnceLock::new();
     Arc::clone(PROBE.get_or_init(|| Arc::new(TemperatureProbe::default())))
-        .read(discover_reading)
-        .await
+}
+
+pub(crate) async fn temperature_reading() -> Option<TemperatureReading> {
+    shared_probe().read(discover_reading).await
+}
+
+pub(crate) fn invalidate_cache() {
+    let probe = shared_probe();
+    let mut state = probe.state.lock().unwrap();
+    state.updated_at = None;
 }
 
 #[derive(Default)]
@@ -64,23 +72,24 @@ impl TemperatureProbe {
 }
 
 fn discover_reading() -> Option<TemperatureReading> {
+    let vendor_sensor = crate::platform::sr7410_enabled().then_some(Path::new("/proc/tempsensor"));
     discover_from_paths(
         Path::new("/sys/class/thermal"),
         Path::new("/sys/class/hwmon"),
-        Path::new("/proc/tempsensor"),
+        vendor_sensor,
     )
 }
 
 fn discover_from_paths(
     thermal_root: &Path,
     hwmon_root: &Path,
-    proc_sensor: &Path,
+    proc_sensor: Option<&Path>,
 ) -> Option<TemperatureReading> {
     let mut candidates = Vec::new();
     collect_thermal(thermal_root, &mut candidates);
     collect_hwmon(hwmon_root, &mut candidates);
-    let vendor = fs::read_to_string(proc_sensor)
-        .ok()
+    let vendor = proc_sensor
+        .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|raw| parse_proc_tempsensor(&raw));
     if let Some(best) = select_candidate(candidates) {
         // Some SR7410 firmware exposes both a generic board hwmon sensor and
@@ -327,10 +336,11 @@ mod tests {
             "proc/tempsensor",
             "temper value: 45\ntemper dout: 397 (0x18d)\nvoltage: 397mV\n",
         );
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 45.0);
         assert_eq!(r.source, "proc_tempsensor");
         assert_eq!(r.label, "设备温度");
+        assert!(discover_from_paths(&thermal, &hwmon, None).is_none());
     }
     #[test]
     fn thermal_cpu_is_preferred_to_generic_and_soc() {
@@ -342,7 +352,7 @@ mod tests {
         f.write("sys/class/thermal/thermal_zone1/temp", "71000");
         f.write("sys/class/thermal/thermal_zone2/type", "cpu-thermal");
         f.write("sys/class/thermal/thermal_zone2/temp", "68000");
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 68.0);
         assert_eq!(r.label, "CPU 温度");
     }
@@ -357,7 +367,7 @@ mod tests {
         f.write("sys/class/hwmon/hwmon0/temp2_enable", "0");
         f.write("sys/class/hwmon/hwmon0/device/temp3_input", "76000");
         f.write("sys/class/hwmon/hwmon0/device/temp3_label", "Package id 0");
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 76.0);
         assert_eq!(r.label, "CPU 温度");
     }
@@ -369,7 +379,7 @@ mod tests {
         f.write("sys/class/thermal/thermal_zone0/temp", "61000");
         f.write("sys/class/thermal/thermal_zone1/type", "board-sensor");
         f.write("sys/class/thermal/thermal_zone1/temp", "49000");
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 49.0);
         assert_eq!(r.label, "设备温度");
     }
@@ -381,7 +391,7 @@ mod tests {
         f.write("sys/class/hwmon/hwmon0/name", "board_sensor");
         f.write("sys/class/hwmon/hwmon0/temp1_input", "49000");
         f.write("proc/tempsensor", "temper value: 57");
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 57.0);
         assert_eq!(r.source, "proc_tempsensor");
         assert_eq!(r.label, "设备温度");
@@ -394,7 +404,7 @@ mod tests {
         f.write("sys/class/thermal/thermal_zone0/type", "cpu-thermal");
         f.write("sys/class/thermal/thermal_zone0/temp", "68000");
         f.write("proc/tempsensor", "temper value: 57");
-        let r = discover_from_paths(&thermal, &hwmon, &proc_sensor).unwrap();
+        let r = discover_from_paths(&thermal, &hwmon, Some(&proc_sensor)).unwrap();
         assert_eq!(r.celsius, 68.0);
         assert_eq!(r.source, "thermal");
         assert_eq!(r.label, "CPU 温度");
@@ -480,7 +490,7 @@ mod tests {
         fixture.write("sys/class/thermal/thermal_zone0/type", "cpu-thermal");
         fixture.write("proc/tempsensor", "temper value: 46");
         assert_eq!(
-            discover_from_paths(&thermal, &hwmon, &proc_sensor)
+            discover_from_paths(&thermal, &hwmon, Some(&proc_sensor))
                 .unwrap()
                 .celsius,
             46.0

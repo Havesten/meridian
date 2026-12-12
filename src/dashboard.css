@@ -138,3 +138,32 @@ input[type=checkbox]:not(.switch input):disabled{opacity:.45;cursor:not-allowed}
 #s-mem{font-size:clamp(15px,1.5vw,21px);font-variant-numeric:tabular-nums;white-space:nowrap;letter-spacing:-.03em}
 .switch input:focus-visible+span{outline:3px solid color-mix(in srgb,var(--accent) 30%,transparent);outline-offset:2px}
 @media(forced-colors:active){input[type=checkbox]:not(.switch input){appearance:auto;-webkit-appearance:auto;accent-color:Highlight;background:Canvas;forced-color-adjust:auto}input[type=checkbox]:not(.switch input)::before{content:none}.chip{border:1px solid ButtonText}.switch>span:not(.sr-only){forced-color-adjust:none;border:1px solid ButtonText;background:Canvas}.switch>span:not(.sr-only):before{background:ButtonText;forced-color-adjust:auto}.switch input:checked+span{background:Highlight}.switch input:checked+span:before{background:HighlightText}.switch input:focus-visible+span{outline:2px solid Highlight;outline-offset:3px}.setting-toggle-row{border-color:ButtonText}}
+
+/* Subtle GPU-composited micro-interactions and smooth state transitions. */
+body,.sidebar,.topbar,.card,.stat,.component-card,.traffic-summary{transition:background-color .22s ease,border-color .22s ease,box-shadow .22s ease}
+.nav-item{transition:background-color .16s ease,color .16s ease,transform .14s cubic-bezier(.22,1,.36,1)}
+.nav-item:hover:not(.on){transform:translateX(2px)}
+.stat,.component-card,.mh-candidate,.mh-policy-button,.chip{transition:transform .18s cubic-bezier(.22,1,.36,1),border-color .18s ease,box-shadow .18s ease,background-color .16s ease}
+.stat:hover,.component-card:hover{transform:translateY(-1px);border-color:color-mix(in srgb,var(--accent) 26%,var(--border));box-shadow:0 6px 20px #1d1d1f10}
+[data-theme=dark] .stat:hover,[data-theme=dark] .component-card:hover{box-shadow:0 6px 22px #0005}
+.mh-candidate:hover:not(:disabled),.mh-policy-button:hover{border-color:color-mix(in srgb,var(--accent) 34%,var(--border));transform:translateY(-1px)}
+.chip:hover{border-color:color-mix(in srgb,var(--accent) 30%,var(--border))}
+tbody tr{transition:background-color .14s ease}
+tbody tr:hover{background:color-mix(in srgb,var(--active-bg) 45%,transparent)}
+.page-enter{animation:page-spring .28s cubic-bezier(.22,1,.36,1)}
+.page-enter .metric-grid>.stat{animation:card-rise .32s cubic-bezier(.22,1,.36,1) backwards}
+.page-enter .metric-grid>.stat:nth-child(2){animation-delay:.03s}
+.page-enter .metric-grid>.stat:nth-child(3){animation-delay:.06s}
+.page-enter .metric-grid>.stat:nth-child(4){animation-delay:.09s}
+details[open]>:not(summary){animation:details-open .2s cubic-bezier(.22,1,.36,1)}
+.modal{animation:modal-spring .24s cubic-bezier(.22,1,.36,1)}
+.toast{animation:toast-spring .22s cubic-bezier(.22,1,.36,1)}
+.status-dot.running{animation:status-pulse 2.6s ease-in-out infinite}
+.bar-fg{transition:width .48s cubic-bezier(.22,1,.36,1)}
+@keyframes page-spring{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes card-rise{from{opacity:0;transform:translateY(8px) scale(.99)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes details-open{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+@keyframes modal-spring{from{opacity:0;transform:translateY(10px) scale(.975)}to{opacity:1;transform:translateY(0) scale(1)}}
+@keyframes toast-spring{from{opacity:0;transform:translate(-50%,12px) scale(.96)}to{opacity:1;transform:translate(-50%,0) scale(1)}}
+@keyframes status-pulse{0%,100%{box-shadow:0 0 0 3px var(--ok-bg)}50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--ok) 14%,transparent)}}
+@media(prefers-reduced-motion:reduce){.status-dot.running,.page-enter .metric-grid>.stat,details[open]>:not(summary){animation:none!important}.stat:hover,.component-card:hover,.mh-candidate:hover,.mh-policy-button:hover,.nav-item:hover{transform:none!important}}

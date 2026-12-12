@@ -219,6 +219,7 @@ log_writer() {
         NEXT_LOG="$LOG_DIR/meridian-$TODAY.log"
         if [ "$NEXT_LOG" != "$LOG_FILE" ]; then
             close_log_fd
+            prune_logs
             LOG_FILE=$NEXT_LOG
             LOG_BYTES=0
             [ ! -f "$LOG_FILE" ] || LOG_BYTES=$(wc -c < "$LOG_FILE" 2>/dev/null)
@@ -318,14 +319,11 @@ watchdog_loop() {
             "$update_worker" --meridian-update-recover "$BIN" || return 1
         fi
         mkdir -p "$LOG_DIR"
-        "$0" _log_cleanup >/dev/null 2>&1 &
-        CLEANER_PID=$!
         MERIDIAN_SERVICE_SCRIPT="$0" MERIDIAN_DEPLOYMENT_LOCK=/var/meridian-deployment.lock \
             "$BIN" --state "$STATE" --lan-if "$LAN_IF" \
             --web-listen 0.0.0.0:9090 \
             2>&1 | "$0" _log_writer
-        kill "$CLEANER_PID" 2>/dev/null || :
-        wait "$CLEANER_PID" 2>/dev/null || :
+        unset MERIDIAN_UPDATE_ID
         # Immediately restore stock DNS/FFE if zxproxy exited for any reason
         cleanup_tproxy
         cleanup_mihomo_redirect
@@ -430,7 +428,7 @@ case "$1" in
         if is_wd_running; then
             "$0" restart
         fi
-        echo "admin password has been reset to default: admin"
+        echo "admin password cleared; open the login page to initialize a new password"
         ;;
     uninstall)
         "$0" stop || exit 1

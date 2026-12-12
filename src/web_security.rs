@@ -116,7 +116,8 @@ struct Runtime {
     attempts: HashMap<IpAddr, Attempt>,
     sessions: VecDeque<Session>,
     used_lots: HashMap<String, u64>,
-    recent: VecDeque<u64>,
+    recent_lan: VecDeque<u64>,
+    recent_wan: VecDeque<u64>,
 }
 pub struct Security {
     pub settings: RwLock<Settings>,
@@ -128,6 +129,7 @@ pub struct Security {
     pub revision: tokio::sync::watch::Sender<u64>,
     pub transition: tokio::sync::Mutex<()>,
     pub listener_status: RwLock<String>,
+    tls_meta: RwLock<(bool, String)>,
     client: reqwest::Client,
     verifier_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -203,6 +205,7 @@ impl Security {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| "验证服务初始化失败")?;
+        let tls_meta = (tls_config(&settings).is_ok(), certificate_fingerprint(&settings));
         Ok(Arc::new(Self {
             settings: RwLock::new(settings),
             access: crate::access::AccessManager::new(state_path),
@@ -216,15 +219,21 @@ impl Security {
             revision,
             transition: tokio::sync::Mutex::new(()),
             listener_status: RwLock::new("检查中".into()),
+            tls_meta: RwLock::new(tls_meta),
             client,
             verifier_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }))
     }
+    pub fn is_public_effective(&self, state: &AppState) -> bool {
+        let s = self.settings.read().unwrap();
+        s.public_enabled && s.captcha_enabled && state.public_password_ready()
+    }
     pub fn view(&self, state: &AppState) -> Value {
         let s = self.settings.read().unwrap();
+        let (tls_configured, cert_sha256) = self.tls_meta.read().unwrap().clone();
         json!({"entry_path": s.entry_path, "bound_domain": s.bound_domain, "disguise_login": s.disguise_login, "high_risk_command_guard": s.high_risk_command_guard, "captcha_enabled": s.captcha_enabled, "captcha_id": s.captcha_id, "captcha_key_configured": !s.captcha_key.is_empty(),
           "max_failures": s.max_failures, "lock_minutes": s.lock_minutes, "public_enabled": s.public_enabled, "https_port": s.https_port,
-          "wan_interface": s.wan_interface, "tls_configured": tls_config(&s).is_ok(), "certificate_sha256": certificate_fingerprint(&s),
+          "wan_interface": s.wan_interface, "tls_configured": tls_configured, "certificate_sha256": cert_sha256,
           "certificate_auto": s.certificate_auto, "public_password_ready": state.public_password_ready(), "listener_status": self.listener_status.read().unwrap().clone()})
     }
     pub fn public_config(&self, state: &AppState) -> Value {
@@ -349,8 +358,10 @@ impl Security {
             }
             tls_config(&s)?;
         }
+        let tls_meta = (tls_config(&s).is_ok(), certificate_fingerprint(&s));
         save_private(&self.path, &s)?;
         *self.settings.write().unwrap() = s;
+        *self.tls_meta.write().unwrap() = tls_meta;
         self.runtime.lock().unwrap().sessions.clear();
         self.revision.send_modify(|r| *r += 1);
         Ok(())
@@ -391,10 +402,21 @@ impl Security {
     fn begin(self: &Arc<Self>, ip: IpAddr) -> Result<AttemptGuard, String> {
         let mut rt = self.runtime.lock().unwrap();
         let t = now();
+        let is_lan = crate::sys::is_lan_ipv4(ip);
         rt.attempts
             .retain(|_, a| a.busy || a.until > t || a.last + 86400 > t);
-        rt.recent.retain(|at| *at + 60 > t);
-        if rt.recent.len() >= 60 || (!rt.attempts.contains_key(&ip) && rt.attempts.len() >= 4096) {
+        let recent_len = {
+            let recent = if is_lan {
+                &mut rt.recent_lan
+            } else {
+                &mut rt.recent_wan
+            };
+            recent.retain(|at| *at + 60 > t);
+            recent.len()
+        };
+        let max_attempts = if is_lan { 4096 + 256 } else { 4096 };
+        if recent_len >= 60 || (!rt.attempts.contains_key(&ip) && rt.attempts.len() >= max_attempts)
+        {
             return Err("请求过于频繁，请稍后重试".into());
         }
         let a = rt.attempts.entry(ip).or_default();
@@ -410,26 +432,45 @@ impl Security {
         }
         a.busy = true;
         a.last = t;
-        rt.recent.push_back(t);
+        if is_lan {
+            rt.recent_lan.push_back(t);
+        } else {
+            rt.recent_wan.push_back(t);
+        }
         Ok(AttemptGuard {
             security: Arc::clone(self),
             ip,
         })
     }
-    fn finish(&self, ip: IpAddr, success: bool, count_failure: bool) -> Result<(), String> {
-        let s = self.settings.read().unwrap();
-        let mut rt = self.runtime.lock().unwrap();
-        if success {
-            rt.attempts.remove(&ip);
-        } else if count_failure {
-            let a = rt.attempts.entry(ip).or_default();
-            a.failures += 1;
-            a.last = now();
-            if a.failures >= s.max_failures {
-                a.until = now() + u64::from(s.lock_minutes) * 60;
-            }
+    async fn finish(&self, ip: IpAddr, success: bool, count_failure: bool) -> Result<(), String> {
+        let snapshot = {
+            let (max_failures, lock_minutes) = {
+                let s = self.settings.read().unwrap();
+                (s.max_failures, s.lock_minutes)
+            };
+            let mut rt = self.runtime.lock().unwrap();
+            let changed = if success {
+                rt.attempts.remove(&ip).is_some_and(|a| a.failures > 0 || a.until > 0)
+            } else if count_failure {
+                let a = rt.attempts.entry(ip).or_default();
+                a.failures += 1;
+                a.last = now();
+                if a.failures >= max_failures {
+                    a.until = now() + u64::from(lock_minutes) * 60;
+                }
+                true
+            } else {
+                false
+            };
+            changed.then(|| rt.attempts.clone())
+        };
+        if let Some(attempts) = snapshot {
+            let path = self.attempts_path.clone();
+            tokio::task::spawn_blocking(move || save_private_key(&path, "web_lockouts", &attempts))
+                .await
+                .map_err(|_| "安全配置保存失败".to_string())??;
         }
-        save_private_key(&self.attempts_path, "web_lockouts", &rt.attempts)
+        Ok(())
     }
     pub async fn login(
         self: &Arc<Self>,
@@ -532,7 +573,7 @@ impl Security {
         let config = self.settings.read().unwrap().clone();
         if config.captcha_enabled {
             if let Err(message) = self.verify_captcha(&config, proof).await {
-                self.finish(ip, false, true).map_err(|s| (503, s))?;
+                self.finish(ip, false, true).await.map_err(|s| (503, s))?;
                 return Err((401, message));
             }
         }
@@ -540,7 +581,7 @@ impl Security {
             && tokio::task::spawn_blocking(move || state.verify_admin_password(&password))
                 .await
                 .unwrap_or(false);
-        self.finish(ip, correct, true).map_err(|s| (503, s))?;
+        self.finish(ip, correct, true).await.map_err(|s| (503, s))?;
         if !correct {
             return Err((401, "密码或验证信息不正确".into()));
         }
@@ -794,15 +835,15 @@ mod tests {
         assert!(!error.contains("BEGIN CERTIFICATE"));
         assert!(!error.contains("PRIVATE KEY"));
     }
-    #[test]
-    fn lockout_persists_and_rejects_parallel_attempts() {
+    #[tokio::test]
+    async fn lockout_persists_and_rejects_parallel_attempts() {
         let (sec, dir) = fixture();
         let ip = "192.0.2.10".parse().unwrap();
         let guard = sec.begin(ip).unwrap();
         assert!(sec.begin(ip).is_err());
         drop(guard);
         for _ in 0..5 {
-            sec.finish(ip, false, true).unwrap();
+            sec.finish(ip, false, true).await.unwrap();
         }
         assert!(sec.begin(ip).err().unwrap().contains("锁定"));
         let restored = Security::load(dir.join("state.json").to_str()).unwrap();

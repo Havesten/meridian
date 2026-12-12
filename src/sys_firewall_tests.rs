@@ -12,6 +12,7 @@ fn complete_redirect_snapshots() -> (String, String) {
         -A ZXMIHOMO -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15354\n\
         -A ZXMIHOMO -d 0.0.0.0/8 -j RETURN\n\
         -A ZXMIHOMO -d 10.0.0.0/8 -j RETURN\n\
+        -A ZXMIHOMO -d 100.64.0.0/10 -j RETURN\n\
         -A ZXMIHOMO -d 127.0.0.0/8 -j RETURN\n\
         -A ZXMIHOMO -d 169.254.0.0/16 -j RETURN\n\
         -A ZXMIHOMO -d 172.16.0.0/12 -j RETURN\n\

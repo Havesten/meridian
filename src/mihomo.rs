@@ -6,13 +6,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 #[path = "mihomo_ad_rules.rs"]
@@ -108,6 +108,13 @@ pub struct MihomoSettings {
     pub dns: DnsSettings,
     pub blocking: crate::blocking::BlockSettings,
     pub ad_rules_enabled: bool,
+    pub ad_rules_source_url: String,
+    pub ad_rules_use_proxy: bool,
+    pub ad_rules_auto_update: bool,
+    pub ad_rules_update_interval_hours: u32,
+    pub lan_bypass_clients: Vec<String>,
+    pub ipv6_dns_leak_guard: bool,
+    pub close_connections_on_switch: bool,
     pub geo_auto_update: bool,
     pub geo_update_interval_hours: u32,
     pub route_cn_direct: bool,
@@ -141,8 +148,15 @@ impl Default for MihomoSettings {
             dns: DnsSettings::default(),
             blocking: crate::blocking::BlockSettings::default(),
             ad_rules_enabled: true,
+            ad_rules_source_url: String::new(),
+            ad_rules_use_proxy: true,
+            ad_rules_auto_update: false,
+            ad_rules_update_interval_hours: 24,
+            lan_bypass_clients: Vec::new(),
+            ipv6_dns_leak_guard: false,
+            close_connections_on_switch: false,
             geo_auto_update: true,
-            geo_update_interval_hours: 24,
+            geo_update_interval_hours: 168,
             route_cn_direct: true,
             default_policy: "PROXY".into(),
             proxy_groups: Vec::new(),
@@ -263,6 +277,8 @@ pub struct MihomoManager {
     quanx_update: AsyncMutex<()>,
     quanx_last_attempt: Mutex<Option<Instant>>,
     ad_rules_cache: Mutex<Option<CachedAdRulesCheck>>,
+    ad_log_notify: Arc<Notify>,
+    ad_rules_last_refresh: Mutex<Option<Instant>>,
     pub(crate) ad_block_writer: storage::AdBlockWriter,
 }
 
@@ -403,6 +419,8 @@ impl MihomoManager {
             quanx_update: AsyncMutex::new(()),
             quanx_last_attempt: Mutex::new(None),
             ad_rules_cache: Mutex::new(None),
+            ad_log_notify: Arc::new(Notify::new()),
+            ad_rules_last_refresh: Mutex::new(None),
             ad_block_writer,
         }
     }
@@ -447,6 +465,15 @@ impl MihomoManager {
         } else {
             &cache.rules
         };
+        self.render_for_settings_with_ad_path_and_rules(settings, ad_path, rules)
+    }
+
+    fn render_for_settings_with_ad_path_and_rules(
+        &self,
+        settings: &MihomoSettings,
+        ad_path: Option<&str>,
+        rules: &[String],
+    ) -> Result<Vec<u8>, String> {
         let base = self.component_render(
             self.add_controller_config(render_config_with_quanx(settings, rules)?)?,
         )?;
@@ -537,22 +564,55 @@ impl MihomoManager {
             return Ok(());
         }
         settings.ad_rules_enabled = enabled;
-        self.apply_settings_unlocked(settings, false).await
+        let result = self.apply_settings_unlocked(settings, false).await;
+        if result.is_ok() {
+            self.ad_log_notify.notify_one();
+        }
+        result
     }
 
     pub async fn validate_ad_rules(&self, source: &str) -> Result<AdRulesReport, String> {
         let _transition = self.transition.lock().await;
-        let (staged, report) = self.prepare_ad_rules(source).await?;
+        let (staged, report, _yaml) = self.prepare_ad_rules(source, None).await?;
+        let _ = fs::remove_file(staged);
+        Ok(report)
+    }
+
+    pub async fn validate_ad_rules_with_proxy(
+        &self,
+        source: &str,
+        use_proxy: Option<bool>,
+    ) -> Result<AdRulesReport, String> {
+        let _transition = self.transition.lock().await;
+        let (staged, report, _yaml) = self.prepare_ad_rules(source, use_proxy).await?;
         let _ = fs::remove_file(staged);
         Ok(report)
     }
 
     pub async fn import_ad_rules(&self, source: &str) -> Result<AdRulesReport, String> {
+        self.import_ad_rules_with_options(source, None, false).await
+    }
+
+    pub async fn import_ad_rules_with_options(
+        &self,
+        source: &str,
+        use_proxy: Option<bool>,
+        skip_if_unchanged: bool,
+    ) -> Result<AdRulesReport, String> {
         let _transition = self.transition.lock().await;
-        let (staged_payload, report) = self.prepare_ad_rules(source).await?;
-        let settings = self.settings();
-        let previous_pid = self.status().await.pid;
+        let (staged_payload, report, new_yaml) = self.prepare_ad_rules(source, use_proxy).await?;
+        let mut settings = self.settings();
         let active_payload = ad_rules_file_path(&settings);
+        if skip_if_unchanged {
+            if let Ok(existing) = fs::read(&active_payload) {
+                if existing == new_yaml {
+                    let _ = fs::remove_file(&staged_payload);
+                    *self.ad_rules_last_refresh.lock().unwrap() = Some(Instant::now());
+                    return Ok(report);
+                }
+            }
+        }
+        let previous_pid = self.status().await.pid;
         let backup_payload = active_payload.with_file_name(format!(
             "zxproxy_ads.previous-{}.yaml",
             SystemTime::now()
@@ -586,6 +646,10 @@ impl MihomoManager {
             had_previous,
             committed: false,
         };
+        settings.ad_rules_source_url = source.trim().to_string();
+        if let Some(proxy_flag) = use_proxy {
+            settings.ad_rules_use_proxy = proxy_flag;
+        }
         let result = self
             .apply_settings_unlocked_with_timeout(settings.clone(), true, Duration::from_secs(8))
             .await;
@@ -595,10 +659,6 @@ impl MihomoManager {
                 self.set_error(error.clone());
                 return Err(error);
             }
-            // The ordinary settings rollback may have restarted Mihomo while
-            // the candidate payload was installed. Reload once more after
-            // restoring the previous file so the running process also returns
-            // to the prior rule set.
             if previous_pid.is_some() && self.status().await.pid != previous_pid {
                 let reloaded = async {
                     if settings.redirect_enabled {
@@ -607,10 +667,12 @@ impl MihomoManager {
                     self.stop_process().await?;
                     self.start_process().await?;
                     if settings.redirect_enabled && self.is_running().await {
-                        crate::sys::enable_mihomo_redirect_async(
+                        crate::sys::enable_mihomo_redirect_with_options_async(
                             settings.lan_interface.clone(),
                             settings.dns_port,
                             settings.redir_port,
+                            settings.lan_bypass_clients.clone(),
+                            settings.ipv6_dns_leak_guard,
                         )
                         .await?;
                     }
@@ -627,15 +689,43 @@ impl MihomoManager {
             let _ = fs::remove_file(&backup_payload);
         }
         rollback.committed = true;
+        *self.ad_rules_last_refresh.lock().unwrap() = Some(Instant::now());
+        self.ad_log_notify.notify_one();
         Ok(report)
     }
 
-    async fn prepare_ad_rules(&self, source: &str) -> Result<(PathBuf, AdRulesReport), String> {
+    async fn resolve_ad_rules_proxy(
+        &self,
+        settings: &MihomoSettings,
+        override_use_proxy: Option<bool>,
+    ) -> Option<String> {
+        let use_proxy = override_use_proxy.unwrap_or(settings.ad_rules_use_proxy);
+        if !use_proxy {
+            return None;
+        }
+        let configured = settings.download_proxy.trim();
+        if !configured.is_empty() {
+            return Some(configured.to_string());
+        }
+        if self.is_running().await {
+            return Some(format!("http://127.0.0.1:{}", settings.mixed_port));
+        }
+        None
+    }
+
+    async fn prepare_ad_rules(
+        &self,
+        source: &str,
+        override_use_proxy: Option<bool>,
+    ) -> Result<(PathBuf, AdRulesReport, Vec<u8>), String> {
         // Reject unsafe URLs before any network access.
         ad_rules::validate_source_url(source)?;
-        let bytes = ad_rules::download(source).await?;
-        let parsed = ad_rules::parse_payload(&bytes)?;
         let settings = self.settings();
+        let proxy_url = self
+            .resolve_ad_rules_proxy(&settings, override_use_proxy)
+            .await;
+        let bytes = ad_rules::download_with_proxy(source, proxy_url.as_deref()).await?;
+        let parsed = ad_rules::parse_payload(&bytes)?;
         validate_settings(&settings)?;
         if !Path::new(&settings.binary_path).is_file() {
             return Err("找不到 Mihomo 程序，无法验证候选策略；现有配置保持不变".into());
@@ -668,7 +758,29 @@ impl MihomoManager {
                 rule_count: parsed.domains.len(),
                 preview: parsed.domains.into_iter().take(5).collect(),
             },
+            parsed.yaml,
         ))
+    }
+
+    pub async fn refresh_ad_rules_if_due(&self) -> Result<(), String> {
+        let settings = self.settings();
+        if !settings.ad_rules_enabled
+            || !settings.ad_rules_auto_update
+            || settings.ad_rules_source_url.trim().is_empty()
+        {
+            return Ok(());
+        }
+        let interval = Duration::from_secs(u64::from(settings.ad_rules_update_interval_hours.max(1)) * 3600);
+        {
+            let guard = self.ad_rules_last_refresh.lock().unwrap();
+            if guard.is_some_and(|at| at.elapsed() < interval) {
+                return Ok(());
+            }
+        }
+        let _ = self
+            .import_ad_rules_with_options(&settings.ad_rules_source_url, None, true)
+            .await?;
+        Ok(())
     }
 
     pub async fn status(&self) -> MihomoStatus {
@@ -840,10 +952,12 @@ impl MihomoManager {
         // the requested firewall state instead of returning a false success.
         if !force_restart && !settings_changed && next.enabled == was_running {
             if next.enabled && next.redirect_enabled {
-                if let Err(error) = crate::sys::ensure_mihomo_redirect_async(
+                if let Err(error) = crate::sys::ensure_mihomo_redirect_with_options_async(
                     next.lan_interface.clone(),
                     next.dns_port,
                     next.redir_port,
+                    next.lan_bypass_clients.clone(),
+                    next.ipv6_dns_leak_guard,
                 )
                 .await
                 {
@@ -863,7 +977,9 @@ impl MihomoManager {
             || core_changed
             || old.enabled != next.enabled
             || old.redirect_enabled != next.redirect_enabled
-            || (old.lan_interface != next.lan_interface
+            || ((old.lan_interface != next.lan_interface
+                || old.lan_bypass_clients != next.lan_bypass_clients
+                || old.ipv6_dns_leak_guard != next.ipv6_dns_leak_guard)
                 && (old.redirect_enabled || next.redirect_enabled))
             || next.enabled != was_running;
         // Scheduling and disabled-source edits need persistence, but they do
@@ -1029,10 +1145,12 @@ impl MihomoManager {
                 if !next.enabled || !self.is_running().await {
                     return Err("请先启动 Mihomo，再开启透明接管".into());
                 }
-                crate::sys::enable_mihomo_redirect_async(
+                crate::sys::enable_mihomo_redirect_with_options_async(
                     next.lan_interface.clone(),
                     next.dns_port,
                     next.redir_port,
+                    next.lan_bypass_clients.clone(),
+                    next.ipv6_dns_leak_guard,
                 )
                 .await?;
             }
@@ -1109,10 +1227,12 @@ impl MihomoManager {
         self.stop_process().await?;
         let result = self.start_process().await;
         if result.is_ok() && redirect {
-            crate::sys::enable_mihomo_redirect_async(
+            crate::sys::enable_mihomo_redirect_with_options_async(
                 settings.lan_interface.clone(),
                 settings.dns_port,
                 settings.redir_port,
+                settings.lan_bypass_clients.clone(),
+                settings.ipv6_dns_leak_guard,
             )
             .await?;
         }
@@ -1142,10 +1262,12 @@ impl MihomoManager {
         }
         self.start_process().await?;
         if settings.redirect_enabled {
-            crate::sys::enable_mihomo_redirect_async(
+            crate::sys::enable_mihomo_redirect_with_options_async(
                 settings.lan_interface.clone(),
                 settings.dns_port,
                 settings.redir_port,
+                settings.lan_bypass_clients.clone(),
+                settings.ipv6_dns_leak_guard,
             )
             .await?;
         }
@@ -1212,10 +1334,12 @@ impl MihomoManager {
         }
         if running {
             if check_redirect && settings.redirect_enabled {
-                if let Err(error) = crate::sys::ensure_mihomo_redirect_async(
+                if let Err(error) = crate::sys::ensure_mihomo_redirect_with_options_async(
                     settings.lan_interface,
                     settings.dns_port,
                     settings.redir_port,
+                    settings.lan_bypass_clients,
+                    settings.ipv6_dns_leak_guard,
                 )
                 .await
                 {
@@ -1247,7 +1371,7 @@ impl MihomoManager {
         }
     }
 
-    async fn is_running(&self) -> bool {
+    pub(crate) async fn is_running(&self) -> bool {
         let mut child = self.child.lock().await;
         match child.as_mut() {
             Some(process) => match process.try_wait() {
@@ -1312,25 +1436,27 @@ impl MihomoManager {
             .map_err(|e| format!("启动 Mihomo 失败：{}", e))?;
 
         let diagnostics = Arc::new(Mutex::new(Vec::new()));
+        let diag_active = Arc::new(AtomicBool::new(true));
         if let Some(stdout) = child.stdout.take() {
-            capture_core_diagnostics(stdout, Arc::clone(&diagnostics));
+            capture_core_diagnostics(stdout, Arc::clone(&diagnostics), Arc::clone(&diag_active));
         }
         if let Some(stderr) = child.stderr.take() {
-            capture_core_diagnostics(stderr, Arc::clone(&diagnostics));
+            capture_core_diagnostics(stderr, Arc::clone(&diagnostics), Arc::clone(&diag_active));
         }
         // Keep ownership before any readiness await. If the supervisor is
         // cancelled during startup, shutdown can still stop and reap it.
         *self.child.lock().await = Some(child);
         self.invalidate_runtime_cache();
-        if let Err(error) = wait_core_ready_for(
+        let ready = wait_core_ready_for(
             CoreReadyChild::Managed(&self.child),
             &settings,
             &self.controller_socket(),
             &diagnostics,
             CORE_READY_TIMEOUT,
         )
-        .await
-        {
+        .await;
+        diag_active.store(false, Ordering::Relaxed);
+        if let Err(error) = ready {
             let mut child = self.child.lock().await;
             let stopped = match child.as_mut() {
                 Some(child) => terminate_core(child, CORE_STOP_GRACE, CORE_STOP_KILL_WAIT).await,
@@ -1494,8 +1620,14 @@ impl MihomoManager {
             imported_rule_count: compiled.len(),
             skipped_rule_count: skipped_count,
         };
-        let candidate = self.component_render(
-            self.add_controller_config(render_config_with_quanx(&next, &compiled)?)?,
+        let ad_path = ad_rules_file_path(&next);
+        let relative_ad_path = (next.ad_rules_enabled
+            && self.cached_ad_rules_count(&ad_path).is_some())
+        .then_some(format!("./rule_providers/{AD_RULE_FILE_NAME}"));
+        let candidate = self.render_for_settings_with_ad_path_and_rules(
+            &next,
+            relative_ad_path.as_deref(),
+            &compiled,
         )?;
         fs::create_dir_all(&self.home).map_err(|e| format!("create Mihomo directory: {}", e))?;
         let candidate_path = self.config_path.with_extension("yaml.new");
@@ -1574,10 +1706,12 @@ impl MihomoManager {
                 self.start_process().await?;
             }
             if next.redirect_enabled && self.is_running().await {
-                crate::sys::enable_mihomo_redirect_async(
+                crate::sys::enable_mihomo_redirect_with_options_async(
                     next.lan_interface.clone(),
                     next.dns_port,
                     next.redir_port,
+                    next.lan_bypass_clients.clone(),
+                    next.ipv6_dns_leak_guard,
                 )
                 .await?;
             }
@@ -1786,10 +1920,12 @@ impl MihomoManager {
             collect_recovery_error(
                 &mut errors,
                 "恢复接管规则",
-                crate::sys::enable_mihomo_redirect_async(
+                crate::sys::enable_mihomo_redirect_with_options_async(
                     old.lan_interface.clone(),
                     old.dns_port,
                     old.redir_port,
+                    old.lan_bypass_clients.clone(),
+                    old.ipv6_dns_leak_guard,
                 )
                 .await,
             );
@@ -1847,6 +1983,9 @@ pub async fn run_quanx_updater(manager: std::sync::Arc<MihomoManager>) {
         timer.tick().await;
         if let Err(error) = manager.update_quanx(false).await {
             eprintln!("[mihomo] Quantumult X rule refresh failed: {}", error);
+        }
+        if let Err(error) = manager.refresh_ad_rules_if_due().await {
+            eprintln!("[mihomo] ad-rules scheduled refresh failed: {}", error);
         }
     }
 }
@@ -1991,6 +2130,18 @@ pub fn validate_settings(settings: &MihomoSettings) -> Result<(), String> {
     }
     if !(1..=168).contains(&settings.quanx_update_interval_hours) {
         return Err("Quantumult X 更新间隔应为 1–168 小时".into());
+    }
+    if !(1..=168).contains(&settings.ad_rules_update_interval_hours) {
+        return Err("广告规则更新间隔应为 1–168 小时".into());
+    }
+    if !settings.ad_rules_source_url.trim().is_empty() {
+        ad_rules::validate_source_url(settings.ad_rules_source_url.trim())?;
+    }
+    if settings.lan_bypass_clients.len() > 64 {
+        return Err("局域网绕过设备最多支持 64 条".into());
+    }
+    for client in &settings.lan_bypass_clients {
+        crate::sys::validate_bypass_client(client)?;
     }
     if !settings.quanx_config_url.trim().is_empty() {
         validate_http_url(&settings.quanx_config_url)?;
@@ -2170,8 +2321,9 @@ fn render_config_with_quanx(
                 "interval": provider.update_interval_minutes * 60,
                 "health-check": {
                     "enable": true,
+                    "lazy": true,
                     "url": "http://www.gstatic.com/generate_204",
-                    "interval": 300
+                    "interval": 600
                 }
             }),
         );
@@ -2221,13 +2373,22 @@ fn render_config_with_quanx(
         .iter()
         .chain(&settings.imported_proxy_groups)
     {
-        let mut rendered = json!({
-            "name": group.name,
-            "type": group.group_type,
-            "empty-fallback": "REJECT",
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": 300
-        });
+        let mut rendered = if group.group_type == "select" {
+            json!({
+                "name": group.name,
+                "type": group.group_type,
+                "empty-fallback": "REJECT"
+            })
+        } else {
+            json!({
+                "name": group.name,
+                "type": group.group_type,
+                "empty-fallback": "REJECT",
+                "lazy": true,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": 600
+            })
+        };
         if !provider_names.is_empty() {
             rendered["use"] = json!(provider_names);
         }
@@ -2417,6 +2578,7 @@ fn beijing_day_minute(now_unix: u64) -> (u64, u32) {
 fn capture_core_diagnostics(
     mut reader: impl AsyncRead + Send + Unpin + 'static,
     diagnostics: Arc<Mutex<Vec<&'static str>>>,
+    active: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut chunk = [0u8; 1024];
@@ -2427,6 +2589,13 @@ fn capture_core_diagnostics(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            if !active.load(Ordering::Relaxed) {
+                if !line.is_empty() {
+                    line.clear();
+                    line.shrink_to_fit();
+                }
+                continue;
+            }
             for byte in &chunk[..count] {
                 if *byte == b'\n' {
                     if !oversized {
@@ -2441,7 +2610,7 @@ fn capture_core_diagnostics(
                 }
             }
         }
-        if !oversized && !line.is_empty() {
+        if active.load(Ordering::Relaxed) && !oversized && !line.is_empty() {
             record_core_diagnostic(&line, &diagnostics);
         }
     });
@@ -2819,7 +2988,16 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {}", parent.display(), e))?;
     }
     let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     file.write_all(bytes)
         .map_err(|e| format!("write {}: {}", tmp.display(), e))?;
     file.sync_all()
@@ -3495,7 +3673,7 @@ mod tests {
     fn generated_config_contains_native_auto_updates_and_rules() {
         let config: Value = serde_json::from_slice(&render_config(&sample()).unwrap()).unwrap();
         assert_eq!(config["geo-auto-update"], true);
-        assert_eq!(config["geo-update-interval"], 24);
+        assert_eq!(config["geo-update-interval"], 168);
         assert_eq!(config["proxy-providers"]["airport_main"]["interval"], 3600);
         assert_eq!(config["rule-providers"]["geosite_proxy"]["format"], "mrs");
         assert_eq!(
@@ -3504,6 +3682,51 @@ mod tests {
         );
         assert_eq!(config["rules"][1], "GEOIP,CN,DIRECT,no-resolve");
         assert_eq!(config["rules"][2], "MATCH,PROXY");
+        assert_eq!(
+            config["proxy-providers"]["airport_main"]["health-check"]["lazy"],
+            true
+        );
+    }
+
+    #[test]
+    fn quanx_render_preserves_ad_rules_and_omits_select_health_check() {
+        let mut settings = sample();
+        settings.proxy_groups.push(ProxyGroup {
+            name: "ManualGroup".into(),
+            group_type: "select".into(),
+            filter: String::new(),
+            members: vec!["PROXY".into(), "DIRECT".into()],
+        });
+        settings.proxy_groups.push(ProxyGroup {
+            name: "AutoGroup".into(),
+            group_type: "url-test".into(),
+            filter: String::new(),
+            members: Vec::new(),
+        });
+        let manager = MihomoManager::new(
+            std::env::temp_dir().join("meridian-qx-ad-preserve-test"),
+            "br0".into(),
+        );
+        let rendered = manager
+            .render_for_settings_with_ad_path_and_rules(
+                &settings,
+                Some("./rule_providers/zxproxy_ads.yaml"),
+                &["DOMAIN-SUFFIX,example.org,PROXY".into()],
+            )
+            .unwrap();
+        let config: Value = serde_json::from_slice(&rendered).unwrap();
+        assert_eq!(config["log-level"], "info");
+        assert_eq!(
+            config["rules"][0],
+            "RULE-SET,__zxproxy_ads,REJECT,no-resolve"
+        );
+        assert!(config["rule-providers"]["__zxproxy_ads"].is_object());
+        let groups = config["proxy-groups"].as_array().unwrap();
+        let manual = groups.iter().find(|g| g["name"] == "ManualGroup").unwrap();
+        assert!(manual.get("url").is_none());
+        assert!(manual.get("interval").is_none());
+        let auto = groups.iter().find(|g| g["name"] == "AutoGroup").unwrap();
+        assert_eq!(auto["lazy"], true);
     }
 
     #[test]

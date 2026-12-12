@@ -18,7 +18,8 @@ const RUNTIME_READ_BUDGET: Duration = Duration::from_secs(3);
 /// identity prevent a slow response from an old core becoming a fresh cache.
 #[derive(Default)]
 pub(super) struct ControllerState {
-    client: OnceLock<Result<reqwest::Client, String>>,
+    client: Mutex<Option<(u64, reqwest::Client)>>,
+    cached_identity: Mutex<Option<(u32, String)>>,
     epoch: AtomicU64,
     topology: AsyncMutex<Option<CachedTopology>>,
     connections: AsyncMutex<Option<CachedConnections>>,
@@ -67,6 +68,7 @@ pub struct RuntimeGroup {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeConnection {
+    pub id: String,
     pub host: String,
     pub source: String,
     pub destination: String,
@@ -207,6 +209,7 @@ struct CoreMetadata {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CoreConnection {
+    id: String,
     metadata: CoreMetadata,
     rule: String,
     #[serde(rename = "rulePayload")]
@@ -223,6 +226,7 @@ impl From<CoreConnection> for RuntimeConnection {
             _ => String::new(),
         };
         Self {
+            id: connection.id,
             host: metadata.host,
             source: format!("{}:{}", metadata.source_ip, port(metadata.source_port)),
             destination: format!(
@@ -475,16 +479,26 @@ impl MihomoManager {
     pub async fn run_ad_block_log_capture(self: Arc<Self>) {
         loop {
             if !self.settings.read().unwrap().ad_rules_enabled || !self.ad_rules_status().enabled {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                // Zero idle wakeups while ad blocking is disabled; wake immediately
+                // when toggled or when rules are imported.
+                self.ad_log_notify.notified().await;
                 continue;
             }
             if !self.is_running().await {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.ad_log_notify.notified(),
+                )
+                .await;
                 continue;
             }
             if let Err(error) = self.capture_ad_block_log_stream().await {
                 eprintln!("[mihomo] ad block log stream unavailable: {error}");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.ad_log_notify.notified(),
+                )
+                .await;
             }
         }
     }
@@ -624,6 +638,8 @@ impl MihomoManager {
 
     pub(super) fn invalidate_runtime_cache(&self) {
         self.controller_state.epoch.fetch_add(1, Ordering::AcqRel);
+        *self.controller_state.cached_identity.lock().unwrap() = None;
+        *self.controller_state.client.lock().unwrap() = None;
     }
 
     async fn core_identity(&self) -> Result<String, String> {
@@ -637,30 +653,52 @@ impl MihomoManager {
             .as_ref()
             .and_then(|child| child.id())
             .ok_or("核心未运行")?;
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| "核心状态不可用")?;
-        let start = stat
-            .rsplit_once(") ")
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-            .ok_or("核心启动时间不可用")?;
-        Ok(format!("{pid}:{start}"))
+        if let Some((cached_pid, cached_id)) = self
+            .controller_state
+            .cached_identity
+            .lock()
+            .unwrap()
+            .as_ref()
+        {
+            if *cached_pid == pid {
+                return Ok(cached_id.clone());
+            }
+        }
+        let identity = tokio::task::spawn_blocking(move || {
+            let stat =
+                fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| "核心状态不可用")?;
+            let start = stat
+                .rsplit_once(") ")
+                .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                .ok_or("核心启动时间不可用")?;
+            Ok::<String, String>(format!("{pid}:{start}"))
+        })
+        .await
+        .map_err(|_| "核心状态不可用".to_string())??;
+        *self.controller_state.cached_identity.lock().unwrap() = Some((pid, identity.clone()));
+        Ok(identity)
     }
 
-    fn controller_client(&self) -> Result<&reqwest::Client, String> {
-        self.controller_state
-            .client
-            .get_or_init(|| {
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .unix_socket(self.controller_socket())
-                    // Reuse configuration and connectors without reusing a socket
-                    // across a core restart (Unix paths alone cannot identify it).
-                    .pool_max_idle_per_host(0)
-                    .connect_timeout(Duration::from_secs(1))
-                    .build()
-                    .map_err(|_| "无法创建 Mihomo 控制连接".to_string())
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+    fn controller_client(&self) -> Result<reqwest::Client, String> {
+        let epoch = self.controller_state.epoch.load(Ordering::Acquire);
+        let mut slot = self.controller_state.client.lock().unwrap();
+        if let Some((cached_epoch, client)) = slot.as_ref() {
+            if *cached_epoch == epoch {
+                return Ok(client.clone());
+            }
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .unix_socket(self.controller_socket())
+            // Keep one idle Unix socket alive within the same core epoch;
+            // invalidate_runtime_cache() drops the client on core restart.
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(1))
+            .build()
+            .map_err(|_| "无法创建 Mihomo 控制连接".to_string())?;
+        *slot = Some((epoch, client.clone()));
+        Ok(client)
     }
 
     async fn connections_snapshot(
@@ -729,7 +767,11 @@ impl MihomoManager {
             .filter(|(cached, _)| cached == identity)
             .map_or(true, |(_, supported)| *supported);
         let endpoint = if use_summary {
-            "http://localhost/connections/summary"
+            if detailed {
+                "http://localhost/connections/summary"
+            } else {
+                "http://localhost/connections/summary?limit=0"
+            }
         } else {
             "http://localhost/connections"
         };
@@ -1004,12 +1046,14 @@ impl MihomoManager {
         {
             return Err("核心状态已变化，请重试".into());
         }
-        *cache = Some(CachedTopology {
-            identity: identity.into(),
-            epoch,
-            created: Instant::now(),
-            value: result.clone(),
-        });
+        if result.is_ok() {
+            *cache = Some(CachedTopology {
+                identity: identity.into(),
+                epoch,
+                created: Instant::now(),
+                value: result.clone(),
+            });
+        }
         result
     }
 
@@ -1039,6 +1083,9 @@ impl MihomoManager {
             .await;
         self.invalidate_runtime_cache();
         result?;
+        if self.settings().close_connections_on_switch {
+            let _ = self.close_all_connections().await;
+        }
         let updated = self.runtime_unlocked().await?;
         if !updated
             .groups
@@ -1108,6 +1155,49 @@ impl MihomoManager {
         result["delay"]
             .as_u64()
             .ok_or_else(|| "节点连通测试失败".into())
+    }
+
+    pub async fn close_connection(&self, id: &str) -> Result<(), String> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            return Err("连接 ID 格式无效".into());
+        }
+        self.controller_request(reqwest::Method::DELETE, &["connections", trimmed], None, &[])
+            .await?;
+        self.invalidate_runtime_cache();
+        Ok(())
+    }
+
+    pub async fn close_all_connections(&self) -> Result<(), String> {
+        self.controller_request(reqwest::Method::DELETE, &["connections"], None, &[])
+            .await?;
+        self.invalidate_runtime_cache();
+        Ok(())
+    }
+
+    pub async fn test_group_delays(&self, group: &str) -> Result<Value, String> {
+        let runtime = self.runtime().await?;
+        if !runtime.groups.iter().any(|g| g.name == group) {
+            return Err("找不到指定策略组".into());
+        }
+        let result = self
+            .controller_request(
+                reqwest::Method::GET,
+                &["group", group, "delay"],
+                None,
+                &[
+                    ("timeout", "5000"),
+                    ("url", "https://www.gstatic.com/generate_204"),
+                ],
+            )
+            .await?;
+        self.invalidate_runtime_cache();
+        Ok(result)
     }
 }
 

@@ -944,7 +944,10 @@ fn schedule(paths: &Paths, action: &str, new_sha256: String) -> Result<Value> {
                 });
             }
         }
-        command.spawn().map_err(|_| "无法启动独立更新进程")?;
+        let mut child = command.spawn().map_err(|_| "无法启动独立更新进程")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         Ok(json!({"ok":true,"phase":"scheduled","id":id}))
     })();
     if result.is_err() {
@@ -954,10 +957,15 @@ fn schedule(paths: &Paths, action: &str, new_sha256: String) -> Result<Value> {
     result
 }
 fn boot_id() -> String {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+        .clone()
 }
 fn release_global_lock(path: &Path, id: &str) -> Result<()> {
     if path.as_os_str().is_empty() {
@@ -1462,6 +1470,7 @@ fn run_transaction(dir: &Path, t: &mut Transaction, io: &impl WorkerIo) -> Resul
     sync_parent(&previous)?;
     remove_existing(&dir.join("upload.json"))?;
     remove_existing(&dir.join("candidate.bin"))?;
+    let _ = remove_existing(&dir.join("recovery.sqlite3"));
     phase(
         dir,
         t,
@@ -1571,6 +1580,10 @@ fn recover_target_after_reboot(target: PathBuf, args: &[String], exec_restore: b
     };
     let dir = parent.join(DIRECTORY);
     if !dir.join("transaction.lock").is_file() {
+        if dir.is_dir() {
+            let _ = remove_existing(&dir.join("worker"));
+            let _ = remove_existing(&dir.join("recovery.sqlite3"));
+        }
         return Ok(());
     }
     private_dir(&dir)?;
@@ -1658,7 +1671,8 @@ pub async fn mark_ready(mihomo: &crate::mihomo::MihomoManager, https_ready: bool
     }
     let status = mihomo.status().await;
     let settings = mihomo.settings();
-    if settings.enabled && !status.running || settings.redirect_enabled && !status.redirect_enabled
+    if settings.enabled && !status.running
+        || (settings.enabled && settings.redirect_enabled && !status.redirect_enabled)
     {
         return;
     }

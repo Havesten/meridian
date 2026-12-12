@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -8,6 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CPU_HISTORY_WINDOW_SECS: u64 = 24 * 60 * 60;
 const CPU_MAX_SAMPLE_GAP_SECS: u64 = 180;
 const CPU_SAMPLE_LIMIT: usize = 1_500;
+const CPU_HISTORY_PERSIST_INTERVAL_SECS: u64 = 60 * 60;
+
+fn read_proc_stat_first_line() -> Option<String> {
+    let file = fs::File::open("/proc/stat").ok()?;
+    let mut reader = BufReader::with_capacity(256, file);
+    let mut line = String::with_capacity(128);
+    let n = reader.read_line(&mut line).ok()?;
+    (n > 0).then_some(line)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CpuSample {
@@ -40,7 +50,7 @@ impl SystemMetrics {
     }
 
     pub(crate) async fn sample_cpu(&self) {
-        let Ok(raw) = fs::read_to_string("/proc/stat") else {
+        let Ok(Some(raw)) = tokio::task::spawn_blocking(read_proc_stat_first_line).await else {
             return;
         };
         let Some((total_ticks, idle_ticks)) = parse_cpu_counters(&raw) else {
@@ -80,7 +90,7 @@ impl SystemMetrics {
             if clock_went_back {
                 *last = None;
             }
-            let persist = last.is_none_or(|at| now.saturating_sub(at) >= 15 * 60);
+            let persist = last.is_none_or(|at| now.saturating_sub(at) >= CPU_HISTORY_PERSIST_INTERVAL_SECS);
             if persist {
                 *last = Some(now);
             }
@@ -97,6 +107,25 @@ impl SystemMetrics {
                     *self.last_persisted_at.lock().unwrap() = None;
                 }
             }
+        }
+    }
+
+    pub(crate) async fn flush(&self) {
+        let Some(path) = &self.database_path else {
+            return;
+        };
+        let snapshot: Vec<CpuSample> = {
+            let samples = self.cpu_samples.lock().unwrap();
+            if samples.is_empty() {
+                return;
+            }
+            samples.iter().cloned().collect()
+        };
+        if crate::storage::save_json_async(path, "system_cpu_history", &snapshot)
+            .await
+            .is_ok()
+        {
+            *self.last_persisted_at.lock().unwrap() = Some(unix_now());
         }
     }
 
@@ -132,7 +161,7 @@ impl SystemMetrics {
 
     /// Return the CPU utilization since the previous status request.
     pub(crate) fn cpu_realtime_percent(&self) -> Option<f64> {
-        let raw = fs::read_to_string("/proc/stat").ok()?;
+        let raw = read_proc_stat_first_line()?;
         let (total, idle) = parse_cpu_counters(&raw)?;
         let now = Instant::now();
         let mut previous = self.cpu_realtime_sample.lock().unwrap();

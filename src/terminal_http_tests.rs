@@ -10,6 +10,7 @@ struct Fixture {
     mihomo: Arc<MihomoManager>,
     security: Arc<Security>,
     dir: PathBuf,
+    _sr7410: crate::platform::ScopedSr7410Enable,
 }
 
 impl Fixture {
@@ -33,6 +34,7 @@ impl Fixture {
             mihomo,
             security,
             dir,
+            _sr7410: crate::platform::ScopedSr7410Enable::new(),
         }
     }
 

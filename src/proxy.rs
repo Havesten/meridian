@@ -72,7 +72,15 @@ impl AppState {
         let trimmed = new_pw.trim();
         validate_admin_password(trimmed)?;
         let hashed = hash_password(trimmed);
-        *self.admin_password_hash.write().unwrap() = hashed;
+        let mut stored_hash = self.admin_password_hash.write().unwrap();
+        if let Some(ref path) = self.state_path {
+            let saved = SavedState {
+                admin_password_hash: hashed.clone(),
+                ..SavedState::default()
+            };
+            save_state_atomic(path, &saved).map_err(|e| format!("保存新密码失败：{}", e))?;
+        }
+        *stored_hash = hashed;
         Ok(())
     }
 
