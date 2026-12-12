@@ -14,8 +14,8 @@ const AD_BLOCK_RECORD_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 const MAX_DATABASE_CONNECTIONS: usize = 2;
 const MAX_ASYNC_STORAGE_JOBS: usize = 4;
 const AD_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-const AD_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
-const AD_BATCH_MAX_SIZE: usize = 64;
+const AD_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(300);
+const AD_BATCH_MAX_SIZE: usize = 128;
 
 struct CachedConnection {
     connection: Connection,
@@ -333,6 +333,7 @@ pub struct AdBlockRecord {
 
 const MAX_AD_BLOCK_RECORDS: usize = 500;
 
+#[cfg(test)]
 pub fn append_ad_block_records(db_path: &Path, records: &[AdBlockRecord]) -> Result<(), String> {
     if records.is_empty() {
         return Ok(());
@@ -409,6 +410,7 @@ pub fn load_ad_block_records(db_path: &Path, limit: usize) -> Result<Vec<AdBlock
     })
 }
 
+#[cfg(test)]
 pub fn clear_ad_block_records(db_path: &Path) -> Result<(), String> {
     with_connection(db_path, |connection| {
         connection

@@ -14,8 +14,8 @@ fn audit_component_download_sources_are_fixed_to_the_catalog_release() {
         assert_eq!(
             release,
             format!(
-                "https://github.com/Havesten/meridian/releases/download/v{}/{}",
-                COMPONENT_VERSION, item.file
+                "https://github.com/Havesten/meridian/releases/download/{}/{}",
+                COMPONENT_RELEASE_TAG, item.file
             )
         );
         assert!(crate::project::allowed_download_url(

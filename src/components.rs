@@ -13,9 +13,10 @@ mod maintenance;
 mod uninstall;
 
 pub(super) const DOWNLOAD_BASE: &str = "https://oss-v1-sq1.fuukir.cn/DL/Meridian";
-// Manager-only releases continue to use this immutable, verified component
-// catalog and its installed paths until component binaries themselves change.
+// Component catalog version identifies the verified component binaries and
+// install paths; COMPONENT_RELEASE_TAG identifies the GitHub Release fallback.
 pub(super) const COMPONENT_VERSION: &str = "1.3";
+pub(super) const COMPONENT_RELEASE_TAG: &str = "v1.5.1";
 const OWNER: &str = "Meridian components v1\n";
 const MAX_ARTIFACT: u64 = 160 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * 1024;
@@ -297,7 +298,7 @@ fn component_download_urls(item: &Artifact) -> (String, String) {
     (
         format!("{DOWNLOAD_BASE}/components/{version}/{}", item.file),
         format!(
-            "{}/releases/download/v{version}/{}",
+            "{}/releases/download/{COMPONENT_RELEASE_TAG}/{}",
             crate::project::REPOSITORY_URL,
             item.file
         ),
@@ -701,7 +702,7 @@ pub(super) struct Components {
 }
 impl Components {
     pub(super) fn new(database: &Path) -> Self {
-        let (settings, error) =
+        let (mut settings, error) =
             match storage::load_json::<ComponentSettings>(database, "component_settings", None) {
                 Ok(s) => (s.unwrap_or_default(), None),
                 Err(_) => (
@@ -709,6 +710,9 @@ impl Components {
                     Some("组件配置读取失败，未自动启动组件".to_string()),
                 ),
             };
+        if settings.tun_settings.stack != "system" {
+            settings.tun_settings.stack = "system".into();
+        }
         let (tun_ownership, tun_error) = match storage::load_json::<Option<TunOwnership>>(
             database,
             "component_tun_ownership",
@@ -2213,7 +2217,7 @@ fn validate_tun(tun: &TunSettings) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         || name == "lo"
-        || !matches!(tun.stack.as_str(), "system" | "gvisor" | "mixed")
+        || tun.stack.as_str() != "system"
     {
         return Err("TUN 接口或网络栈设置无效".into());
     }

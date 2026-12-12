@@ -197,6 +197,7 @@ impl TrafficStore {
         })
     }
 
+    #[cfg(test)]
     pub fn record(&mut self, sample: TelemetrySample) -> Result<(), String> {
         self.record_clock_adjusted(sample, false)
     }

@@ -82,16 +82,6 @@ impl AdRulesRollback {
     }
 }
 
-struct AdTemporaryFiles(Vec<PathBuf>);
-
-impl Drop for AdTemporaryFiles {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MihomoSettings {
@@ -262,7 +252,6 @@ pub struct MihomoManager {
     pub(super) traffic: crate::traffic_runtime::TrafficMonitor,
     home: PathBuf,
     database_path: PathBuf,
-    settings_path: PathBuf,
     config_path: PathBuf,
     quanx_cache_path: PathBuf,
     settings: RwLock<MihomoSettings>,
@@ -404,7 +393,6 @@ impl MihomoManager {
             ),
             home,
             database_path,
-            settings_path,
             config_path,
             quanx_cache_path,
             settings: RwLock::new(settings),
@@ -571,13 +559,6 @@ impl MihomoManager {
         result
     }
 
-    pub async fn validate_ad_rules(&self, source: &str) -> Result<AdRulesReport, String> {
-        let _transition = self.transition.lock().await;
-        let (staged, report, _yaml) = self.prepare_ad_rules(source, None).await?;
-        let _ = fs::remove_file(staged);
-        Ok(report)
-    }
-
     pub async fn validate_ad_rules_with_proxy(
         &self,
         source: &str,
@@ -587,10 +568,6 @@ impl MihomoManager {
         let (staged, report, _yaml) = self.prepare_ad_rules(source, use_proxy).await?;
         let _ = fs::remove_file(staged);
         Ok(report)
-    }
-
-    pub async fn import_ad_rules(&self, source: &str) -> Result<AdRulesReport, String> {
-        self.import_ad_rules_with_options(source, None, false).await
     }
 
     pub async fn import_ad_rules_with_options(
@@ -891,12 +868,6 @@ impl MihomoManager {
         let next =
             serde_json::from_value(current).map_err(|_| "Mihomo 设置格式无效".to_string())?;
         self.apply_settings_unlocked(next, false).await
-    }
-
-    pub async fn apply_and_restart(&self, mut next: MihomoSettings) -> Result<(), String> {
-        let _transition = self.transition.lock().await;
-        next.enabled = true;
-        self.apply_settings_unlocked(next, true).await
     }
 
     async fn apply_settings_unlocked(
@@ -1289,6 +1260,7 @@ impl MihomoManager {
         }
     }
 
+    #[cfg(test)]
     pub async fn supervise_tick(&self, now_unix: u64) {
         self.supervise_tick_with_redirect_check(now_unix, true)
             .await;
@@ -2976,38 +2948,6 @@ fn running_probe_marker(line: &[u8], source_ports: &[u16]) -> bool {
         && source_ports
             .iter()
             .any(|port| message.contains(&format!(", SrcPort:0x{port:x}, ")))
-}
-
-async fn validate_with_binary(settings: &MihomoSettings, config_path: &Path) -> Result<(), String> {
-    validate_with_binary_timeout(settings, config_path, Duration::from_secs(90)).await
-}
-
-async fn validate_with_binary_timeout(
-    settings: &MihomoSettings,
-    config_path: &Path,
-    timeout: Duration,
-) -> Result<(), String> {
-    let mut command = Command::new(&settings.binary_path);
-    command
-        .arg("-t")
-        .arg("-d")
-        .arg(&settings.data_dir)
-        .arg("-f")
-        .arg(config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let status = tokio::time::timeout(timeout, command.status())
-        .await
-        .map_err(|_| "Mihomo 配置校验超时，保留现有配置".to_string())?
-        .map_err(|e| format!("运行 Mihomo 配置校验失败：{}", e))?;
-    if status.success() {
-        Ok(())
-    } else {
-        // Core diagnostics can echo provider URLs or authentication entries.
-        Err("Mihomo 配置校验未通过，已保留现有配置；请检查规则、订阅和运行设置".into())
-    }
 }
 
 fn ad_rules_file_path(settings: &MihomoSettings) -> PathBuf {

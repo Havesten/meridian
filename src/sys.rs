@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::IpAddr;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -48,28 +48,6 @@ pub fn raise_nofile_limit(target: u64) -> io::Result<u64> {
             return Err(io::Error::last_os_error());
         }
         Ok(new_cur)
-    }
-}
-
-/// Query Linux netfilter `SO_ORIGINAL_DST` on an accepted TCP stream (for iptables REDIRECT).
-pub fn get_original_dst_v4<T: AsRawFd>(sock: &T) -> io::Result<SocketAddrV4> {
-    const SO_ORIGINAL_DST: libc::c_int = 80;
-    unsafe {
-        let mut addr: libc::sockaddr_in = std::mem::zeroed();
-        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        let ret = libc::getsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_IP,
-            SO_ORIGINAL_DST,
-            &mut addr as *mut libc::sockaddr_in as *mut libc::c_void,
-            &mut len,
-        );
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-        let port = u16::from_be(addr.sin_port);
-        Ok(SocketAddrV4::new(ip, port))
     }
 }
 
@@ -908,10 +886,6 @@ pub fn disable_all_mihomo_redirects() -> Result<(), String> {
     })
 }
 
-pub fn is_mihomo_redirect_enabled(lan_if: &str) -> bool {
-    is_mihomo_redirect_enabled_checked(lan_if).unwrap_or(false)
-}
-
 pub fn is_mihomo_redirect_enabled_checked(lan_if: &str) -> Result<bool, String> {
     validate_lan_interface_name(lan_if)?;
     let enabled = capture_rule_snapshot("nat")?
@@ -928,24 +902,12 @@ pub fn is_mihomo_redirect_enabled_checked(lan_if: &str) -> Result<bool, String> 
     Ok(enabled)
 }
 
-pub fn disable_mihomo_redirect(_lan_if: &str) -> Result<(), String> {
-    disable_all_mihomo_redirects()
-}
-
 pub async fn disable_all_mihomo_redirects_async() -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), || {
         disable_ipv6_dns_guard();
         clear_capture_rules(false)
     })
     .await
-}
-
-pub async fn enable_mihomo_redirect_async(
-    lan_if: String,
-    dns_port: u16,
-    redir_port: u16,
-) -> Result<(), String> {
-    enable_mihomo_redirect_with_options_async(lan_if, dns_port, redir_port, Vec::new(), false).await
 }
 
 pub async fn enable_mihomo_redirect_with_options_async(
@@ -963,14 +925,6 @@ pub async fn enable_mihomo_redirect_with_options_async(
 
 /// Repair firmware-removed or incomplete owned rules without restarting a core.
 /// Check and repair share the same mutation lock as ordinary capture changes.
-pub async fn ensure_mihomo_redirect_async(
-    lan_if: String,
-    dns_port: u16,
-    redir_port: u16,
-) -> Result<(), String> {
-    ensure_mihomo_redirect_with_options_async(lan_if, dns_port, redir_port, Vec::new(), false).await
-}
-
 pub async fn ensure_mihomo_redirect_with_options_async(
     lan_if: String,
     dns_port: u16,
@@ -1027,6 +981,7 @@ fn normalize_capture_rule(rule: Vec<String>) -> Vec<String> {
     normalized
 }
 
+#[cfg(test)]
 fn mihomo_redirect_snapshot_complete(
     nat: &str,
     filter: &str,
@@ -1152,6 +1107,7 @@ pub async fn is_mihomo_redirect_enabled_cached_async(lan_if: String) -> Result<b
     is_mihomo_redirect_enabled_async(lan_if).await
 }
 
+#[cfg(test)]
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || {
         enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port, &[], false)
@@ -1320,16 +1276,6 @@ fn enable_mihomo_redirect_unlocked(
     Ok(())
 }
 
-/// Query kernel iptables to check if the `MERIDIAN_NATIVE` chain is currently active.
-pub fn is_tproxy_enabled() -> bool {
-    capture_rule_snapshot("nat")
-        .unwrap_or_default()
-        .lines()
-        .take(MAX_CAPTURE_RULES)
-        .filter_map(capture_rule_tokens)
-        .any(|rule| rule[1] == "PREROUTING" && targets_capture_chain(&rule, "MERIDIAN_NATIVE"))
-}
-
 /// Cleanly remove all MERIDIAN_NATIVE transparent proxy iptables rules (idempotent, safe to call anytime).
 pub fn disable_tproxy(_lan_if: &str) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || clear_capture_rules(true))
@@ -1339,91 +1285,6 @@ pub async fn disable_tproxy_async(_lan_if: String) -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), || clear_capture_rules(true)).await
 }
 
-/// Install incremental, LAN-only transparent proxy rules:
-/// - Only intercepts `lan_if` UDP/53 -> Fake-IP DNS (`dns_port`)
-/// - Only redirects `lan_if` TCP to `198.19.240.0/20` (Fake-IP pool) -> `tcp_port`
-/// - Rejects UDP/443 (QUIC) to `198.19.240.0/20` so browsers fall back to TCP/443
-///   Unmatched domains receive real IPs from DNS and flow 100% through stock FFE hardware offload.
-pub fn enable_tproxy(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
-    capture_mutation_with(capture_mutation_lock(), || {
-        enable_tproxy_unlocked(lan_if, dns_port, tcp_port)
-    })
-}
-
-fn enable_tproxy_unlocked(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<(), String> {
-    validate_existing_lan_interface(lan_if)?;
-    clear_capture_rules(true)?;
-
-    let dns_p = dns_port.to_string();
-    let tcp_p = tcp_port.to_string();
-
-    if !run_iptables(&["-t", "nat", "-N", "MERIDIAN_NATIVE"]) {
-        return Err("创建 iptables 链 MERIDIAN_NATIVE 失败（需要 root 权限）".to_string());
-    }
-    let ok = run_iptables(&[
-        "-t",
-        "nat",
-        "-A",
-        "MERIDIAN_NATIVE",
-        "-p",
-        "udp",
-        "--dport",
-        "53",
-        "-j",
-        "REDIRECT",
-        "--to-ports",
-        &dns_p,
-    ]) && run_iptables(&[
-        "-t",
-        "nat",
-        "-A",
-        "MERIDIAN_NATIVE",
-        "-p",
-        "tcp",
-        "-d",
-        "198.19.240.0/20",
-        "-j",
-        "REDIRECT",
-        "--to-ports",
-        &tcp_p,
-    ]) && run_iptables(&[
-        "-t",
-        "nat",
-        "-I",
-        "PREROUTING",
-        "1",
-        "-i",
-        lan_if,
-        "-j",
-        "MERIDIAN_NATIVE",
-    ]);
-
-    if !ok {
-        return Err(match clear_capture_rules(true) {
-            Ok(()) => "写入 iptables 透明代理规则失败，变更已清理".into(),
-            Err(error) => format!("写入 iptables 透明代理规则失败；清理失败：{error}"),
-        });
-    }
-
-    // Best-effort QUIC fallback for Fake-IP range only
-    let _ = run_iptables(&[
-        "-I",
-        "FORWARD",
-        "1",
-        "-i",
-        lan_if,
-        "-p",
-        "udp",
-        "-d",
-        "198.19.240.0/20",
-        "--dport",
-        "443",
-        "-j",
-        "REJECT",
-    ]);
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "sys_firewall_tests.rs"]
 mod firewall_tests;
@@ -1431,6 +1292,7 @@ mod firewall_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_is_lan_ipv4() {

@@ -81,6 +81,7 @@ impl SharedOutcome {
         }
     }
 
+    #[cfg(test)]
     fn into_legacy(self) -> Outcome {
         (
             self.code,
@@ -107,6 +108,7 @@ impl Operation {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn wait(&self, budget: Duration) -> Outcome {
         self.wait_shared(budget).await.into_legacy()
     }
@@ -255,6 +257,7 @@ impl Operations {
         let _all_running_slots = self.slots.acquire_many(MAX_RUNNING).await;
     }
 
+    #[cfg(test)]
     pub(super) fn poll(&self, owner: &str, id: &str) -> Outcome {
         self.poll_shared(owner, id).into_legacy()
     }

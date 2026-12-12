@@ -83,18 +83,6 @@ impl AppState {
         *stored_hash = hashed;
         Ok(())
     }
-
-    pub fn persist_state(&self) {
-        if let Some(ref path) = self.state_path {
-            let saved = SavedState {
-                admin_password_hash: self.admin_password_hash.read().unwrap().clone(),
-                ..SavedState::default()
-            };
-            if let Err(e) = save_state_atomic(path, &saved) {
-                eprintln!("[state] save {} failed: {}", path, e);
-            }
-        }
-    }
 }
 
 fn validate_admin_password(trimmed: &str) -> Result<(), String> {

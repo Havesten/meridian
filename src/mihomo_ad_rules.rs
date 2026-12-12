@@ -73,10 +73,6 @@ pub fn validate_source_url(source: &str) -> Result<reqwest::Url, String> {
 const PROXY_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn download(source: &str) -> Result<Vec<u8>, String> {
-    download_with_proxy(source, None).await
-}
-
 pub async fn download_with_proxy(source: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, String> {
     let url = validate_source_url(source)?;
     let host = url.host_str().unwrap();

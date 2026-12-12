@@ -2,7 +2,7 @@
 
 面向 Linux AArch64 路由器的轻量级网络管理面板，采用 Rust 构建为静态 musl 单文件程序，通过本机控制接口管理精简版 Mihomo 核心。
 
-- 当前版本：**v1.5.0**（组件版本：**v1.3**）
+- 当前版本：**v1.5.1**（组件版本：**v1.3**）
 - 项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)
 
 ## 特性

@@ -236,10 +236,12 @@ impl TrafficMonitor {
         }
     }
 
+    #[cfg(test)]
     pub fn record(&self, sample: TelemetrySample) {
         self.record_on_storage(sample, storage_lease(&self.path));
     }
 
+    #[cfg(test)]
     fn record_on_storage(&self, sample: TelemetrySample, storage: Result<StorageLease, String>) {
         self.record_ordered_on_storage(sample, storage, None);
     }
@@ -491,6 +493,7 @@ async fn record_sample_async(
     }
 }
 
+#[cfg(test)]
 fn record_sample(monitor: &TrafficMonitor, core: Option<(String, Counters)>, at_unix: u64) {
     record_sample_with_stamp(monitor, core, at_unix, None);
 }

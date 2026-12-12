@@ -172,6 +172,7 @@ pub struct MihomoOverview {
     pub node_count: Option<usize>,
     pub group_count: Option<usize>,
     pub connection_count: usize,
+    #[cfg(test)]
     #[serde(skip_serializing)]
     pub connections: Vec<RuntimeConnection>,
     pub traffic: RuntimeTraffic,
@@ -981,6 +982,7 @@ impl MihomoManager {
             node_count: known.map(|runtime| runtime.nodes.len()),
             group_count: known.map(|runtime| runtime.groups.len()),
             connection_count: snapshot.traffic.connections,
+            #[cfg(test)]
             connections: Vec::new(),
             traffic: snapshot.traffic.clone(),
         })
@@ -1269,6 +1271,7 @@ fn runtime_view(settings: &MihomoSettings, proxies: &Value, providers: &Value) -
     }
 }
 
+#[cfg(test)]
 fn traffic_view(connections: &Value) -> RuntimeTraffic {
     RuntimeTraffic {
         upload_total: connections["uploadTotal"].as_u64().unwrap_or_default(),
