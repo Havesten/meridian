@@ -1,53 +1,29 @@
-# Meridian 1.3.3
+# Meridian
 
-Meridian 是面向 Linux AArch64 路由器的网络管理工具，提供代理服务、分流策略、流量统计与访问控制。
+面向 Linux AArch64 路由器的轻量级网络管理面板，采用 Rust 构建为静态 musl 单文件程序，通过本机控制接口管理精简版 Mihomo 核心。
 
-采用 Rust 构建，以静态 musl 程序发布，通过本机控制接口管理独立部署的 Mihomo 核心。
+- 当前版本：**v1.5.0**（组件版本：**v1.3**）
+- 项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)
 
-管理程序版本为 1.3.3，组件版本仍为 1.2。更新管理程序保留已安装组件及其启停、自启配置。1.3.3 全面优化性能与资源占用：调优 Go 组件 GC/内存上限并去重 QUIC 健康检查、缓存广告策略状态并零分配过滤日志流、降低防火墙轮询与日志器 fork 开销、移除遗留代理死代码与冗余依赖、支持 Web HTTP Keep-Alive/gzip/ETag 缓存、优化 SQLite 索引与后台采样分配，并修复 Web 服务异常退出时的自愈重启。
+## 特性
 
-项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)。
-
-## 功能
-
-- 代理服务：核心管理、订阅节点、策略组与 DNS 配置。
-- 策略管理：Quantumult X 配置导入、规则源刷新与域名分流推演。Quantumult X、广告策略及各额外规则源可独立启停。
-- 网络接管：选择 LAN 接口，配置 IPv4 TCP、DNS 接管与域名拦截。
-- 运行监测：24 小时 CPU 平均占用、可用温度传感器读数、内存、活动连接、流量历史与脱敏诊断。
-- 访问控制：HTTPS、登录保护、设备访问策略与 Web SSH。
-- 系统维护：SQLite 配置存储、定时更新、日志维护、程序缓存清理、恢复默认与任务恢复。
-- 版本更新：通过代理或直连获取 GitHub Release，支持程序校验、安装及回退。
-- 组件管理：基础代理、QUIC 与 TUN 可分别下载、启停、卸载和设置开机自启；安装空间按组件文件大小加 8 MiB 预留计算，连接明细按需加载。
-
-## 使用说明
-
-LAN 透明接管仅支持 IPv4 TCP 与 DNS。其他 UDP 和 IPv6 不在接管范围。独立代理流量累计需配套核心支持，见 [核心扩展说明](tools/mihomo-traffic/README.md)。
-
-接管配置已开启但防火墙规则丢失或不完整时，再次开启会核验并恢复规则，无需重启核心；规则完整时保留现有连接和规则计数。
-
-域名分流推演基于当前配置，不发起测试连接。IP、端口及进程等条件标记为未评估，结果不代表实际连接命中。
-
-网页更新从官方 GitHub Release 获取匹配架构的程序，校验大小、SHA-256、格式及版本，完成后由管理员确认安装。默认使用已配置的下载代理；未配置时使用本机 Mihomo。可切换直连，代理失败时不自动改用直连。
-
-更新需配套服务脚本支持。安装前保留原程序并备份数据库，失败时尝试恢复。网页更新仅替换 Meridian，核心扩展与服务脚本需单独部署。
-
-组件模式需先下载并启用基础代理组。QUIC 组提供 Hysteria2 与 TUIC，未安装或未运行时对应节点不可用；TUN 组提供独立的网络接管入口，与 LAN 重定向互斥。辅助组件依赖基础组，开机自启也需先启用基础组的开机自启。首次启用基础组会切换核心；仅下载组件不会切换现有服务。
-
-组件可安装到现有的可写、可执行持久目录，例如 U 盘或插件存储。程序在所选目录中创建专用子目录，保留已有文件；临时存储或挂载发生变化时拒绝安装。目录中已有完整组件时，先校验大小与 SHA-256，通过后直接复用，不再要求为重复下载预留空间；缓存失效时提示重新检查。新下载仍需足够的文件空间与预留空间。组件优先从固定 OSS HTTPS 下载源获取；仅在该文件返回 404 或 410 时，改从官方 GitHub 对应版本 Release 获取同名资产，保持用户所选的代理或直连方式。下载继续校验大小、SHA-256、静态可执行格式和组件身份；连接或校验失败不会改用直连。构建与上传路径见 [组件说明](tools/mihomo-components/README.md)。
-
-组件下载依次显示下载、保存、校验与安装状态。保存和校验在独立存储任务中执行，慢速 U 盘写入期间仍可查询进度；只有安装完成后才显示完成状态。卸载前须停止目标组件；卸载基础代理组还须停止 QUIC、TUN 和 LAN 接管，并关闭 QUIC、TUN 的开机自启。卸载需先查看页面警告，再确认弹窗，仅删除所选组件的程序文件并关闭其开机自启，保留共享数据与配置；卸载基础代理组后不会自动启用旧核心。
-
-设置页的“程序维护”提供“清除程序缓存”和“恢复默认”，均需先查看影响说明，再确认弹窗。清除缓存仅检查 Meridian 已记录的组件安装目录，删除归属明确的下载残留和未使用的旧组件文件，保留已安装或正在运行的组件、配置、账号、订阅、规则与统计。恢复默认会重置 DNS、路由、拦截及定时设置，清空订阅、规则源、策略组和导入缓存，停止代理、LAN 接管与组件，并关闭组件自启。登录与公网安全设置、代理账号、LAN 接口、程序及数据路径和已安装组件保留；自定义广告规则文件保留但停用。
-
-温度检测内置 Linux thermal、hwmon、旧式 hwmon/device 及 SR7410 的厂商温度接口。优先显示 CPU 或 SoC 温度，其他可用传感器标为设备温度；故障、停用、无线、电池及环境传感器不会作为主温度。检测在后台执行并缓存 10 秒，未发现有效读数时显示“未检测到”。
+- **代理与分流**：订阅与策略组管理、节点批量测速、活动连接查看与断开、Quantumult X 规则导入、定时广告规则更新、域名分流推演。
+- **轻量核心组件（v1.3）**：
+  - **基础代理组（`base`）**：原生内置常用协议及 Hysteria2 / TUIC，深度裁剪并经 UPX 压缩，ARM64 仅约 5.4 MiB。
+  - **TUN 组（`tun`，可选）**：基于内核 `system` 栈的虚拟网卡接管，与 LAN 透明重定向互斥，ARM64 仅约 4.9 MiB。
+  - 默认使用精简 `country-lite.mmdb`（约 400 KB），无需大型 GeoIP / ASN 数据库。
+- **网络接管与防护**：LAN 接口 IPv4 TCP/DNS 透明接管、局域网设备绕过（IPv4/MAC）、IPv6 DNS 泄漏防护、域名拦截。
+- **运行监测与维护**：CPU/内存/温度监测、流量统计、脱敏日志与连通性自检、配置备份恢复、缓存清理、GitHub Release 在线校验更新与回退。
+- **安全与适配**：HTTPS 隐藏入口与登录保护；ZTE SR7410 专属功能（访问防护、Web SSH 等）由设置页总开关控制，默认关闭，通用 Linux AArch64 设备开箱可用。
 
 ## 运行要求
 
-需要 root 权限、iptables 及相应内核网络功能。Web SSH、访问控制和服务管理依赖设备固件与本机服务。SR7410 已完成适配；其他 Linux AArch64 路由器需验证接口、防火墙和服务配置。
+- Linux AArch64 设备（需 `root` 权限与 `iptables`；可选 `ip6tables`、`/dev/net/tun`）。
+- 配套服务脚本见 [scripts/meridian.sh](scripts/meridian.sh)，公网访问防护脚本见 [scripts/router-access.sh](scripts/router-access.sh)。
 
 ## 构建
 
-构建环境为 Linux 或 WSL/Ubuntu。安装 Rust 工具链，确保 `rust-lld` 在 PATH 中，然后执行：
+在 Linux 或 WSL/Ubuntu 环境中安装 Rust 工具链并确保 `rust-lld` 在 `PATH` 中：
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
@@ -55,10 +31,8 @@ sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 sh ./scripts/build-router-release.sh "$PWD/target/router-release"
 ```
 
-产物包括 `meridian`、发布资产 `meridian-linux-arm64` 与校验清单 `SHA256SUMS`。将发布资产和校验清单上传至正式 GitHub Release 后，可通过网页检查和下载。Mihomo 核心需单独部署，并配置可执行文件路径与数据目录。
+产物包含静态可执行文件 `meridian-linux-arm64` 与校验文件 `SHA256SUMS`。核心组件及扩展说明见 [tools/mihomo-components/README.md](tools/mihomo-components/README.md) 与 [tools/mihomo-traffic/README.md](tools/mihomo-traffic/README.md)。
 
 ## 许可证
 
-Meridian 以 [GNU GPL v3（GPL-3.0-only）](LICENSE) 发布。
-
-Mihomo 核心及本仓库提供的核心补丁遵循 GNU GPL v3，来源、修改与重建方式见 [核心扩展目录](tools/mihomo-traffic/README.md)。第三方组件适用各自许可证。
+本项目及核心补丁均以 [GNU GPL v3（GPL-3.0-only）](LICENSE) 发布。第三方组件适用各自许可证。
