@@ -4,8 +4,8 @@ use std::io::Read;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-const AD_BLOCK_PROVIDER: &str = "__zxproxy_ads";
-const AD_BLOCK_RULE_MATCH: &str = "ruleset(__zxproxy_ads)";
+const AD_BLOCK_PROVIDER: &str = "__meridian_ads";
+const AD_BLOCK_RULE_MATCH: &str = "ruleset(__meridian_ads)";
 const MAX_AD_LOG_LINE: usize = 16 * 1024;
 const MAX_AD_LOG_BUFFER: usize = 256 * 1024;
 const MAX_CONTROLLER_BYTES: usize = 8 * 1024 * 1024;
@@ -1107,7 +1107,6 @@ impl MihomoManager {
         {
             return Err("找不到已保存的订阅".into());
         }
-        self.component_refresh_quic_provider(name).await?;
         self.invalidate_runtime_cache();
         let result = self
             .controller_request(
@@ -1287,24 +1286,24 @@ mod tests {
     #[test]
     fn ad_block_log_parser_keeps_only_the_dedicated_reject_provider_and_host() {
         let accepted = serde_json::json!({
-            "message":"[TCP] 192.168.5.20:51000 --> Ads.Example.com:443 match RuleSet(__zxproxy_ads) using REJECT"
+            "message":"[TCP] 192.168.5.20:51000 --> Ads.Example.com:443 match RuleSet(__meridian_ads) using REJECT"
         });
         let record = parse_ad_block_log_line(accepted.to_string().as_bytes()).unwrap();
         assert_eq!(record.host, "ads.example.com");
 
         for message in [
             "[TCP] 192.168.5.20:51000 --> example.com:443 match RuleSet(other) using REJECT",
-            "[TCP] 192.168.5.20:51000 --> example.com:443 match RuleSet(__zxproxy_ads) using DIRECT",
-            "[TCP] 192.168.5.20:51000 --> example.com:443 match RuleSet(__zxproxy_ads) using REJECT-DROP",
-            "[TCP] 192.168.5.20:51000 --> example.com:443 match DomainSuffix(__zxproxy_ads) using REJECT",
-            "[TCP] 192.168.5.20:51000 --> bad host:443 match RuleSet(__zxproxy_ads) using REJECT",
+            "[TCP] 192.168.5.20:51000 --> example.com:443 match RuleSet(__meridian_ads) using DIRECT",
+            "[TCP] 192.168.5.20:51000 --> example.com:443 match RuleSet(__meridian_ads) using REJECT-DROP",
+            "[TCP] 192.168.5.20:51000 --> example.com:443 match DomainSuffix(__meridian_ads) using REJECT",
+            "[TCP] 192.168.5.20:51000 --> bad host:443 match RuleSet(__meridian_ads) using REJECT",
         ] {
             let line = serde_json::json!({"message":message}).to_string();
             assert!(parse_ad_block_log_line(line.as_bytes()).is_none(), "{message}");
         }
         // Payload-only structured events and case-insensitive provider names still match.
         let payload_event = serde_json::json!({
-            "payload": "[UDP] 192.168.5.20:51001 --> Track.Example.com:443 match RuleSet(__ZXPROXY_ADS) using REJECT"
+            "payload": "[UDP] 192.168.5.20:51001 --> Track.Example.com:443 match RuleSet(__MERIDIAN_ADS) using REJECT"
         });
         let record = parse_ad_block_log_line(payload_event.to_string().as_bytes()).unwrap();
         assert_eq!(record.host, "track.example.com");

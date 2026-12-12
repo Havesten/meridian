@@ -1,5 +1,5 @@
 [package]
-name = "zxproxy-web-ssh-shell"
+name = "meridian-web-ssh-shell"
 version = "0.1.0"
 edition = "2021"
 publish = false

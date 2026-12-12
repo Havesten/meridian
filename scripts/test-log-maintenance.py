@@ -8,7 +8,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICE = ROOT / "scripts" / "zxproxy.sh"
+SERVICE = ROOT / "scripts" / "meridian.sh"
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 
@@ -26,11 +26,11 @@ def main():
         root = Path(temporary) / "router"
         logs = root / "logs"
         logs.mkdir(parents=True)
-        script = Path(temporary) / "zxproxy.sh"
+        script = Path(temporary) / "meridian.sh"
         source = SERVICE.read_text(encoding="utf-8")
-        source = source.replace('DIR="/Plugin/zxproxy"', f'DIR="{root}"', 1)
+        source = source.replace('DIR="/Plugin/meridian"', f'DIR="{root}"', 1)
         source = source.replace(
-            'LOG_DIR="/mnt/usb1_1/zxproxy/logs"', f'LOG_DIR="{logs}"', 1
+            'LOG_DIR="/mnt/usb1_1/meridian/logs"', f'LOG_DIR="{logs}"', 1
         )
         script.write_text(source, encoding="utf-8")
         script.chmod(0o755)

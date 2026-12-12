@@ -30,7 +30,7 @@ pub async fn providers(manager: &MihomoManager) -> Value {
     }
     let ad = manager.ad_rules_status();
     if ad.installed {
-        let v = &core["providers"]["__zxproxy_ads"];
+        let v = &core["providers"]["__meridian_ads"];
         items.push(json!({"name":"广告策略","enabled":ad.enabled,"rule_count":v["ruleCount"].as_u64().or(Some(ad.rule_count as u64)),"updated_at":v["updatedAt"].as_str().filter(|s|s.len()<=40),"kind":"ad","refreshable":false,"error":""}));
     }
     json!({"ok":true,"providers":items,"error":error})

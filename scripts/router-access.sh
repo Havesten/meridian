@@ -5,16 +5,16 @@ umask 077
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 BASE=/Plugin/sr7410-ssh
-POLICY=/Plugin/zxproxy/access.conf
-CONFIG=/Plugin/zxproxy/mihomo/config.yaml
+POLICY=/Plugin/meridian/access.conf
+CONFIG=/Plugin/meridian/mihomo/config.yaml
 PIDFILE=/var/sr7410-access.pid
 LOCK=/var/sr7410-access.apply.lock
-PAUSED=/var/zxproxy-proxy-wan.paused
+PAUSED=/var/meridian-proxy-wan.paused
 PROC=/proc
 SSH_PID=/var/sr7410-ssh/dropbear.pid
 WAN=ppp0
-CHAIN=ZXACCESS
-NAT=ZXAC_NAT
+CHAIN=MERIDIAN_ACCESS
+NAT=MERIDIAN_AC_NAT
 fail() { echo 'Access policy validation or firewall operation failed' >&2; exit 1; }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 port() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
@@ -100,7 +100,7 @@ load_policy() {
     [ "$PROXY_WAN" = 0 ] || [ "$AUTH_READY" = 0 ] || [ "$PROXY_PAUSED" = 1 ] || PROXY_EFFECTIVE=1
 }
 
-current_child() { "$1" -S "$CHAIN" 2>/dev/null | awk '$1=="-A" && $2=="ZXACCESS" && $3=="-j" && $4~/^ZXAC_[AB]$/ {print $4; exit}'; }
+current_child() { "$1" -S "$CHAIN" 2>/dev/null | awk -v ch="$CHAIN" '$1=="-A" && $2==ch && $3=="-j" && $4~/^MERIDIAN_AC_[AB]$/ {print $4; exit}'; }
 prepare_family() {
     fw=$1; child=$2; family=$3
     "$fw" -N "$CHAIN" 2>/dev/null || "$fw" -S "$CHAIN" >/dev/null 2>&1 || return 1
@@ -129,8 +129,8 @@ activate_family() {
 apply_rules() {
     load_policy || return 1
     old4=$(current_child iptables); old6=$(current_child ip6tables)
-    case "$old4" in ZXAC_A) next4=ZXAC_B;; *) next4=ZXAC_A;; esac
-    case "$old6" in ZXAC_A) next6=ZXAC_B;; *) next6=ZXAC_A;; esac
+    case "$old4" in MERIDIAN_AC_A) next4=MERIDIAN_AC_B;; *) next4=MERIDIAN_AC_A;; esac
+    case "$old6" in MERIDIAN_AC_A) next6=MERIDIAN_AC_B;; *) next6=MERIDIAN_AC_A;; esac
     prepare_family iptables "$next4" 4 || return 1
     prepare_family ip6tables "$next6" 6 || return 1
     activate_family ip6tables "$next6" "$old6" || return 1

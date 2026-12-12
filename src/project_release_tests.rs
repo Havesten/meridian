@@ -48,8 +48,8 @@ fn asset(name: &str, digest: Option<&str>) -> serde_json::Value {
 
 #[test]
 fn stable_versions_and_release_display_compare_numerically() {
-    assert_eq!(version(), "1.4");
-    assert_eq!(numeric_version("v1.4.0"), numeric_version(version()));
+    assert_eq!(version(), "1.5");
+    assert_eq!(numeric_version("v1.5.0"), numeric_version(version()));
     assert!(numeric_version(version()) > numeric_version("1.2.0"));
     assert!(numeric_version(version()) > numeric_version("1.1"));
     assert_eq!(numeric_version("v1.1.0"), numeric_version("1.1"));

@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "version": "1.2",
+  "version": "1.3",
   "artifacts": [
     {
       "id": "base",
       "arch": "amd64",
       "file": "meridian-base-linux-amd64",
-      "size_bytes": 28057726,
-      "sha256": "d976e3b4cd44e1fccfaea6724d86a111c4ae17a8a8291950f04167df913c1336",
-      "core_version": "v1.19.34-meridian.4-base",
+      "size_bytes": 6855916,
+      "sha256": "40e9d7dcf6651d4f2feb91c9a327d4394f0eadf0eccb06110218a1add6b8b62b",
+      "core_version": "v1.19.34-meridian.5-base",
       "capabilities": [
         "http",
         "socks5",
@@ -20,7 +20,8 @@
         "vless",
         "trojan",
         "anytls",
-        "quic-bridge-client-v1",
+        "hysteria2",
+        "tuic",
         "low-memory"
       ],
       "tags": [
@@ -35,9 +36,9 @@
       "id": "base",
       "arch": "arm64",
       "file": "meridian-base-linux-arm64",
-      "size_bytes": 25165950,
-      "sha256": "a1fac69f530fc216aedd0d9fa9ef6c592c42d0aab786b49a46535f61473427e3",
-      "core_version": "v1.19.34-meridian.4-base",
+      "size_bytes": 5610300,
+      "sha256": "d479b97a1fe708b32834c0d47f1c40f843ed20f30d1cbead377655162d8a14e0",
+      "core_version": "v1.19.34-meridian.5-base",
       "capabilities": [
         "http",
         "socks5",
@@ -49,53 +50,8 @@
         "vless",
         "trojan",
         "anytls",
-        "quic-bridge-client-v1",
-        "low-memory"
-      ],
-      "tags": [
-        "with_low_memory",
-        "no_tailscale",
-        "no_easytier",
-        "no_zerotier",
-        "no_fake_tcp"
-      ]
-    },
-    {
-      "id": "quic",
-      "arch": "amd64",
-      "file": "meridian-quic-linux-amd64",
-      "size_bytes": 24322174,
-      "sha256": "c02b85872f1ac872b8849f54d9e96c88ef78d8290894a4cd2e45dca391953abc",
-      "core_version": "v1.19.34-meridian.4-quic",
-      "capabilities": [
         "hysteria2",
         "tuic",
-        "quic-bridge-server-v1",
-        "tcp",
-        "udp",
-        "low-memory"
-      ],
-      "tags": [
-        "with_low_memory",
-        "no_tailscale",
-        "no_easytier",
-        "no_zerotier",
-        "no_fake_tcp"
-      ]
-    },
-    {
-      "id": "quic",
-      "arch": "arm64",
-      "file": "meridian-quic-linux-arm64",
-      "size_bytes": 22544510,
-      "sha256": "46a5537c4eafe72824b1c37381124794f19f92bfde184e156e5c97c939001d45",
-      "core_version": "v1.19.34-meridian.4-quic",
-      "capabilities": [
-        "hysteria2",
-        "tuic",
-        "quic-bridge-server-v1",
-        "tcp",
-        "udp",
         "low-memory"
       ],
       "tags": [
@@ -110,14 +66,12 @@
       "id": "tun",
       "arch": "amd64",
       "file": "meridian-tun-linux-amd64",
-      "size_bytes": 29036670,
-      "sha256": "4fcc42a14741ce017d2cb4baf5aa136943d2d3cb32962ee776100e8ceb560e20",
-      "core_version": "v1.19.34-meridian.4-tun",
+      "size_bytes": 6267064,
+      "sha256": "f48e0eebe41b81255e762ca4424374d8b0869626e7c23b346ed2715b56387259",
+      "core_version": "v1.19.34-meridian.5-tun",
       "capabilities": [
         "tun",
         "tun-system",
-        "tun-gvisor",
-        "tun-mixed",
         "socks5",
         "direct",
         "reject",
@@ -128,22 +82,19 @@
         "no_tailscale",
         "no_easytier",
         "no_zerotier",
-        "no_fake_tcp",
-        "with_gvisor"
+        "no_fake_tcp"
       ]
     },
     {
       "id": "tun",
       "arch": "arm64",
       "file": "meridian-tun-linux-arm64",
-      "size_bytes": 27000958,
-      "sha256": "13fdcaf8bcb728639e50660d45ebbb6f9e4b00be94126951b2c7b8010c634079",
-      "core_version": "v1.19.34-meridian.4-tun",
+      "size_bytes": 5130452,
+      "sha256": "a50fe2be27d93ff5aeee866aba5070cb5cbb519651ea6b4f45963e997dbe898e",
+      "core_version": "v1.19.34-meridian.5-tun",
       "capabilities": [
         "tun",
         "tun-system",
-        "tun-gvisor",
-        "tun-mixed",
         "socks5",
         "direct",
         "reject",
@@ -154,8 +105,7 @@
         "no_tailscale",
         "no_easytier",
         "no_zerotier",
-        "no_fake_tcp",
-        "with_gvisor"
+        "no_fake_tcp"
       ]
     }
   ]

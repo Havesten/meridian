@@ -25,22 +25,22 @@ fn audit_component_download_sources_are_fixed_to_the_catalog_release() {
 }
 
 #[test]
-fn audit_component_manager_update_accepts_unchanged_v12_install_records() {
-    assert_eq!(COMPONENT_VERSION, "1.2");
+fn audit_component_manager_update_accepts_unchanged_v13_install_records() {
+    assert_eq!(COMPONENT_VERSION, "1.3");
     for id in IDS {
         let item = artifact(id).unwrap();
         let directory = Path::new("/mnt/component-fixture");
         let expected = directory
             .join("meridian-components")
             .join(id)
-            .join(format!("1.2-{}", &item.sha256[..16]))
+            .join(format!("1.3-{}", &item.sha256[..16]))
             .join(&item.file);
         let installed = Installed {
             directory: directory.to_string_lossy().into_owned(),
             binary_path: expected.to_string_lossy().into_owned(),
             size_bytes: item.size_bytes,
             sha256: item.sha256.clone(),
-            version: "1.2".into(),
+            version: "1.3".into(),
             core_version: item.core_version.clone(),
             mount: MountIdentity {
                 point: "/mnt".into(),
@@ -70,7 +70,7 @@ fn audit_component_manager_update_accepts_unchanged_v12_install_records() {
             "manager updates must not weaken digest binding"
         );
         let mut changed = installed.clone();
-        changed.binary_path = expected.to_string_lossy().replace("1.2-", "1.2.1-");
+        changed.binary_path = expected.to_string_lossy().replace("1.3-", "1.3.1-");
         assert!(installed_record_path(&changed).is_err());
     }
 }
@@ -317,7 +317,7 @@ fn audit_verified_component_cache_does_not_require_download_headroom() {
 fn audit_component_cache_requires_owned_directories_and_matching_file_content() {
     let temp = AuditTemp::new();
     let guard = temp.guard();
-    let mut item = artifact("quic").unwrap();
+    let mut item = artifact("tun").unwrap();
     let bytes = b"verified component cache fixture";
     item.size_bytes = bytes.len() as u64;
     item.sha256 =
@@ -355,14 +355,14 @@ fn audit_component_cache_rejects_links_at_every_managed_path() {
     use std::os::unix::fs::symlink;
     for linked in [
         "meridian-components",
-        "quic",
+        "tun",
         "version",
         ".meridian-owner",
         "binary",
     ] {
         let temp = AuditTemp::new();
         let guard = temp.guard();
-        let mut item = artifact("quic").unwrap();
+        let mut item = artifact("tun").unwrap();
         let bytes = b"verified cache link fixture";
         item.size_bytes = bytes.len() as u64;
         item.sha256 =
@@ -379,7 +379,7 @@ fn audit_component_cache_rejects_links_at_every_managed_path() {
         assert!(cached_component_matches(&guard, &item));
         let path = match linked {
             "meridian-components" => root,
-            "quic" => group,
+            "tun" => group,
             "version" => version,
             ".meridian-owner" => root.join(linked),
             _ => destination,
@@ -446,7 +446,7 @@ async fn audit_component_download_stream_reports_bytes_during_a_locked_transitio
         .iter()
         .all(|item| item["download"].is_null()));
     let (response, server) = audit_component_slow_stream(false).await;
-    let mut item = artifact("quic").unwrap();
+    let mut item = artifact("tun").unwrap();
     item.size_bytes = 4096;
     item.sha256 = crate::web_security::hex(
         ring::digest::digest(&ring::digest::SHA256, &[0x5a; 4096]).as_ref(),
@@ -456,7 +456,7 @@ async fn audit_component_download_stream_reports_bytes_during_a_locked_transitio
     let write_path = path.clone();
     let download = tokio::spawn(async move {
         let _transition = worker.transition.lock().await;
-        let progress = DownloadAttempt::new(&worker.components, "quic", item.size_bytes);
+        let progress = DownloadAttempt::new(&worker.components, "tun", item.size_bytes);
         let mut file = File::create(write_path).unwrap();
         let result = receive_component(response, &mut file, &item, &progress, || Ok(())).await;
         progress.finish(&result);
@@ -473,7 +473,7 @@ async fn audit_component_download_stream_reports_bytes_during_a_locked_transitio
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["id"] == "quic")
+            .find(|item| item["id"] == "tun")
             .unwrap();
         if component["download"]["phase"] == "downloading" {
             let bytes = component["download"]["received_bytes"].as_u64().unwrap();
@@ -495,7 +495,7 @@ async fn audit_component_download_stream_reports_bytes_during_a_locked_transitio
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["id"] == "quic")
+        .find(|item| item["id"] == "tun")
         .unwrap();
     assert_eq!(component["download"]["phase"], "completed");
     assert_eq!(component["download"]["received_bytes"], 4096);
@@ -509,7 +509,7 @@ async fn audit_component_storage_sync_keeps_progress_responsive() {
     let worker = manager.clone();
     let (started, ready) = tokio::sync::oneshot::channel();
     let storage = tokio::spawn(async move {
-        let progress = DownloadAttempt::new(&worker.components, "quic", 4096);
+        let progress = DownloadAttempt::new(&worker.components, "tun", 4096);
         progress.received(4096);
         progress.phase("saving");
         let result = component_storage_io(move || {
@@ -534,13 +534,13 @@ async fn audit_component_storage_sync_keeps_progress_responsive() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["id"] == "quic")
+        .find(|item| item["id"] == "tun")
         .unwrap();
     assert_eq!(component["download"]["phase"], "saving");
     assert_eq!(component["download"]["received_bytes"], 4096);
     storage.await.unwrap().unwrap();
     assert_eq!(
-        manager.components.downloads.read().unwrap()["quic"]
+        manager.components.downloads.read().unwrap()["tun"]
             .view(Instant::now())
             .phase,
         "completed"
@@ -555,19 +555,19 @@ async fn audit_component_interrupted_stream_reports_failure_and_preserves_existi
     fs::write(&existing, b"preserve-existing-installation").unwrap();
     let path = temp.0.join("received.part");
     let (response, server) = audit_component_slow_stream(true).await;
-    let mut item = artifact("quic").unwrap();
+    let mut item = artifact("tun").unwrap();
     item.size_bytes = 4096;
     {
         let _temporary = DownloadTemp(path.clone());
         let mut file = File::create(&path).unwrap();
-        let progress = DownloadAttempt::new(&components, "quic", item.size_bytes);
+        let progress = DownloadAttempt::new(&components, "tun", item.size_bytes);
         let result = receive_component(response, &mut file, &item, &progress, || Ok(())).await;
         assert!(result.is_err());
         progress.finish(&result);
     }
     server.await.unwrap();
     let progress = components.downloads.read().unwrap();
-    let view = progress["quic"].view(Instant::now());
+    let view = progress["tun"].view(Instant::now());
     assert_eq!(view.phase, "failed");
     assert_eq!(view.received_bytes, 2048);
     assert_eq!(view.bytes_per_second, 0);
@@ -585,13 +585,13 @@ async fn audit_component_download_rechecks_storage_before_writing_the_first_chun
     let components = Components::new(&temp.0.join("state.db"));
     let path = temp.0.join("received.part");
     let (response, server) = audit_component_slow_stream(false).await;
-    let mut item = artifact("quic").unwrap();
+    let mut item = artifact("tun").unwrap();
     item.size_bytes = 4096;
     let mut checks = 0;
     {
         let _temporary = DownloadTemp(path.clone());
         let mut file = File::create(&path).unwrap();
-        let progress = DownloadAttempt::new(&components, "quic", item.size_bytes);
+        let progress = DownloadAttempt::new(&components, "tun", item.size_bytes);
         let result = receive_component(response, &mut file, &item, &progress, || {
             checks += 1;
             Err("fixture storage detached".into())
@@ -609,7 +609,7 @@ async fn audit_component_download_rechecks_storage_before_writing_the_first_chun
     assert_eq!(checks, 1);
     assert!(!path.exists());
     assert_eq!(
-        components.downloads.read().unwrap()["quic"]
+        components.downloads.read().unwrap()["tun"]
             .view(Instant::now())
             .phase,
         "failed"
@@ -1084,7 +1084,6 @@ async fn audit_component_helpers_can_stop_and_disable_autostart_after_storage_di
     config.managed = true;
     config.base.enabled = true;
     config.base.auto_start = true;
-    config.quic.enabled = true;
     config.tun.enabled = true;
     // Deliberately absent install records reproduce unplugged/unreadable storage.
     manager.save_components(&config).await.unwrap();
@@ -1094,15 +1093,11 @@ async fn audit_component_helpers_can_stop_and_disable_autostart_after_storage_di
         .await
         .unwrap();
     manager
-        .configure_component("quic", Some(false), None)
-        .await
-        .unwrap();
-    manager
         .configure_component("base", None, Some(false))
         .await
         .unwrap();
     let saved = manager.components.settings.read().unwrap().clone();
-    assert!(!saved.tun.enabled && !saved.quic.enabled && !saved.base.auto_start);
+    assert!(!saved.tun.enabled && !saved.base.auto_start);
     assert_eq!(manager.settings_view(), previous);
     assert!(!manager.status().await.running);
 }
@@ -1377,55 +1372,15 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
         .await
         .unwrap();
     *manager.settings.write().unwrap() = settings;
-    for id in ["base", "quic"] {
-        manager
-            .configure_component(id, Some(true), None)
-            .await
-            .unwrap();
-    }
-    let saved = manager.components.settings.read().unwrap().clone();
-    let helper: Value = serde_json::from_slice(
-        &fs::read(component_data_dir(saved.quic.installed.as_ref().unwrap()).join("config.json"))
-            .unwrap(),
-    )
-    .unwrap();
+    manager
+        .configure_component("base", Some(true), None)
+        .await
+        .unwrap();
     let base: Value =
         serde_json::from_slice(&manager.render_for_settings(&manager.settings()).unwrap()).unwrap();
-    assert_eq!(helper["rules"], json!(["MATCH,REJECT"]));
     assert_eq!(
         base["dns"]["respect-rules"], true,
         "the user's base DNS routing policy changed"
-    );
-    assert_eq!(helper["dns"]["nameserver"], json!([nameserver]));
-    assert!(
-        helper["dns"].get("listen").is_none(),
-        "helper opened a competing DNS listener"
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .unix_socket(home.join("quic-controller.sock"))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .unwrap();
-    let response = client
-        .get("http://localhost/dns/query?name=component-dns.example.org&type=A")
-        .bearer_auth(&saved.bridge_secret)
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        response.status().is_success(),
-        "helper DNS followed its rejecting traffic rule"
-    );
-    let response: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    assert_eq!(response["Status"], 0);
-    assert_eq!(
-        response["Answer"][0]["data"].as_str().unwrap().trim(),
-        "203.0.113.7"
-    );
-    assert_eq!(helper["dns"]["respect-rules"], false);
-    println!(
-        "PASS real helper DNS with rejecting traffic rules; base DNS routing policy preserved"
     );
     manager
         .configure_component("tun", Some(true), None)
@@ -1461,7 +1416,7 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
         .configure_component("tun", Some(true), None)
         .await
         .unwrap();
-    for id in ["quic", "tun"] {
+    for id in ["tun"] {
         let pid = manager
             .components
             .children
@@ -1525,7 +1480,7 @@ async fn audit_component_manager_real_three_component_lifecycle_in_namespace() {
         .unwrap()
         .iter()
         .all(|c| c["running"] == true));
-    for id in ["tun", "quic", "base"] {
+    for id in ["tun", "base"] {
         manager
             .configure_component(id, Some(false), None)
             .await

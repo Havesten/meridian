@@ -6,24 +6,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 fn complete_redirect_snapshots() -> (String, String) {
     let nat = "-P PREROUTING ACCEPT\n\
-        -N ZXMIHOMO\n\
-        -A PREROUTING -i lan0 -j ZXMIHOMO\n\
-        -A ZXMIHOMO -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n\
-        -A ZXMIHOMO -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15354\n\
-        -A ZXMIHOMO -d 0.0.0.0/8 -j RETURN\n\
-        -A ZXMIHOMO -d 10.0.0.0/8 -j RETURN\n\
-        -A ZXMIHOMO -d 100.64.0.0/10 -j RETURN\n\
-        -A ZXMIHOMO -d 127.0.0.0/8 -j RETURN\n\
-        -A ZXMIHOMO -d 169.254.0.0/16 -j RETURN\n\
-        -A ZXMIHOMO -d 172.16.0.0/12 -j RETURN\n\
-        -A ZXMIHOMO -d 192.168.0.0/16 -j RETURN\n\
-        -A ZXMIHOMO -d 224.0.0.0/4 -j RETURN\n\
-        -A ZXMIHOMO -d 240.0.0.0/4 -j RETURN\n\
-        -A ZXMIHOMO -p tcp -j REDIRECT --to-ports 12346\n";
+        -N MERIDIAN_NAT\n\
+        -A PREROUTING -i lan0 -j MERIDIAN_NAT\n\
+        -A MERIDIAN_NAT -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n\
+        -A MERIDIAN_NAT -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15354\n\
+        -A MERIDIAN_NAT -d 0.0.0.0/8 -j RETURN\n\
+        -A MERIDIAN_NAT -d 10.0.0.0/8 -j RETURN\n\
+        -A MERIDIAN_NAT -d 100.64.0.0/10 -j RETURN\n\
+        -A MERIDIAN_NAT -d 127.0.0.0/8 -j RETURN\n\
+        -A MERIDIAN_NAT -d 169.254.0.0/16 -j RETURN\n\
+        -A MERIDIAN_NAT -d 172.16.0.0/12 -j RETURN\n\
+        -A MERIDIAN_NAT -d 192.168.0.0/16 -j RETURN\n\
+        -A MERIDIAN_NAT -d 224.0.0.0/4 -j RETURN\n\
+        -A MERIDIAN_NAT -d 240.0.0.0/4 -j RETURN\n\
+        -A MERIDIAN_NAT -p tcp -j REDIRECT --to-ports 12346\n";
     let filter = "-P FORWARD ACCEPT\n\
-        -N ZXMIHOMO_QUIC\n\
-        -A FORWARD -i lan0 ! -o lan0 -j ZXMIHOMO_QUIC\n\
-        -A ZXMIHOMO_QUIC -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
+        -N MERIDIAN_QUIC\n\
+        -A FORWARD -i lan0 ! -o lan0 -j MERIDIAN_QUIC\n\
+        -A MERIDIAN_QUIC -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
     (nat.into(), filter.into())
 }
 
@@ -56,7 +56,7 @@ fn complete_redirect_check_rejects_nat_and_filter_drift() {
         (nat.clone(), String::new()),
         (
             nat.replace(
-                "-A ZXMIHOMO -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n",
+                "-A MERIDIAN_NAT -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n",
                 "",
             ),
             filter.clone(),
@@ -68,14 +68,14 @@ fn complete_redirect_check_rejects_nat_and_filter_drift() {
         (nat.replace("-i lan0", "-i old0"), filter.clone()),
         (
             nat.clone(),
-            filter.replace("-A FORWARD -i lan0 ! -o lan0 -j ZXMIHOMO_QUIC\n", ""),
+            filter.replace("-A FORWARD -i lan0 ! -o lan0 -j MERIDIAN_QUIC\n", ""),
         ),
         (nat.clone(), filter.replace("--dport 443", "--dport 444")),
         (
-            nat.clone() + "-A PREROUTING -i old0 -j ZXMIHOMO\n",
+            nat.clone() + "-A PREROUTING -i old0 -j MERIDIAN_NAT\n",
             filter.clone(),
         ),
-        (nat.clone() + "-A ZXMIHOMO -j ACCEPT\n", filter.clone()),
+        (nat.clone() + "-A MERIDIAN_NAT -j ACCEPT\n", filter.clone()),
     ] {
         assert!(!mihomo_redirect_snapshot_complete(
             &candidate_nat,
@@ -102,8 +102,8 @@ impl FakeIptables {
         Self {
             nat: [
                 "-P PREROUTING ACCEPT",
-                "-N ZXMIHOMO",
-                "-A PREROUTING -i old-lan -j ZXMIHOMO",
+                "-N MERIDIAN_NAT",
+                "-A PREROUTING -i old-lan -j MERIDIAN_NAT",
                 "-N OTHER_APP",
                 "-A PREROUTING -i foreign-lan -j OTHER_APP",
             ]
@@ -111,10 +111,10 @@ impl FakeIptables {
             .to_vec(),
             filter: [
                 "-P FORWARD ACCEPT",
-                "-N ZXMIHOMO_QUIC",
+                "-N MERIDIAN_QUIC",
                 "-A FORWARD -i old-lan ! -o old-lan -p udp --dport 443 -j REJECT",
-                "-A FORWARD -i orphan-lan ! -o orphan-lan -j ZXMIHOMO_QUIC",
-                "-A ZXMIHOMO_QUIC -p udp --dport 443 -j REJECT",
+                "-A FORWARD -i orphan-lan ! -o orphan-lan -j MERIDIAN_QUIC",
+                "-A MERIDIAN_QUIC -p udp --dport 443 -j REJECT",
                 "-A FORWARD -i foreign-lan -p udp --dport 443 -j REJECT",
             ]
             .map(str::to_owned)
@@ -163,12 +163,12 @@ impl FakeIptables {
                 Ok(Self::result(index.is_some(), String::new()))
             }
             "-F" => {
-                assert!(matches!(chain, "ZXPROXY" | "ZXMIHOMO" | "ZXMIHOMO_QUIC"));
+                assert!(matches!(chain, "MERIDIAN_NATIVE" | "MERIDIAN_NAT" | "MERIDIAN_QUIC"));
                 rules.retain(|rule| !rule.starts_with(&format!("-A {chain} ")));
                 Ok(Self::result(true, String::new()))
             }
             "-X" => {
-                assert!(matches!(chain, "ZXPROXY" | "ZXMIHOMO" | "ZXMIHOMO_QUIC"));
+                assert!(matches!(chain, "MERIDIAN_NATIVE" | "MERIDIAN_NAT" | "MERIDIAN_QUIC"));
                 if rules
                     .iter()
                     .filter_map(|line| capture_rule_tokens(line))
@@ -192,8 +192,8 @@ impl FakeIptables {
 fn cleanup_confirms_owned_rules_gone_and_preserves_other_applications() {
     let mut fake = FakeIptables::owned_rules();
     fake.clear().unwrap();
-    assert!(fake.nat.iter().all(|rule| !rule.contains("ZXMIHOMO")));
-    assert!(fake.filter.iter().all(|rule| !rule.contains("ZXMIHOMO")));
+    assert!(fake.nat.iter().all(|rule| !rule.contains("MERIDIAN_NAT")));
+    assert!(fake.filter.iter().all(|rule| !rule.contains("MERIDIAN_NAT")));
     assert!(fake
         .nat
         .iter()
@@ -228,7 +228,7 @@ fn cleanup_reports_failed_deletions_and_remaining_owned_rules() {
     let error = fake.clear().unwrap_err();
     assert!(error.contains("删除"));
     assert!(error.contains("清理后仍存在"));
-    assert!(fake.nat.iter().any(|rule| rule.contains("-j ZXMIHOMO")));
+    assert!(fake.nat.iter().any(|rule| rule.contains("-j MERIDIAN_NAT")));
     // Keep NAT ownership evidence after a failed legacy REJECT deletion, so
     // retrying can still identify the untagged rule without touching others.
     fake.fail_delete = false;

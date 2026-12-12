@@ -15,11 +15,11 @@ mod uninstall;
 pub(super) const DOWNLOAD_BASE: &str = "https://oss-v1-sq1.fuukir.cn/DL/Meridian";
 // Manager-only releases continue to use this immutable, verified component
 // catalog and its installed paths until component binaries themselves change.
-pub(super) const COMPONENT_VERSION: &str = "1.2";
+pub(super) const COMPONENT_VERSION: &str = "1.3";
 const OWNER: &str = "Meridian components v1\n";
 const MAX_ARTIFACT: u64 = 160 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * 1024;
-const IDS: [&str; 3] = ["base", "quic", "tun"];
+const IDS: [&str; 2] = ["base", "tun"];
 const DOWNLOAD_SPEED_WINDOW: Duration = Duration::from_secs(2);
 const DOWNLOAD_SPEED_SAMPLE: Duration = Duration::from_millis(100);
 const DOWNLOAD_GUARD_INTERVAL: Duration = Duration::from_millis(500);
@@ -648,7 +648,6 @@ impl Default for TunSettings {
 struct ComponentSettings {
     managed: bool,
     base: ComponentConfig,
-    quic: ComponentConfig,
     tun: ComponentConfig,
     tun_settings: TunSettings,
     bridge_secret: String,
@@ -682,14 +681,12 @@ impl ComponentSettings {
     fn get(&self, id: &str) -> &ComponentConfig {
         match id {
             "base" => &self.base,
-            "quic" => &self.quic,
             _ => &self.tun,
         }
     }
     fn get_mut(&mut self, id: &str) -> &mut ComponentConfig {
         match id {
             "base" => &mut self.base,
-            "quic" => &mut self.quic,
             _ => &mut self.tun,
         }
     }
@@ -698,7 +695,6 @@ pub(super) struct Components {
     settings: RwLock<ComponentSettings>,
     children: AsyncMutex<BTreeMap<String, Child>>,
     errors: RwLock<BTreeMap<String, String>>,
-    bridge_port: Mutex<Option<u16>>,
     downloads: RwLock<BTreeMap<String, DownloadProgress>>,
     tun_ownership: Mutex<Option<TunOwnership>>,
     load_error: bool,
@@ -732,7 +728,6 @@ impl Components {
             load_error,
             downloads: RwLock::new(BTreeMap::new()),
             errors: RwLock::new(error.into_iter().map(|e| ("base".into(), e)).collect()),
-            bridge_port: Mutex::new(None),
             tun_ownership: Mutex::new(tun_ownership),
         }
     }
@@ -835,11 +830,13 @@ fn verify_installed(installed: &Installed) -> Result<DirectoryGuard, String> {
 }
 fn component_info_name(id: &str) -> (&'static str, &'static str) {
     match id {
-        "base" => ("基础代理组", "提供代理、DNS 与分流。其他组件依赖此组件。"),
-        "quic" => ("QUIC 组", "提供 Hysteria2 与 TUIC 节点，使用独立进程。"),
+        "base" => (
+            "基础代理组",
+            "提供常用代理协议（含 Hysteria2 / TUIC）、DNS 与分流。其他组件依赖此组件。",
+        ),
         _ => (
             "TUN 组",
-            "提供 TUN 接管，使用独立进程。与 LAN 重定向接管互斥。",
+            "提供系统内核 TUN 接管，使用独立进程。与 LAN 重定向接管互斥。",
         ),
     }
 }
@@ -886,20 +883,14 @@ impl MihomoManager {
                     id: String,
                     enabled: Option<bool>,
                     auto_start: Option<bool>,
-                    with_quic: Option<bool>,
                 }
                 let r: Request = serde_json::from_slice(body).map_err(|_| "组件运行参数无效")?;
                 valid_id(&r.id)?;
                 if r.enabled.is_none() && r.auto_start.is_none() {
                     return Err("请选择需要修改的运行设置".into());
                 }
-                if r.with_quic.is_some() {
-                    self.configure_component_linked(&r.id, r.enabled, r.auto_start, r.with_quic)
-                        .await?;
-                } else {
-                    self.configure_component(&r.id, r.enabled, r.auto_start)
-                        .await?;
-                }
+                self.configure_component(&r.id, r.enabled, r.auto_start)
+                    .await?;
             }
             "/api/components/tun" => {
                 let tun: TunSettings = serde_json::from_slice(body).map_err(|_| "TUN 参数无效")?;
@@ -1075,26 +1066,7 @@ impl MihomoManager {
         enabled: Option<bool>,
         auto_start: Option<bool>,
     ) -> Result<(), String> {
-        self.configure_component_linked(id, enabled, auto_start, None)
-            .await
-    }
-    async fn configure_component_linked(
-        &self,
-        id: &str,
-        enabled: Option<bool>,
-        auto_start: Option<bool>,
-        with_quic: Option<bool>,
-    ) -> Result<(), String> {
         let mut next = self.components.settings.read().unwrap().clone();
-        if let Some(quic) = with_quic {
-            if id != "base" || enabled != Some(true) {
-                return Err("联动 QUIC 参数仅可用于启用基础代理组".into());
-            }
-            if quic && next.quic.installed.is_none() {
-                return Err("请先下载 QUIC 组".into());
-            }
-            next.quic.enabled = quic;
-        }
         if (enabled == Some(true) || auto_start == Some(true)) && next.get(id).installed.is_none() {
             return Err(format!("请先下载{}", component_info_name(id).0));
         }
@@ -1107,12 +1079,10 @@ impl MihomoManager {
         if let Some(auto_start) = auto_start {
             next.get_mut(id).auto_start = auto_start;
         }
-        if next.quic.enabled || next.tun.enabled {
-            if !next.base.enabled {
-                return Err("请先启用基础代理组；停止基础组前须先停止 QUIC 与 TUN 组件".into());
-            }
+        if next.tun.enabled && !next.base.enabled {
+            return Err("请先启用基础代理组；停止基础组前须先停止 TUN 组件".into());
         }
-        if (next.quic.auto_start || next.tun.auto_start) && !next.base.auto_start {
+        if next.tun.auto_start && !next.base.auto_start {
             return Err("请先开启基础代理组的开机自启".into());
         }
         if (next.tun.enabled || next.tun.auto_start) && self.settings().redirect_enabled {
@@ -1178,7 +1148,6 @@ impl MihomoManager {
         }
         let runtime_change = old.managed != next.managed
             || old.base.enabled != next.base.enabled
-            || old.quic.enabled != next.quic.enabled
             || old.tun.enabled != next.tun.enabled
             || ((old.tun.enabled || next.tun.enabled)
                 && serde_json::to_value(&old.tun_settings).unwrap()
@@ -1280,7 +1249,6 @@ impl MihomoManager {
             return Ok(());
         }
         next.base.enabled = next.base.auto_start;
-        next.quic.enabled = next.quic.auto_start && next.base.enabled;
         next.tun.enabled = next.tun.auto_start && next.base.enabled;
         // Persist intent before startup. Missing storage is an error, never a fallback location.
         self.save_components(&next).await?;
@@ -1314,14 +1282,12 @@ impl MihomoManager {
         // supervisor tick. Never interrupt a component transition in progress.
         if let Ok(_transition) = self.transition.try_lock() {
             if config.managed && !base_status.running {
-                for id in ["tun", "quic"] {
-                    if let Err(error) = self.stop_helper(id).await {
-                        self.components
-                            .errors
-                            .write()
-                            .unwrap()
-                            .insert(id.into(), error);
-                    }
+                if let Err(error) = self.stop_helper("tun").await {
+                    self.components
+                        .errors
+                        .write()
+                        .unwrap()
+                        .insert("tun".into(), error);
                 }
             } else {
                 let exited = {
@@ -1501,70 +1467,10 @@ impl MihomoManager {
     }
     pub(super) async fn component_check_node(
         &self,
-        runtime: &control::MihomoRuntime,
-        name: &str,
+        _runtime: &control::MihomoRuntime,
+        _name: &str,
     ) -> Result<(), String> {
-        let cfg = self.components.settings.read().unwrap().clone();
-        if !cfg.managed {
-            return Ok(());
-        }
-        let mut selected = name;
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..32 {
-            if !seen.insert(selected) {
-                break;
-            }
-            if let Some(node) = runtime.nodes.iter().find(|n| n.name == selected) {
-                if matches!(
-                    node.node_type.to_ascii_lowercase().as_str(),
-                    "hysteria2" | "tuic"
-                ) {
-                    if !cfg.quic.enabled || cfg.quic.installed.is_none() {
-                        return Err("此节点需要 QUIC 组，请先下载并启用该组件".into());
-                    }
-                    let mut children = self.components.children.lock().await;
-                    let running = children
-                        .get_mut("quic")
-                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-                    if !running {
-                        return Err("QUIC 组件未运行，请在配置页检查运行状态".into());
-                    }
-                }
-                return Ok(());
-            }
-            if let Some(group) = runtime.groups.iter().find(|g| g.name == selected) {
-                selected = &group.selected;
-            } else {
-                break;
-            }
-        }
         Ok(())
-    }
-    pub(super) async fn component_refresh_quic_provider(&self, name: &str) -> Result<(), String> {
-        let cfg = self.components.settings.read().unwrap().clone();
-        if !cfg.managed || !cfg.quic.enabled {
-            return Ok(());
-        }
-        let socket = self.home.join("quic-controller.sock");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .unix_socket(socket.as_path())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| "无法连接 QUIC 组件")?;
-        let mut url = reqwest::Url::parse("http://localhost/providers/proxies/").unwrap();
-        url.path_segments_mut().unwrap().pop_if_empty().push(name);
-        let response = client
-            .put(url)
-            .bearer_auth(&cfg.bridge_secret)
-            .send()
-            .await
-            .map_err(|_| "QUIC 订阅同步失败，基础组未更新")?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err("QUIC 订阅同步未完成，请稍后重试".into())
-        }
     }
     pub(super) fn component_command_env(&self, command: &mut Command) -> Result<(), String> {
         self.component_command_env_for_role(command, "base")
@@ -1574,9 +1480,6 @@ impl MihomoManager {
         command: &mut Command,
         role: &str,
     ) -> Result<(), String> {
-        command
-            .env_remove("MERIDIAN_QUIC_BRIDGE_PORT")
-            .env_remove("MERIDIAN_QUIC_BRIDGE_SECRET");
         apply_component_go_runtime_env(command, role);
         let cfg = self.components.settings.read().unwrap().clone();
         if cfg.managed {
@@ -1593,38 +1496,7 @@ impl MihomoManager {
                 });
             }
         }
-        if cfg.managed && cfg.quic.enabled {
-            command
-                .env(
-                    "MERIDIAN_QUIC_BRIDGE_PORT",
-                    self.component_bridge_port()?.to_string(),
-                )
-                .env("MERIDIAN_QUIC_BRIDGE_SECRET", &cfg.bridge_secret);
-        }
         Ok(())
-    }
-    fn component_bridge_port(&self) -> Result<u16, String> {
-        let mut port = self.components.bridge_port.lock().unwrap();
-        if let Some(port) = *port {
-            return Ok(port);
-        }
-        // Prefer a dedicated loopback port outside Linux's ephemeral range
-        // (32768-60999) so helper restarts do not collide with outbound sockets.
-        for candidate in 23500..=23599u16 {
-            if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
-                drop(listener);
-                *port = Some(candidate);
-                return Ok(candidate);
-            }
-        }
-        let listener =
-            std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "无法分配组件通信端口")?;
-        let chosen = listener
-            .local_addr()
-            .map_err(|_| "无法分配组件通信端口")?
-            .port();
-        *port = Some(chosen);
-        Ok(chosen)
     }
     pub(super) fn component_render(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         let cfg = self.components.settings.read().unwrap().clone();
@@ -1697,46 +1569,26 @@ impl MihomoManager {
         }
         let mut value = json!({"allow-lan":false,"bind-address":"127.0.0.1","mode":"rule","log-level":"warning","ipv6":false,
             "external-controller-unix":socket,"secret":cfg.bridge_secret,"rules":["MATCH,REJECT"],
-            "profile":{"store-selected":false,"store-fake-ip":false},"geo-auto-update":false,
+            "profile":{"store-selected":false,"store-fake-ip":false},"geodata-mode":false,"geo-auto-update":false,
             "geodata-loader":"memconservative"});
-        if id == "quic" {
-            let base: Value = serde_json::from_slice(&self.render_for_settings(settings)?)
-                .map_err(|_| "基础配置格式无效")?;
-            // Base already runs provider health checks across the QUIC bridge.
-            // Disabling duplicate probes inside the QUIC helper saves sockets and RAM.
-            let mut providers = base["proxy-providers"].clone();
-            disable_quic_helper_health_checks(&mut providers);
-            value["proxy-providers"] = providers;
-            value["dns"] = base["dns"].clone();
-            value["dns"].as_object_mut().unwrap().remove("listen");
-            value["dns"]["enhanced-mode"] = json!("redir-host");
-            // The helper has no base policy groups and intentionally rejects
-            // unmatched traffic. Its internal DNS must not follow that rule;
-            // keep the user's upstreams and leave the base DNS policy intact.
-            value["dns"]["respect-rules"] = json!(false);
-            if cfg.tun.enabled {
-                value["routing-mark"] = json!(COMPONENT_MARK);
-            }
-        } else {
-            validate_tun(&cfg.tun_settings)?;
-            if !Path::new("/dev/net/tun").exists() {
-                return Err("设备未提供 /dev/net/tun，无法启用 TUN".into());
-            }
-            if unsafe { libc::geteuid() } != 0 {
-                return Err("TUN 接管需要管理员权限".into());
-            }
-            let existing = Path::new("/sys/class/net").join(&cfg.tun_settings.interface_name);
-            if existing.exists() {
-                return Err("TUN 接口名称已被占用，请选择其他名称".into());
-            }
-            value["proxies"] = json!([{"name":"__meridian_base","type":"socks5","server":"127.0.0.1","port":settings.mixed_port,"udp":true}]);
-            value["rules"] = json!(["MATCH,__meridian_base"]);
-            value["dns"] = json!({"enable":true,"enhanced-mode":"redir-host","nameserver":[format!("udp://127.0.0.1:{}",settings.dns_port)]});
-            value["tun"] = json!({"enable":true,"device":cfg.tun_settings.interface_name,"stack":cfg.tun_settings.stack,
-                "auto-route":cfg.tun_settings.auto_route,"strict-route":cfg.tun_settings.strict_route,
-                "inet4-address":["198.19.0.1/30"],"auto-detect-interface":true,"auto-redirect":false,
-                "dns-hijack":["any:53"],"iproute2-table-index":TUN_TABLE,"iproute2-rule-index":TUN_RULE});
+        validate_tun(&cfg.tun_settings)?;
+        if !Path::new("/dev/net/tun").exists() {
+            return Err("设备未提供 /dev/net/tun，无法启用 TUN".into());
         }
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("TUN 接管需要管理员权限".into());
+        }
+        let existing = Path::new("/sys/class/net").join(&cfg.tun_settings.interface_name);
+        if existing.exists() {
+            return Err("TUN 接口名称已被占用，请选择其他名称".into());
+        }
+        value["proxies"] = json!([{"name":"__meridian_base","type":"socks5","server":"127.0.0.1","port":settings.mixed_port,"udp":true}]);
+        value["rules"] = json!(["MATCH,__meridian_base"]);
+        value["dns"] = json!({"enable":true,"enhanced-mode":"redir-host","nameserver":[format!("udp://127.0.0.1:{}",settings.dns_port)]});
+        value["tun"] = json!({"enable":true,"device":cfg.tun_settings.interface_name,"stack":cfg.tun_settings.stack,
+            "auto-route":cfg.tun_settings.auto_route,"strict-route":cfg.tun_settings.strict_route,
+            "inet4-address":["198.19.0.1/30"],"auto-detect-interface":true,"auto-redirect":false,
+            "dns-hijack":["any:53"],"iproute2-table-index":TUN_TABLE,"iproute2-rule-index":TUN_RULE});
         let path = real_data.join("config.json");
         guard.recheck()?;
         write_private_atomic(
@@ -1831,10 +1683,7 @@ impl MihomoManager {
                 }
                 let body = response.bytes().await.ok()?;
                 let v: Value = serde_json::from_slice(&body).ok()?;
-                if v["component_id"] != id
-                    || v["component_ready"] != true
-                    || (id == "quic" && v["bridge_ready"] != true)
-                {
+                if v["component_id"] != id || v["component_ready"] != true {
                     return None;
                 }
                 Some(())
@@ -2046,25 +1895,19 @@ impl MihomoManager {
             }
             fs::create_dir_all(&self.home).map_err(|_| "无法创建组件控制目录")?;
             self.protect_controller_directory()?;
-            // Verify storage before the legacy code can create any runtime directory.
-            self.start_helper("quic", &self.settings()).await?;
         }
         let result = self.start_process_inner().await;
         if result.is_ok() {
             if let Err(error) = self.start_helper("tun", &self.settings()).await {
                 let _ = self.stop_process_inner().await;
-                let _ = self.stop_helper("quic").await;
                 return Err(error);
             }
-        } else {
-            let _ = self.stop_helper("quic").await;
         }
         result
     }
     pub(super) async fn stop_process(&self) -> Result<(), String> {
         self.stop_helper("tun").await?;
-        self.stop_process_inner().await?;
-        self.stop_helper("quic").await
+        self.stop_process_inner().await
     }
     pub(super) async fn supervise_components(&self) {
         let _transition = self.transition.lock().await;
@@ -2074,25 +1917,22 @@ impl MihomoManager {
         }
         if !self.is_running().await {
             let _ = self.stop_helper("tun").await;
-            let _ = self.stop_helper("quic").await;
             return;
         }
-        for id in ["quic", "tun"] {
-            if cfg.get(id).enabled {
-                if let Err(error) = self.start_helper(id, &self.settings()).await {
-                    self.components
-                        .errors
-                        .write()
-                        .unwrap()
-                        .insert(id.into(), error);
-                }
-            } else if let Err(error) = self.stop_helper(id).await {
+        if cfg.tun.enabled {
+            if let Err(error) = self.start_helper("tun", &self.settings()).await {
                 self.components
                     .errors
                     .write()
                     .unwrap()
-                    .insert(id.into(), error);
+                    .insert("tun".into(), error);
             }
+        } else if let Err(error) = self.stop_helper("tun").await {
+            self.components
+                .errors
+                .write()
+                .unwrap()
+                .insert("tun".into(), error);
         }
     }
 }
@@ -2443,8 +2283,8 @@ fn component_go_runtime_defaults(role: &str) -> (&'static str, &'static str, &'s
     // Tune Go GC and soft heap limits for embedded routers (e.g. dual-core
     // Cortex-A53 with ~512 MiB RAM) so idle RSS stays low without GC thrashing.
     match role {
-        "quic" | "tun" => ("40", "28MiB", "2"),
-        _ => ("40", "64MiB", "2"),
+        "tun" => ("30", "24MiB", "2"),
+        _ => ("30", "48MiB", "2"),
     }
 }
 
@@ -2464,51 +2304,14 @@ fn apply_component_go_runtime_env(command: &mut Command, role: &str) {
     }
 }
 
-fn disable_quic_helper_health_checks(providers: &mut Value) {
-    let Some(map) = providers.as_object_mut() else {
-        return;
-    };
-    for provider in map.values_mut() {
-        if let Some(object) = provider.as_object_mut() {
-            object.insert("health-check".into(), json!({ "enable": false }));
-        }
-    }
-}
-
 #[cfg(test)]
 mod runtime_tuning_tests {
     use super::*;
 
     #[test]
     fn go_runtime_defaults_match_component_roles() {
-        assert_eq!(component_go_runtime_defaults("base"), ("40", "64MiB", "2"));
-        assert_eq!(component_go_runtime_defaults("quic"), ("40", "28MiB", "2"));
-        assert_eq!(component_go_runtime_defaults("tun"), ("40", "28MiB", "2"));
-    }
-
-    #[test]
-    fn quic_helper_disables_duplicate_provider_health_checks() {
-        let mut providers = json!({
-            "sub_a": {
-                "type": "http",
-                "url": "https://example.com/sub",
-                "path": "./proxy_providers/sub_a.yaml",
-                "interval": 3600,
-                "health-check": {
-                    "enable": true,
-                    "url": "http://www.gstatic.com/generate_204",
-                    "interval": 300
-                }
-            },
-            "sub_b": {
-                "type": "http",
-                "url": "https://example.com/sub2"
-            }
-        });
-        disable_quic_helper_health_checks(&mut providers);
-        assert_eq!(providers["sub_a"]["health-check"], json!({"enable": false}));
-        assert_eq!(providers["sub_b"]["health-check"], json!({"enable": false}));
-        assert_eq!(providers["sub_a"]["url"], "https://example.com/sub");
+        assert_eq!(component_go_runtime_defaults("base"), ("30", "48MiB", "2"));
+        assert_eq!(component_go_runtime_defaults("tun"), ("30", "24MiB", "2"));
     }
 }
 

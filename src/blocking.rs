@@ -604,7 +604,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let home =
-            std::env::temp_dir().join(format!("zxproxy-blocking-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("meridian-blocking-{}-{nonce}", std::process::id()));
         fs::create_dir(&home).unwrap();
         let mixed_reservation = TcpListener::bind("127.0.0.1:0").unwrap();
         let mixed = mixed_reservation.local_addr().unwrap().port();

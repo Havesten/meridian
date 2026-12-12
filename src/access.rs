@@ -209,13 +209,13 @@ pub async fn reconcile_for_home(home: &Path) -> Result<(), String> {
     AccessManager::new(state.to_str()).reconcile().await
 }
 fn validate_router_home(home: &Path) -> Result<(), String> {
-    let expected = Path::new("/Plugin/zxproxy/mihomo");
+    let expected = Path::new("/Plugin/meridian/mihomo");
     let actual = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let expected = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
     if actual == expected {
         Ok(())
     } else {
-        Err("已安装公网访问防护时，Mihomo配置目录必须使用/Plugin/zxproxy/mihomo；运行数据仍可存放U盘".into())
+        Err("已安装公网访问防护时，Mihomo配置目录必须使用/Plugin/meridian/mihomo；运行数据仍可存放U盘".into())
     }
 }
 

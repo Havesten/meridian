@@ -89,7 +89,7 @@ fn credentials_are_strong_and_avoid_config_escaping() {
 }
 #[test]
 fn router_guard_rejects_a_different_core_configuration_directory() {
-    assert!(validate_router_home(Path::new("/Plugin/zxproxy/mihomo")).is_ok());
+    assert!(validate_router_home(Path::new("/Plugin/meridian/mihomo")).is_ok());
     assert!(validate_router_home(Path::new("/tmp/other-mihomo")).is_err());
 }
 #[test]

@@ -23,9 +23,8 @@ let componentProgressFailures = 0;
 let componentProgressActive = true;
 const componentDirectoryDrafts = new Map();
 const componentDefinitions = {
-  base:{name:'基础代理组',description:'常用代理协议、DNS 与分流。',restriction:'组件模式下，节点代理、分流与 LAN 接管依赖基础代理组。'},
-  quic:{name:'QUIC 组',description:'Hysteria2 与 TUIC 节点代理。',restriction:'未安装或未启用时，Hysteria2 与 TUIC 节点不可用。依赖基础代理组。'},
-  tun:{name:'TUN 组',description:'通过虚拟网络接口接管流量。',restriction:'未安装或未启用时，TUN 接管不可用。启用前须关闭 LAN 透明接管，并启动基础代理组。'}
+  base:{name:'基础代理组',description:'常用代理协议（含 Hysteria2 / TUIC）、DNS 与分流。',restriction:'组件模式下，节点代理、分流与 LAN 接管依赖基础代理组。'},
+  tun:{name:'TUN 组',description:'通过系统内核虚拟网络接口接管流量。',restriction:'未安装或未启用时，TUN 接管不可用。启用前须关闭 LAN 透明接管，并启动基础代理组。'}
 };
 
 function componentBytes(value){
@@ -145,7 +144,7 @@ function componentUninstallBlockedReason(id){
   const item=componentById(id);
   if(!componentDefinitions[id]||!componentInstallationRecorded(item))return '组件尚未安装。';
   if(item.enabled||item.running)return '请先停止该组件，再卸载。';
-  if(id==='base'&&componentState.components.some(dependency=>dependency.id!=='base'&&(dependency.enabled||dependency.running||dependency.auto_start)))return '请先关闭 QUIC 组和 TUN 组的运行与开机自启，再卸载基础代理组。';
+  if(id==='base'&&componentState.components.some(dependency=>dependency.id!=='base'&&(dependency.enabled||dependency.running||dependency.auto_start)))return '请先关闭 TUN 组的运行与开机自启，再卸载基础代理组。';
   return '';
 }
 function renderComponentControls(){
@@ -161,12 +160,12 @@ function renderComponentControls(){
       const redirectConflict=id==='tun'&&!item?.enabled&&componentLanRedirectActive();
       enable.checked=item?.enabled===true;
       enable.disabled=!known||locked||(!installed&&!item?.enabled)||(dependencyMissing&&!item?.enabled)||(id==='base'&&item?.enabled&&!!dependentEnabled)||!!redirectConflict;
-      enable.title=id==='base'&&item?.enabled&&dependentEnabled?'请先关闭 QUIC 组和 TUN 组':!installed&&!item?.enabled?'请先下载并安装组件':redirectConflict?'请先关闭 LAN 透明接管':dependencyMissing&&!item?.enabled?'请先启动基础代理组':'';
+      enable.title=id==='base'&&item?.enabled&&dependentEnabled?'请先关闭 TUN 组':!installed&&!item?.enabled?'请先下载并安装组件':redirectConflict?'请先关闭 LAN 透明接管':dependencyMissing&&!item?.enabled?'请先启动基础代理组':'';
     }
     if(automatic){
       const needsActivation=!componentState?.managed,dependencyMissing=id!=='base'&&!base?.auto_start&&!item?.auto_start,dependentConflict=id==='base'&&item?.auto_start&&dependentAutomatic,redirectConflict=id==='tun'&&!item?.auto_start&&componentLanRedirectActive();
       automatic.checked=item?.auto_start===true;automatic.disabled=!known||locked||(!installed&&!item?.auto_start)||(needsActivation&&!item?.auto_start)||dependencyMissing||!!dependentConflict||!!redirectConflict;
-      automatic.title=dependentConflict?'请先关闭 QUIC 组和 TUN 组的开机自启':!installed&&!item?.auto_start?'请先下载并安装组件':needsActivation&&!item?.auto_start?'请先启用基础代理组完成切换':dependencyMissing?'请先开启基础代理组的开机自启':redirectConflict?'请先关闭 LAN 透明接管':'';
+      automatic.title=dependentConflict?'请先关闭 TUN 组的开机自启':!installed&&!item?.auto_start?'请先下载并安装组件':needsActivation&&!item?.auto_start?'请先启用基础代理组完成切换':dependencyMissing?'请先开启基础代理组的开机自启':redirectConflict?'请先关闭 LAN 透明接管':'';
     }
     const restriction=element('component-'+id+'-restriction');if(restriction)restriction.textContent=componentDefinitions[id].restriction+(id==='base'&&!componentState?.managed&&installed?' 开机自启须先启用基础代理组完成切换。':'');
     const input=element('component-'+id+'-directory'),select=element('component-'+id+'-preset');
@@ -310,7 +309,7 @@ async function changeComponentSetting(id,field,value,confirmed=false){
   const item=componentById(id),base=componentById('base');if(componentLocked()||!item||(!item.installed&&(value||!item[field]))){renderComponentControls();return;}
   if(field==='auto_start'&&value&&!componentState?.managed){componentStatusMessage('请先启用基础代理组完成切换，再设置开机自启。',true);renderComponentControls();return;}
   if(field==='auto_start'&&value&&id!=='base'&&!base?.auto_start){componentStatusMessage('请先开启基础代理组的开机自启。',true);renderComponentControls();return;}
-  if(id==='base'&&!value&&componentState?.components?.some(dependency=>dependency.id!=='base'&&(field==='enabled'?(dependency.enabled||dependency.running):dependency.auto_start))){componentStatusMessage(field==='enabled'?'请先关闭 QUIC 组和 TUN 组。':'请先关闭 QUIC 组和 TUN 组的开机自启。',true);renderComponentControls();return;}
+  if(id==='base'&&!value&&componentState?.components?.some(dependency=>dependency.id!=='base'&&(field==='enabled'?(dependency.enabled||dependency.running):dependency.auto_start))){componentStatusMessage(field==='enabled'?'请先关闭 TUN 组。':'请先关闭 TUN 组的开机自启。',true);renderComponentControls();return;}
   if(field==='enabled'&&value&&id!=='base'&&(!base?.installed||!base?.enabled||!base?.running)){componentStatusMessage('请先启动基础代理组。',true);renderComponentControls();return;}
   if(value&&id==='tun'&&componentLanRedirectActive()){componentStatusMessage('请先关闭 LAN 透明接管，再启用 TUN 或设置其开机自启。',true);renderComponentControls();return;}
   if(field==='enabled'&&value&&id==='base'&&!componentState?.managed&&!confirmed){componentUninstallConfirmation='';componentConfirmation=id;renderComponentControls();return;}
@@ -326,16 +325,9 @@ function componentRequireBase(){
   if(!componentState?.managed)return true;const base=componentById('base');if(base?.installed&&base?.enabled&&base?.running)return true;
   toast(base?.installed?'请先启动基础代理组':'请先下载并安装基础代理组');return false;
 }
-function componentNodeUnavailableReason(nodeOrName){
+function componentNodeUnavailableReason(_nodeOrName){
   if(!componentState?.managed)return '';
   const base=componentById('base');if(!base?.installed||!base?.enabled||!base?.running)return '需启用基础代理组';
-  let node=typeof nodeOrName==='string'?(typeof mhRuntime!=='undefined'?mhRuntime.nodes.find(item=>item.name===nodeOrName):null):nodeOrName;
-  if(!node&&typeof nodeOrName==='string'&&typeof mhRuntime!=='undefined'){
-    let name=nodeOrName;const seen=new Set();
-    for(let depth=0;depth<32&&!seen.has(name);depth++){seen.add(name);node=mhRuntime.nodes.find(item=>item.name===name);if(node)break;const group=mhRuntime.groups.find(item=>item.name===name);if(!group?.selected)break;name=group.selected;}
-  }
-  const type=String(node?.node_type||'').toLowerCase().replace(/[\s_-]/g,'');
-  if(['hysteria','hysteria2','hy2','tuic'].includes(type)){const quic=componentById('quic');if(!quic?.installed||!quic?.enabled||!quic?.running)return '需启用 QUIC 组';}
   return '';
 }
 function componentNodeAvailable(nodeOrName){return componentNodeUnavailableReason(nodeOrName)==='';}

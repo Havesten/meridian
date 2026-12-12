@@ -4,7 +4,7 @@ use super::*;
 
 const FLAG: &str = "--component-maintenance";
 const GLOBAL_LOCK: &str = "/var/meridian-deployment.lock";
-const SERVICE: &str = "/Plugin/zxproxy/zxproxy.sh";
+const SERVICE: &str = "/Plugin/meridian/meridian.sh";
 
 struct Options {
     home: PathBuf,
@@ -218,10 +218,8 @@ fn require_stopped(executables: &[PathBuf]) -> Result<(), String> {
                             "meridian",
                             "mihomo",
                             "meridian-base-linux-arm64",
-                            "meridian-quic-linux-arm64",
                             "meridian-tun-linux-arm64",
                             "meridian-base-linux-amd64",
-                            "meridian-quic-linux-amd64",
                             "meridian-tun-linux-amd64",
                         ]
                         .contains(&name)
@@ -404,7 +402,7 @@ async fn migrate(options: Options, guard: TransactionGuard) -> Result<(), String
             &manager,
             &guard,
             "/api/components/config",
-            json!({"id":"base","enabled":true,"with_quic":options.quic}),
+            json!({"id":"base","enabled":true}),
         )
         .await?;
         request(
@@ -412,13 +410,6 @@ async fn migrate(options: Options, guard: TransactionGuard) -> Result<(), String
             &guard,
             "/api/components/config",
             json!({"id":"base","auto_start":true}),
-        )
-        .await?;
-        request(
-            &manager,
-            &guard,
-            "/api/components/config",
-            json!({"id":"quic","enabled":options.quic,"auto_start":options.quic}),
         )
         .await?;
         request(
@@ -439,7 +430,7 @@ async fn migrate(options: Options, guard: TransactionGuard) -> Result<(), String
                 .as_array()
                 .and_then(|a| a.iter().find(|c| c["id"] == id))
                 .ok_or("组件状态缺失")?;
-            let enabled = id == "base" || (id == "quic" && options.quic);
+            let enabled = id == "base";
             if item["installed"] != true
                 || item["enabled"] != enabled
                 || item["auto_start"] != enabled
@@ -493,9 +484,9 @@ mod tests {
             "meridian",
             FLAG,
             "--mihomo-dir",
-            "/Plugin/zxproxy/mihomo",
+            "/Plugin/meridian/mihomo",
             "--component-directory",
-            "/mnt/usb1_1/zxproxy",
+            "/mnt/usb1_1/meridian",
             "--deployment-id",
             "test-maintenance-123",
             "--lock-owner-pid",
@@ -551,7 +542,7 @@ mod tests {
                 directory
                     .join("meridian-components")
                     .join(id)
-                    .join(format!("1.2-{}", &item.sha256[..16]))
+                    .join(format!("1.3-{}", &item.sha256[..16]))
                     .join(&item.file)
             );
         }
@@ -559,13 +550,13 @@ mod tests {
     #[test]
     fn service_detection_matches_exact_script_argument_pairs() {
         assert!(matching_service_command(
-            b"/bin/sh\0/Plugin/zxproxy/zxproxy.sh\0_watchdog\0"
+            b"/bin/sh\0/Plugin/meridian/meridian.sh\0_watchdog\0"
         ));
         assert!(!matching_service_command(
-            b"sh\0-c\0echo /Plugin/zxproxy/zxproxy.sh _watchdog\0"
+            b"sh\0-c\0echo /Plugin/meridian/meridian.sh _watchdog\0"
         ));
         assert!(!matching_service_command(
-            b"/bin/sh\0/Plugin/zxproxy/zxproxy.sh\0status\0"
+            b"/bin/sh\0/Plugin/meridian/meridian.sh\0status\0"
         ));
     }
     #[test]

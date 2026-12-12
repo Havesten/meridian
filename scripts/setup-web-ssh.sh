@@ -151,12 +151,12 @@ else
 fi
 awk -v key="$PUBLIC_DATA" '
     {
-        owned = ($NF == "zxproxy-web-terminal")
+        owned = ($NF == "meridian-web-terminal")
         for (i = 1; i < NF; i++)
             if ($i == "ssh-ed25519" && $(i + 1) == key) owned = 1
         if (!owned) print
     }' "$BASE/authorized_keys" >"$WORK/authorized_keys"
-printf 'command="/Plugin/sr7410-ssh/web-ssh/local-only-shell.sh",no-agent-forwarding,no-port-forwarding,no-X11-forwarding %s zxproxy-web-terminal\n' \
+printf 'command="/Plugin/sr7410-ssh/web-ssh/local-only-shell.sh",no-agent-forwarding,no-port-forwarding,no-X11-forwarding %s meridian-web-terminal\n' \
     "$PUBLIC_KEY" >>"$WORK/authorized_keys"
 chmod 600 "$WORK/authorized_keys"
 

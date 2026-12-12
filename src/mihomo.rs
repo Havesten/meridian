@@ -28,9 +28,9 @@ const DEFAULT_MIXED_PORT: u16 = 2335;
 const DEFAULT_REDIR_PORT: u16 = 12346;
 const DEFAULT_DNS_PORT: u16 = 15354;
 const BEIJING_OFFSET_SECS: u64 = 8 * 60 * 60;
-const AD_RULE_PROVIDER_NAME: &str = "__zxproxy_ads";
-const AD_RULE_FILE_NAME: &str = "zxproxy_ads.yaml";
-const AD_RULE_CANDIDATE_FILE_NAME: &str = "zxproxy_ads_candidate.yaml";
+const AD_RULE_PROVIDER_NAME: &str = "__meridian_ads";
+const AD_RULE_FILE_NAME: &str = "meridian_ads.yaml";
+const AD_RULE_CANDIDATE_FILE_NAME: &str = "meridian_ads_candidate.yaml";
 const CORE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CORE_STOP_GRACE: Duration = Duration::from_secs(3);
 const CORE_STOP_KILL_WAIT: Duration = Duration::from_secs(3);
@@ -614,7 +614,7 @@ impl MihomoManager {
         }
         let previous_pid = self.status().await.pid;
         let backup_payload = active_payload.with_file_name(format!(
-            "zxproxy_ads.previous-{}.yaml",
+            "meridian_ads.previous-{}.yaml",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2002,7 +2002,7 @@ fn build_download_client(proxy: &str) -> Result<reqwest::Client, String> {
         .no_proxy()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("zxproxy/0.3 QuantumultX-rule-importer");
+        .user_agent("meridian/1.5 QuantumultX-rule-importer");
     if !proxy.trim().is_empty() {
         let configured =
             reqwest::Proxy::all(proxy.trim()).map_err(|e| format!("下载代理地址无效：{}", e))?;
@@ -2057,7 +2057,42 @@ async fn fetch_text(
     Ok(text)
 }
 
-pub fn validate_settings(settings: &MihomoSettings) -> Result<(), String> {
+pub fn expand_slim_geo_rule(rule: &str) -> Vec<String> {
+    let trimmed = rule.trim();
+    let mut parts = trimmed.split(',');
+    let Some(kind) = parts.next() else {
+        return vec![trimmed.to_string()];
+    };
+    if !kind.eq_ignore_ascii_case("IP-ASN") {
+        return vec![trimmed.to_string()];
+    }
+    let Some(asn) = parts.next().map(str::trim) else {
+        return vec![trimmed.to_string()];
+    };
+    let Some(policy) = parts.next().map(str::trim).filter(|p| !p.is_empty()) else {
+        return vec![trimmed.to_string()];
+    };
+    let cidrs: &[(u8, u8, u8, u8, u8)] = match asn {
+        "62041" => &[
+            (91, 108, 4, 0, 22),
+            (91, 108, 8, 0, 22),
+            (91, 108, 56, 0, 22),
+            (149, 154, 160, 0, 21),
+            (149, 154, 168, 0, 22),
+        ],
+        "62014" => &[(91, 108, 16, 0, 22), (149, 154, 172, 0, 22)],
+        "59930" => &[(91, 108, 12, 0, 22), (91, 108, 20, 0, 22)],
+        "44907" => &[(91, 105, 192, 0, 23), (95, 161, 64, 0, 20)],
+        "211157" => &[(185, 76, 151, 0, 24)],
+        _ => return vec![trimmed.to_string()],
+    };
+    cidrs
+        .iter()
+        .map(|(a, b, c, d, p)| format!("IP-CIDR,{a}.{b}.{c}.{d}/{p},{policy},no-resolve"))
+        .collect()
+}
+
+fn validate_settings(settings: &MihomoSettings) -> Result<(), String> {
     if !settings.lan_interface.is_empty() {
         crate::sys::validate_lan_interface_name(&settings.lan_interface)?;
     }
@@ -2333,7 +2368,14 @@ fn render_config_with_quanx(
     let blocking = crate::blocking::compile(&settings.blocking)?;
     let mut rules: Vec<Value> = blocking.rules.iter().cloned().map(Value::String).collect();
     if settings.quanx_enabled {
-        rules.extend(quanx_rules.iter().cloned().map(Value::String));
+        let mut seen_expanded = std::collections::HashSet::new();
+        for rule in quanx_rules {
+            for expanded in expand_slim_geo_rule(rule) {
+                if seen_expanded.insert(expanded.clone()) {
+                    rules.push(Value::String(expanded));
+                }
+            }
+        }
     }
     for rule in settings.rule_providers.iter().filter(|rule| rule.enabled) {
         rule_providers.insert(
@@ -2418,7 +2460,10 @@ fn render_config_with_quanx(
         "mode": "rule",
         "log-level": "warning",
         "ipv6": false,
-        "geodata-mode": true,
+        "geodata-mode": false,
+        "geox-url": {
+            "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country-lite.mmdb"
+        },
         "geo-auto-update": settings.geo_auto_update,
         "geo-update-interval": settings.geo_update_interval_hours,
         "geodata-loader": "memconservative",
@@ -3157,7 +3202,7 @@ mod tests {
 
     fn temporary_home(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "zxproxy-{label}-{}-{}",
+            "meridian-{label}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -3651,7 +3696,7 @@ mod tests {
     fn sample() -> MihomoSettings {
         let mut settings = MihomoSettings::default();
         settings.binary_path = "/mnt/usb/mihomo".into();
-        settings.data_dir = "/mnt/usb/zxproxy".into();
+        settings.data_dir = "/mnt/usb/meridian".into();
         settings.proxy_providers.push(ProxyProvider {
             name: "airport_main".into(),
             url: "https://example.com/sub?token=secret".into(),
@@ -3710,7 +3755,7 @@ mod tests {
         let rendered = manager
             .render_for_settings_with_ad_path_and_rules(
                 &settings,
-                Some("./rule_providers/zxproxy_ads.yaml"),
+                Some("./rule_providers/meridian_ads.yaml"),
                 &["DOMAIN-SUFFIX,example.org,PROXY".into()],
             )
             .unwrap();
@@ -3718,9 +3763,9 @@ mod tests {
         assert_eq!(config["log-level"], "info");
         assert_eq!(
             config["rules"][0],
-            "RULE-SET,__zxproxy_ads,REJECT,no-resolve"
+            "RULE-SET,__meridian_ads,REJECT,no-resolve"
         );
-        assert!(config["rule-providers"]["__zxproxy_ads"].is_object());
+        assert!(config["rule-providers"]["__meridian_ads"].is_object());
         let groups = config["proxy-groups"].as_array().unwrap();
         let manual = groups.iter().find(|g| g["name"] == "ManualGroup").unwrap();
         assert!(manual.get("url").is_none());
@@ -3981,7 +4026,7 @@ mod tests {
         });
 
         let dir = std::env::temp_dir().join(format!(
-            "zxproxy-mihomo-test-{}-{}",
+            "meridian-mihomo-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -4017,7 +4062,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "zxproxy-mihomo-lifecycle-{}-{}",
+            "meridian-mihomo-lifecycle-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

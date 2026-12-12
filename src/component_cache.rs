@@ -790,7 +790,7 @@ mod tests {
         remember_storage_root(&database, &first.guard, || Ok(())).unwrap();
         remember_storage_root(&database, &second.guard, || Ok(())).unwrap();
         let first_binary = first.obsolete_binary("base", b"first cache");
-        let second_binary = second.obsolete_binary("quic", b"second cache");
+        let second_binary = second.obsolete_binary("tun", b"second cache");
         let roots = load_storage_roots(&database).unwrap();
         let open = |path: &str| {
             if Path::new(path) == first.path {

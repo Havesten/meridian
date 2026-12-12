@@ -338,7 +338,7 @@ pub fn configure_web_firewall(
         }
     }
     // Keep the SSH/proxy guard ahead of the management listener rules.
-    let position = if run_iptables(&["-C", "INPUT", "-j", "ZXACCESS"]) {
+    let position = if run_iptables(&["-C", "INPUT", "-j", "MERIDIAN_ACCESS"]) {
         "2"
     } else {
         "1"
@@ -351,9 +351,9 @@ pub fn configure_web_firewall(
     Ok(())
 }
 
-const MIHOMO_CHAIN: &str = "ZXMIHOMO";
-const MIHOMO_QUIC_CHAIN: &str = "ZXMIHOMO_QUIC";
-const MIHOMO_IPV6_DNS_CHAIN: &str = "ZXMIHOMO6";
+const MIHOMO_CHAIN: &str = "MERIDIAN_NAT";
+const MIHOMO_QUIC_CHAIN: &str = "MERIDIAN_QUIC";
+const MIHOMO_IPV6_DNS_CHAIN: &str = "MERIDIAN6";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BypassClient {
@@ -710,7 +710,7 @@ struct CaptureCleanup {
 }
 
 fn capture_cleanup_plan(nat: &str, filter: &str, native: bool) -> CaptureCleanup {
-    let chain = if native { "ZXPROXY" } else { MIHOMO_CHAIN };
+    let chain = if native { "MERIDIAN_NATIVE" } else { MIHOMO_CHAIN };
     let mut plan = CaptureCleanup::default();
     let mut legacy_interfaces: BTreeMap<String, usize> = BTreeMap::new();
     for line in nat.lines().take(MAX_CAPTURE_RULES) {
@@ -843,7 +843,7 @@ fn clear_capture_rules_with(
             }
         }
     }
-    let chain = if native { "ZXPROXY" } else { MIHOMO_CHAIN };
+    let chain = if native { "MERIDIAN_NATIVE" } else { MIHOMO_CHAIN };
     for (table, target, snapshot) in [("filter", MIHOMO_QUIC_CHAIN, &filter), ("nat", chain, &nat)]
     {
         if (native && table == "filter") || !snapshot_has_chain(snapshot, target) {
@@ -1320,17 +1320,17 @@ fn enable_mihomo_redirect_unlocked(
     Ok(())
 }
 
-/// Query kernel iptables to check if the `ZXPROXY` chain is currently active.
+/// Query kernel iptables to check if the `MERIDIAN_NATIVE` chain is currently active.
 pub fn is_tproxy_enabled() -> bool {
     capture_rule_snapshot("nat")
         .unwrap_or_default()
         .lines()
         .take(MAX_CAPTURE_RULES)
         .filter_map(capture_rule_tokens)
-        .any(|rule| rule[1] == "PREROUTING" && targets_capture_chain(&rule, "ZXPROXY"))
+        .any(|rule| rule[1] == "PREROUTING" && targets_capture_chain(&rule, "MERIDIAN_NATIVE"))
 }
 
-/// Cleanly remove all ZXPROXY transparent proxy iptables rules (idempotent, safe to call anytime).
+/// Cleanly remove all MERIDIAN_NATIVE transparent proxy iptables rules (idempotent, safe to call anytime).
 pub fn disable_tproxy(_lan_if: &str) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || clear_capture_rules(true))
 }
@@ -1357,14 +1357,14 @@ fn enable_tproxy_unlocked(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<
     let dns_p = dns_port.to_string();
     let tcp_p = tcp_port.to_string();
 
-    if !run_iptables(&["-t", "nat", "-N", "ZXPROXY"]) {
-        return Err("创建 iptables 链 ZXPROXY 失败（需要 root 权限）".to_string());
+    if !run_iptables(&["-t", "nat", "-N", "MERIDIAN_NATIVE"]) {
+        return Err("创建 iptables 链 MERIDIAN_NATIVE 失败（需要 root 权限）".to_string());
     }
     let ok = run_iptables(&[
         "-t",
         "nat",
         "-A",
-        "ZXPROXY",
+        "MERIDIAN_NATIVE",
         "-p",
         "udp",
         "--dport",
@@ -1377,7 +1377,7 @@ fn enable_tproxy_unlocked(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<
         "-t",
         "nat",
         "-A",
-        "ZXPROXY",
+        "MERIDIAN_NATIVE",
         "-p",
         "tcp",
         "-d",
@@ -1395,7 +1395,7 @@ fn enable_tproxy_unlocked(lan_if: &str, dns_port: u16, tcp_port: u16) -> Result<
         "-i",
         lan_if,
         "-j",
-        "ZXPROXY",
+        "MERIDIAN_NATIVE",
     ]);
 
     if !ok {
@@ -1445,8 +1445,8 @@ mod tests {
 
     #[test]
     fn mihomo_redirect_cleanup_targets_only_its_own_chain() {
-        assert_eq!(MIHOMO_CHAIN, "ZXMIHOMO");
-        assert_ne!(MIHOMO_CHAIN, "ZXPROXY");
+        assert_eq!(MIHOMO_CHAIN, "MERIDIAN_NAT");
+        assert_ne!(MIHOMO_CHAIN, "MERIDIAN_NATIVE");
     }
 
     #[test]
@@ -1486,32 +1486,32 @@ mod tests {
 
     #[test]
     fn capture_cleanup_correlates_old_interfaces_without_sweeping_other_quic_rules() {
-        let nat = "-N ZXMIHOMO\n\
-            -A PREROUTING -i old-lan -j ZXMIHOMO\n\
-            -A PREROUTING -i br0 -j ZXMIHOMO\n\
+        let nat = "-N MERIDIAN_NAT\n\
+            -A PREROUTING -i old-lan -j MERIDIAN_NAT\n\
+            -A PREROUTING -i br0 -j MERIDIAN_NAT\n\
             -A PREROUTING -i eth9 -j OTHER_APP\n\
-            -A PREROUTING -i br0 -j ZXPROXY\n";
+            -A PREROUTING -i br0 -j MERIDIAN_NATIVE\n";
         let filter = "-A FORWARD -i old-lan ! -o old-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n\
             -A FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT\n\
             -A FORWARD -i br0 ! -o br0 -p udp --dport 443 -j REJECT\n\
             -A FORWARD -i eth9 ! -o eth9 -p udp --dport 443 -j REJECT\n\
             -A FORWARD -s 192.168.1.2/32 -i old-lan ! -o old-lan -p udp --dport 443 -j REJECT\n\
             -A INPUT -j SMARTHOME\n\
-            -A INPUT -j ZXACCESS\n";
+            -A INPUT -j MERIDIAN_ACCESS\n";
         let plan = capture_cleanup_plan(nat, filter, false);
         assert_eq!(plan.nat.len(), 2);
         assert_eq!(plan.filter.len(), 2);
         assert!(plan.filter[0].iter().any(|value| value == "old-lan"));
         assert!(plan.filter[1].iter().any(|value| value == "br0"));
-        assert!(!plan.nat.iter().flatten().any(|value| value == "ZXPROXY"));
+        assert!(!plan.nat.iter().flatten().any(|value| value == "MERIDIAN_NATIVE"));
     }
 
     #[test]
     fn owned_quic_chain_cleanup_works_even_after_nat_reference_is_gone() {
-        let filter = "-A FORWARD -i old-lan ! -o old-lan -j ZXMIHOMO_QUIC\n\
-            -A CUSTOM -g ZXMIHOMO_QUIC\n\
+        let filter = "-A FORWARD -i old-lan ! -o old-lan -j MERIDIAN_QUIC\n\
+            -A CUSTOM -g MERIDIAN_QUIC\n\
             -A FORWARD -i br9 -p udp --dport 443 -j REJECT\n\
-            -A FORWARD -m comment --comment \"ZXMIHOMO_QUIC example\" -j OTHER_APP\n";
+            -A FORWARD -m comment --comment \"MERIDIAN_QUIC example\" -j OTHER_APP\n";
         let plan = capture_cleanup_plan("", filter, false);
         assert!(plan.nat.is_empty());
         assert_eq!(plan.filter.len(), 2);
@@ -1523,7 +1523,7 @@ mod tests {
 
     #[test]
     fn capture_cleanup_is_bounded_and_recognizes_native_legacy_output() {
-        let nat = "-A PREROUTING -i br-lan -j ZXPROXY\n";
+        let nat = "-A PREROUTING -i br-lan -j MERIDIAN_NATIVE\n";
         let filter = "-A FORWARD -d 198.19.240.0/20 -i br-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n\
             -A FORWARD -d 198.19.240.0/20 -i other-lan -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
         let plan = capture_cleanup_plan(nat, filter, true);

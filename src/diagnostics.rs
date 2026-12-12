@@ -318,7 +318,7 @@ pub async fn read_redacted_logs(
     let candidates = vec![
         data_dir.parent().map(|p| p.join("logs")),
         Some(data_dir.join("logs")),
-        Some(std::path::PathBuf::from("/mnt/usb1_1/zxproxy/logs")),
+        Some(std::path::PathBuf::from("/mnt/usb1_1/meridian/logs")),
     ];
     let result = tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};

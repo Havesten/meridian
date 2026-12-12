@@ -3,16 +3,16 @@
 # - Bounded daily service logs with automatic 30-day retention
 # - Self-healing: clears owned capture rules after a crash, then restarts
 # - Native transparent proxy starts OFF; Mihomo restores its saved LAN redirect setting
-# - One-command clean uninstall: /Plugin/zxproxy/zxproxy.sh uninstall
+# - One-command clean uninstall: /Plugin/meridian/meridian.sh uninstall
 
-DIR="/Plugin/zxproxy"
-BIN="/mnt/usb1_1/zxproxy/meridian"
-LOG_DIR="/mnt/usb1_1/zxproxy/logs"
+DIR="/Plugin/meridian"
+BIN="/mnt/usb1_1/meridian/meridian"
+LOG_DIR="/mnt/usb1_1/meridian/logs"
 STATE="$DIR/state.json"
 # Startup fallback only; the saved backend setting takes precedence.
 LAN_IF="${MERIDIAN_LAN_IF:-br0}"
-WD_PID="/var/zxproxy-wd.pid"
-STOP_FLAG="/var/zxproxy.stop"
+WD_PID="/var/meridian-wd.pid"
+STOP_FLAG="/var/meridian.stop"
 HOOK_FILE="/Plugin/dlspeed_rt/dlspeed_monitor.sh"
 
 # Restore the access policy before any proxy listener is started at boot.
@@ -116,11 +116,11 @@ cleanup_capture_chain() (
 )
 
 cleanup_tproxy() {
-    cleanup_capture_chain ZXPROXY '' 1
+    cleanup_capture_chain MERIDIAN_NATIVE '' 1
 }
 
 cleanup_mihomo_redirect() {
-    cleanup_capture_chain ZXMIHOMO ZXMIHOMO_QUIC 0
+    cleanup_capture_chain MERIDIAN_NAT MERIDIAN_QUIC 0
 }
 
 capture_chain_enabled() {
@@ -324,7 +324,7 @@ watchdog_loop() {
             --web-listen 0.0.0.0:9090 \
             2>&1 | "$0" _log_writer
         unset MERIDIAN_UPDATE_ID
-        # Immediately restore stock DNS/FFE if zxproxy exited for any reason
+        # Immediately restore stock DNS/FFE if Meridian exited for any reason
         cleanup_tproxy
         cleanup_mihomo_redirect
         cleanup_web_access
@@ -346,7 +346,7 @@ case "$1" in
         ;;
     start)
         if is_wd_running; then
-            echo "zxproxy already running (watchdog pid $(cat "$WD_PID"))"
+            echo "Meridian already running (watchdog pid $(cat "$WD_PID"))"
             exit 0
         fi
         rm -f "$STOP_FLAG"
@@ -407,12 +407,12 @@ case "$1" in
         else
             echo "Meridian: stopped"
         fi
-        if capture_chain_enabled ZXPROXY; then
+        if capture_chain_enabled MERIDIAN_NATIVE; then
             echo "tproxy: ENABLED"
         else
             echo "tproxy: disabled"
         fi
-        if capture_chain_enabled ZXMIHOMO; then
+        if capture_chain_enabled MERIDIAN_NAT; then
             echo "mihomo transparent: ENABLED"
         else
             echo "mihomo transparent: disabled"
@@ -433,10 +433,10 @@ case "$1" in
     uninstall)
         "$0" stop || exit 1
         if [ -f "$HOOK_FILE" ]; then
-            grep -v "zxproxy-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" && mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE"
+            grep -v "meridian-autostart" "$HOOK_FILE" > "${HOOK_FILE}.tmp" && mv "${HOOK_FILE}.tmp" "$HOOK_FILE" && chmod +x "$HOOK_FILE"
         fi
         rm -rf "$DIR" "$STOP_FLAG" "$WD_PID"
-        echo "zxproxy completely uninstalled (stock router state restored)"
+        echo "Meridian completely uninstalled (stock router state restored)"
         ;;
     *)
         echo "Usage: $0 {start|stop|restart|status|reset-password|reset-security|uninstall}"

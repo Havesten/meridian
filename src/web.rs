@@ -183,7 +183,7 @@ mod security_tests {
         }
         let page = f.request("GET", &f.path("/"), "", "", true).await;
         assert!(page.contains("智能家居"));
-        for term in ["zxproxy", "mihomo", "vpn", "admin", "代理"] {
+        for term in ["meridian", "mihomo", "vpn", "admin", "代理"] {
             assert!(!page.to_lowercase().contains(term), "{term}");
         }
         for path in [

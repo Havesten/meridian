@@ -64,8 +64,8 @@ async fn components_http_status_is_readable_before_installation_and_redacted() {
     let value = maintenance_response_json(&response);
     assert_eq!(value["ok"], true);
     let components = value["components"].as_array().expect("component catalog");
-    assert_eq!(components.len(), 3);
-    for id in ["base", "quic", "tun"] {
+    assert_eq!(components.len(), 2);
+    for id in ["base", "tun"] {
         let component = components
             .iter()
             .find(|entry| entry["id"] == id)

@@ -27,7 +27,7 @@ def refused(action, message):
     raise AssertionError(message)
 
 
-with tempfile.TemporaryDirectory(prefix="zxproxy-web-ssh-") as folder:
+with tempfile.TemporaryDirectory(prefix="meridian-web-ssh-") as folder:
     temp = Path(folder)
     fixture = temp / "own"
     cache = fixture / ".cache/entware"

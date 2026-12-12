@@ -273,13 +273,8 @@ fn uninstall_settings(previous: &ComponentSettings, id: &str) -> Result<Componen
     if previous.get(id).enabled {
         return Err("请先停止此组件，再卸载".into());
     }
-    if id == "base"
-        && ["quic", "tun"].iter().any(|id| {
-            let item = previous.get(id);
-            item.enabled || item.auto_start
-        })
-    {
-        return Err("请先停止 QUIC 与 TUN 组并关闭其开机自启，再卸载基础代理组".into());
+    if id == "base" && (previous.tun.enabled || previous.tun.auto_start) {
+        return Err("请先停止 TUN 组并关闭其开机自启，再卸载基础代理组".into());
     }
     if previous.get(id).installed.is_none() {
         return Err("此组件尚未安装".into());
@@ -304,13 +299,13 @@ impl MihomoManager {
             {
                 return Err("请先停止基础代理组和 LAN 透明接管，再卸载".into());
             }
-            for dependent in ["quic", "tun"] {
+            {
                 let mut children = self.components.children.lock().await;
                 if children
-                    .get_mut(dependent)
+                    .get_mut("tun")
                     .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_))))
                 {
-                    return Err("请先停止 QUIC 与 TUN 组，再卸载基础代理组".into());
+                    return Err("请先停止 TUN 组，再卸载基础代理组".into());
                 }
             }
         } else {
@@ -713,9 +708,9 @@ mod tests {
         assert!(next.base.installed.is_none());
         assert!(!next.base.auto_start);
         assert_eq!(next.bridge_secret, old.bridge_secret);
-        old.quic.auto_start = true;
+        old.tun.auto_start = true;
         assert!(uninstall_settings(&old, "base").is_err());
-        old.quic.auto_start = false;
+        old.tun.auto_start = false;
         old.tun.enabled = true;
         assert!(uninstall_settings(&old, "base").is_err());
         old.tun.enabled = false;

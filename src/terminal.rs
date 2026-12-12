@@ -1448,8 +1448,8 @@ mod tests {
             "rm -rf {/etc,/var}",
             "rm -rf /tmp/../../etc",
             "rm -rf /etc",
-            "rm -rf /Plugin/zxproxy/meridian",
-            "rm -rf /Plugin/zxproxy/data",
+            "rm -rf /Plugin/meridian/meridian",
+            "rm -rf /Plugin/meridian/data",
             "mkfs.ext4 /dev/sda",
             "dd if=/dev/zero of=/dev/sda",
             "sh -c 'rm -rf /'",
@@ -1476,8 +1476,8 @@ mod tests {
             "printf 'hello\\n'",
             "ls -la",
             "rm -rf ./build",
-            "/Plugin/zxproxy/zxproxy.sh restart",
-            "service zxproxy restart",
+            "/Plugin/meridian/meridian.sh restart",
+            "service meridian restart",
         ] {
             assert!(
                 !high_risk_shell_line(command.as_bytes()),

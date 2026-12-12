@@ -17,7 +17,7 @@ db=json.loads(path.read_text()) if path.exists() else {'filter':{'INPUT':[]},'na
 a=sys.argv[1:]; table='filter'
 if a[:1]==['-t']: table=a[1]; a=a[2:]
 op,chain=a[:2]; rules=a[2:]; chains=db[table]
-if (root/'fail-ip6').exists() and family=='ip6tables' and op=='-A' and chain.startswith('ZXAC_'): sys.exit(1)
+if (root/'fail-ip6').exists() and family=='ip6tables' and op=='-A' and chain.startswith('MERIDIAN_AC_'): sys.exit(1)
 if op=='-N':
  if chain in chains: sys.exit(1)
  chains[chain]=[]
@@ -25,7 +25,7 @@ elif chain not in chains: sys.exit(1)
 elif op=='-S':
  print('\n'.join('-A '+chain+' '+ ' '.join(r) for r in chains[chain])); sys.exit(0)
 elif op=='-F':
- if not chain.startswith('ZXAC_'): raise AssertionError('Refusing non-owned flush')
+ if not chain.startswith('MERIDIAN_AC_'): raise AssertionError('Refusing non-owned flush')
  chains[chain]=[]
 elif op=='-C': sys.exit(0 if rules in chains[chain] else 1)
 elif op=='-A': chains[chain].append(rules)
@@ -48,7 +48,7 @@ def check(value, message):
         raise AssertionError(message)
 
 
-with tempfile.TemporaryDirectory(prefix="zx-access-model-") as temporary:
+with tempfile.TemporaryDirectory(prefix="meridian-access-model-") as temporary:
     root = Path(temporary)
     for folder in ["bin", "base", "proc", "proc/123"]:
         (root / folder).mkdir()
@@ -80,11 +80,11 @@ with tempfile.TemporaryDirectory(prefix="zx-access-model-") as temporary:
     replacements = {
         "PATH=/bin:/sbin:/usr/bin:/usr/sbin": f"PATH={root}/bin:/bin:/sbin:/usr/bin:/usr/sbin",
         "BASE=/Plugin/sr7410-ssh": f"BASE={root}/base",
-        "POLICY=/Plugin/zxproxy/access.conf": f"POLICY={root}/access.conf",
-        "CONFIG=/Plugin/zxproxy/mihomo/config.yaml": f"CONFIG={root}/config.yaml",
+        "POLICY=/Plugin/meridian/access.conf": f"POLICY={root}/access.conf",
+        "CONFIG=/Plugin/meridian/mihomo/config.yaml": f"CONFIG={root}/config.yaml",
         "PIDFILE=/var/sr7410-access.pid": f"PIDFILE={root}/watcher.pid",
         "LOCK=/var/sr7410-access.apply.lock": f"LOCK={root}/lock",
-        "PAUSED=/var/zxproxy-proxy-wan.paused": f"PAUSED={root}/paused",
+        "PAUSED=/var/meridian-proxy-wan.paused": f"PAUSED={root}/paused",
         "PROC=/proc": f"PROC={root}/proc",
         "SSH_PID=/var/sr7410-ssh/dropbear.pid": f"SSH_PID={root}/ssh.pid",
         '[ "$(id -u)" = 0 ] || fail': ': # root is not needed for model tests',
@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix="zx-access-model-") as temporary:
 
     def verdict(family, interface, protocol, port):
         db = database(family)["filter"]
-        chain = db["ZXACCESS"][0][-1]
+        chain = db["MERIDIAN_ACCESS"][0][-1]
         for rule in db[chain]:
             def argument(name):
                 return rule[rule.index(name) + 1] if name in rule else None
@@ -161,12 +161,12 @@ with tempfile.TemporaryDirectory(prefix="zx-access-model-") as temporary:
     check(not run("resume-proxy")["proxy_wan_effective"], "Broad authentication bypass accepted")
     configuration(True)
     check(run("resume-proxy")["proxy_wan_effective"], "Valid authentication did not restore desired policy")
-    before4 = database()["filter"]["ZXACCESS"]
-    before6 = database("ip6tables")["filter"]["ZXACCESS"]
+    before4 = database()["filter"]["MERIDIAN_ACCESS"]
+    before6 = database("ip6tables")["filter"]["MERIDIAN_ACCESS"]
     (root / "bin/fail-ip6").touch()
     policy(False, False)
     run(success=False)
-    check(database()["filter"]["ZXACCESS"] == before4 and database("ip6tables")["filter"]["ZXACCESS"] == before6,
+    check(database()["filter"]["MERIDIAN_ACCESS"] == before4 and database("ip6tables")["filter"]["MERIDIAN_ACCESS"] == before6,
           "Partial preparation must not change either active chain")
     (root / "bin/fail-ip6").unlink()
     print("PASS: transition pause, bypass rejection and preparation failure preserve active policy")

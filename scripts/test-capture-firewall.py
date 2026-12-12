@@ -32,10 +32,10 @@ if op=='-D':
  if rule not in chains[chain]: sys.exit(1)
  chains[chain].remove(rule)
 elif op=='-F':
- assert chain in ['ZXMIHOMO','ZXMIHOMO_QUIC','ZXPROXY'], 'Unrelated chain flush'
+ assert chain in ['MERIDIAN_NAT','MERIDIAN_QUIC','MERIDIAN_NATIVE'], 'Unrelated chain flush'
  chains[chain]=[]
 elif op=='-X':
- assert chain in ['ZXMIHOMO','ZXMIHOMO_QUIC','ZXPROXY'], 'Unrelated chain delete'
+ assert chain in ['MERIDIAN_NAT','MERIDIAN_QUIC','MERIDIAN_NATIVE'], 'Unrelated chain delete'
  if chains[chain]: sys.exit(1)
  for values in chains.values():
   for value in values:
@@ -52,7 +52,7 @@ def main():
         fake = root / "iptables"
         fake.write_text(FAKE)
         fake.chmod(0o700)
-        source = (ROOT / "scripts/zxproxy.sh").read_text(encoding="utf-8")
+        source = (ROOT / "scripts/meridian.sh").read_text(encoding="utf-8")
         assert 'MERIDIAN_LAN_IF:-br0' in source
         assert '--lan-if "$LAN_IF"' in source
         anchor = 'case "$1" in\n    _log_writer)'
@@ -90,32 +90,32 @@ def main():
         conditional_rule = ["-s", "192.168.100.2/32", *old_rule("old-lan")]
         native_rule = ["-d", "198.19.240.0/20", "-i", "legacy-lan", "-p", "udp", "-m", "udp",
                        "--dport", "443", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"]
-        quoted_rule = ["-m", "comment", "--comment", '"$(touch injected) ZXMIHOMO"', "-j", "OTHER_APP"]
+        quoted_rule = ["-m", "comment", "--comment", '"$(touch injected) MERIDIAN_NAT"', "-j", "OTHER_APP"]
         db = {
             "nat": {
                 "PREROUTING": [
-                    ["-i", "old-lan", "-j", "ZXMIHOMO"],
-                    ["-i", "old-lan", "-j", "ZXMIHOMO"],
-                    ["-i", "eth0.3", "-j", "ZXMIHOMO"],
-                    ["-i", "legacy-lan", "-j", "ZXPROXY"],
+                    ["-i", "old-lan", "-j", "MERIDIAN_NAT"],
+                    ["-i", "old-lan", "-j", "MERIDIAN_NAT"],
+                    ["-i", "eth0.3", "-j", "MERIDIAN_NAT"],
+                    ["-i", "legacy-lan", "-j", "MERIDIAN_NATIVE"],
                     ["-i", "foreign-lan", "-j", "OTHER_APP"],
                     quoted_rule,
                 ],
-                "CUSTOM": [["-i", "br-other", "-g", "ZXMIHOMO"]],
-                "ZXMIHOMO": [["-p", "tcp", "-j", "REDIRECT", "--to-ports", "12346"]],
-                "ZXPROXY": [],
+                "CUSTOM": [["-i", "br-other", "-g", "MERIDIAN_NAT"]],
+                "MERIDIAN_NAT": [["-p", "tcp", "-j", "REDIRECT", "--to-ports", "12346"]],
+                "MERIDIAN_NATIVE": [],
                 "OTHER_APP": [],
-                "ZXMIHOMO_EXTRA": [["-j", "RETURN"]],
+                "MERIDIAN_NAT_EXTRA": [["-j", "RETURN"]],
             },
             "filter": {
-                "INPUT": [["-j", "SMARTHOME"], ["-j", "ZXACCESS"]],
+                "INPUT": [["-j", "SMARTHOME"], ["-j", "MERIDIAN_ACCESS"]],
                 "FORWARD": [old_rule("old-lan"), old_rule("old-lan"), old_rule("eth0.3"),
                             unrelated_rule, conditional_rule, native_rule,
-                            ["-i", "orphan-lan", "!", "-o", "orphan-lan", "-j", "ZXMIHOMO_QUIC"]],
-                "CUSTOM": [["-g", "ZXMIHOMO_QUIC"]],
-                "ZXMIHOMO_QUIC": [["-p", "udp", "--dport", "443", "-j", "REJECT"]],
+                            ["-i", "orphan-lan", "!", "-o", "orphan-lan", "-j", "MERIDIAN_QUIC"]],
+                "CUSTOM": [["-g", "MERIDIAN_QUIC"]],
+                "MERIDIAN_QUIC": [["-p", "udp", "--dport", "443", "-j", "REJECT"]],
                 "SMARTHOME": [["-i", "br0", "-j", "ACCEPT"]],
-                "ZXACCESS": [["-i", "br0", "-j", "RETURN"]],
+                "MERIDIAN_ACCESS": [["-i", "br0", "-j", "RETURN"]],
             },
         }
         database.write_text(json.dumps(db))
@@ -124,22 +124,22 @@ def main():
         assert "tproxy: ENABLED" in output
         run("_test-cleanup")
         cleaned = json.loads(database.read_text())
-        assert "ZXMIHOMO" not in cleaned["nat"]
-        assert "ZXMIHOMO_QUIC" not in cleaned["filter"]
+        assert "MERIDIAN_NAT" not in cleaned["nat"]
+        assert "MERIDIAN_QUIC" not in cleaned["filter"]
         assert cleaned["nat"]["CUSTOM"] == []
         assert cleaned["filter"]["CUSTOM"] == []
         assert cleaned["filter"]["FORWARD"] == [unrelated_rule, conditional_rule, native_rule]
         assert cleaned["filter"]["INPUT"] == db["filter"]["INPUT"]
         assert cleaned["filter"]["SMARTHOME"] == db["filter"]["SMARTHOME"]
-        assert cleaned["filter"]["ZXACCESS"] == db["filter"]["ZXACCESS"]
-        assert cleaned["nat"]["ZXMIHOMO_EXTRA"] == db["nat"]["ZXMIHOMO_EXTRA"]
+        assert cleaned["filter"]["MERIDIAN_ACCESS"] == db["filter"]["MERIDIAN_ACCESS"]
+        assert cleaned["nat"]["MERIDIAN_NAT_EXTRA"] == db["nat"]["MERIDIAN_NAT_EXTRA"]
         assert cleaned["nat"]["PREROUTING"] == db["nat"]["PREROUTING"][3:]
         assert not (root / "injected").exists()
         run("_test-cleanup")
         assert json.loads(database.read_text()) == cleaned
         run("_test-native")
         native_cleaned = json.loads(database.read_text())
-        assert "ZXPROXY" not in native_cleaned["nat"]
+        assert "MERIDIAN_NATIVE" not in native_cleaned["nat"]
         assert native_cleaned["filter"]["FORWARD"] == [unrelated_rule, conditional_rule]
         assert "mihomo transparent: disabled" in run("status")
         print("PASS: cleanup works without head; old interfaces and owned QUIC orphans cleaned; unrelated rules preserved")

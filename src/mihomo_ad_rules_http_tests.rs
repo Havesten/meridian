@@ -306,7 +306,7 @@ async fn ad_rule_toggle_removes_runtime_policy_and_restores_it_without_deleting_
     let path = fixture.path("/api/mihomo/ad-rules/toggle");
     let headers = fixture.management_headers().await;
     let policy_path = std::path::Path::new(&fixture.mihomo.settings().data_dir)
-        .join("rule_providers/zxproxy_ads.yaml");
+        .join("rule_providers/meridian_ads.yaml");
     std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
     let policy = include_bytes!("mihomo_ad_rules_fixtures/awa_payload.yaml");
     std::fs::write(&policy_path, policy).unwrap();
@@ -339,7 +339,7 @@ async fn ad_rule_toggle_removes_runtime_policy_and_restores_it_without_deleting_
             serde_json::from_slice(&std::fs::read(fixture.dir.join("mihomo/config.yaml")).unwrap())
                 .unwrap();
         assert_eq!(
-            runtime["rule-providers"].get("__zxproxy_ads").is_some(),
+            runtime["rule-providers"].get("__meridian_ads").is_some(),
             enabled
         );
         assert_eq!(
@@ -347,7 +347,7 @@ async fn ad_rule_toggle_removes_runtime_policy_and_restores_it_without_deleting_
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|rule| { rule.as_str() == Some("RULE-SET,__zxproxy_ads,REJECT,no-resolve") }),
+                .any(|rule| { rule.as_str() == Some("RULE-SET,__meridian_ads,REJECT,no-resolve") }),
             enabled
         );
         assert_eq!(std::fs::read(&policy_path).unwrap(), policy);

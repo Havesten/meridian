@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-SOURCE = Path(__file__).with_name("zxproxy.sh").read_text(encoding="utf-8")
+SOURCE = Path(__file__).with_name("meridian.sh").read_text(encoding="utf-8")
 
 
 class ShutdownTests(unittest.TestCase):
@@ -27,12 +27,12 @@ class ShutdownTests(unittest.TestCase):
                 sleep = fakebin / "sleep"
                 sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 sleep.chmod(0o700)
-                script = SOURCE.replace('DIR="/Plugin/zxproxy"', 'DIR="' + str(service_dir) + '"').replace('BIN="/mnt/usb1_1/zxproxy/meridian"', 'BIN="' + str(binary) + '"')
-                script = script.replace('WD_PID="/var/zxproxy-wd.pid"', 'WD_PID="' + str(root / "watchdog.pid") + '"').replace('STOP_FLAG="/var/zxproxy.stop"', 'STOP_FLAG="' + str(root / "stop") + '"')
+                script = SOURCE.replace('DIR="/Plugin/meridian"', 'DIR="' + str(service_dir) + '"').replace('BIN="/mnt/usb1_1/meridian/meridian"', 'BIN="' + str(binary) + '"')
+                script = script.replace('WD_PID="/var/meridian-wd.pid"', 'WD_PID="' + str(root / "watchdog.pid") + '"').replace('STOP_FLAG="/var/meridian.stop"', 'STOP_FLAG="' + str(root / "stop") + '"')
                 script = script.replace("/proc/[0-9]*", str(root / "proc/[0-9]*"))
                 # Record signals without touching a real process.
                 script = script.replace("#!/bin/sh", "#!/bin/sh\nkill() { printf '%s\\n' \"$*\" >> '" + str(root / "signals") + "'; return 1; }", 1)
-                file = root / "zxproxy.sh"
+                file = root / "meridian.sh"
                 file.write_text(script, encoding="utf-8")
                 file.chmod(0o700)
                 result = subprocess.run(["sh", str(file), action], env={**os.environ, "PATH": str(fakebin) + os.pathsep + os.environ["PATH"]}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
