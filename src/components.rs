@@ -16,7 +16,7 @@ pub(super) const DOWNLOAD_BASE: &str = "https://oss-v1-sq1.fuukir.cn/DL/Meridian
 // Component catalog version identifies the verified component binaries and
 // install paths; COMPONENT_RELEASE_TAG identifies the GitHub Release fallback.
 pub(super) const COMPONENT_VERSION: &str = "1.3";
-pub(super) const COMPONENT_RELEASE_TAG: &str = "v1.5.1";
+pub(super) const COMPONENT_RELEASE_TAG: &str = "v1.5.2";
 const OWNER: &str = "Meridian components v1\n";
 const MAX_ARTIFACT: u64 = 160 * 1024 * 1024;
 const RESERVE_BYTES: u64 = 8 * 1024 * 1024;
@@ -2283,13 +2283,41 @@ fn validate_elf(path: &Path, arch: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn component_go_runtime_defaults(role: &str) -> (&'static str, &'static str, &'static str) {
-    // Tune Go GC and soft heap limits for embedded routers (e.g. dual-core
-    // Cortex-A53 with ~512 MiB RAM) so idle RSS stays low without GC thrashing.
-    match role {
-        "tun" => ("30", "24MiB", "2"),
-        _ => ("30", "48MiB", "2"),
+fn parse_mem_total_mib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb / 1024);
+        }
     }
+    None
+}
+
+fn system_mem_total_mib() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(parse_mem_total_mib)
+}
+
+fn component_go_runtime_defaults_for_mem(
+    role: &str,
+    mem_total_mib: Option<u64>,
+) -> (&'static str, &'static str, &'static str) {
+    // On routers with >= 512 MiB system RAM (e.g. SR7410's 663 MiB), relaxing GOGC
+    // from 30 to 80 cuts GC cycles ~2.7x during high-throughput proxy transfers
+    // while keeping memory bounded well below available RAM.
+    let generous = mem_total_mib.is_some_and(|mib| mib >= 512);
+    match (role, generous) {
+        ("tun", true) => ("60", "48MiB", "2"),
+        ("tun", false) => ("30", "24MiB", "2"),
+        (_, true) => ("80", "96MiB", "2"),
+        (_, false) => ("30", "48MiB", "2"),
+    }
+}
+
+fn component_go_runtime_defaults(role: &str) -> (&'static str, &'static str, &'static str) {
+    component_go_runtime_defaults_for_mem(role, system_mem_total_mib())
 }
 
 fn apply_component_go_runtime_env(command: &mut Command, role: &str) {
@@ -2314,8 +2342,26 @@ mod runtime_tuning_tests {
 
     #[test]
     fn go_runtime_defaults_match_component_roles() {
-        assert_eq!(component_go_runtime_defaults("base"), ("30", "48MiB", "2"));
-        assert_eq!(component_go_runtime_defaults("tun"), ("30", "24MiB", "2"));
+        assert_eq!(
+            component_go_runtime_defaults_for_mem("base", Some(256)),
+            ("30", "48MiB", "2")
+        );
+        assert_eq!(
+            component_go_runtime_defaults_for_mem("tun", Some(256)),
+            ("30", "24MiB", "2")
+        );
+        assert_eq!(
+            component_go_runtime_defaults_for_mem("base", Some(663)),
+            ("80", "96MiB", "2")
+        );
+        assert_eq!(
+            component_go_runtime_defaults_for_mem("tun", Some(663)),
+            ("60", "48MiB", "2")
+        );
+        assert_eq!(
+            parse_mem_total_mib("MemTotal:       679284 kB\nMemFree:        276152 kB\n"),
+            Some(663)
+        );
     }
 }
 

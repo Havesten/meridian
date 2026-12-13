@@ -490,6 +490,8 @@ function renderMihomoSettings(s) {
   document.getElementById('mh-geo-enabled').checked = !!s.geo_auto_update;
   document.getElementById('mh-cn-direct').checked = !!s.route_cn_direct;
   document.getElementById('mh-redirect-enabled').checked = !!s.redirect_enabled;
+  const hwOffloadEl = document.getElementById('mh-hw-direct-offload');
+  if (hwOffloadEl) hwOffloadEl.checked = !!s.hardware_direct_offload;
   updateQuanxControls();
   document.getElementById('mh-proxy-providers').innerHTML = (s.proxy_providers || []).map((p, i) =>
     '<div class="mh-provider-row mh-proxy-row">' +
@@ -556,6 +558,8 @@ function readMihomoSettings() {
   s.geo_auto_update = document.getElementById('mh-geo-enabled').checked;
   s.route_cn_direct = document.getElementById('mh-cn-direct').checked;
   s.redirect_enabled = document.getElementById('mh-redirect-enabled').checked;
+  const hwOffloadEl = document.getElementById('mh-hw-direct-offload');
+  if (hwOffloadEl && (typeof mihomoSettings?.hardware_direct_offload === 'boolean' || hwOffloadEl.checked)) s.hardware_direct_offload = hwOffloadEl.checked;
   const ipv6GuardEl = document.getElementById('mh-ipv6-dns-guard');
   if (ipv6GuardEl && (typeof mihomoSettings?.ipv6_dns_leak_guard === 'boolean' || ipv6GuardEl.checked)) s.ipv6_dns_leak_guard = ipv6GuardEl.checked;
   const closeSwitchEl = document.getElementById('mh-close-on-switch');

@@ -2,7 +2,7 @@
 
 面向 Linux AArch64 路由器的轻量级网络管理面板，采用 Rust 构建为静态 musl 单文件程序，通过本机控制接口管理精简版 Mihomo 核心。
 
-- 当前版本：**v1.5.1**（组件版本：**v1.3**）
+- 当前版本：**v1.5.2**（组件版本：**v1.3**）
 - 项目主页：[Havesten/meridian](https://github.com/Havesten/meridian)
 
 ## 特性
@@ -12,7 +12,7 @@
   - **基础代理组（`base`）**：原生内置常用协议及 Hysteria2 / TUIC，深度裁剪并经 UPX 压缩，ARM64 仅约 5.4 MiB。
   - **TUN 组（`tun`，可选）**：基于内核 `system` 栈的虚拟网卡接管，与 LAN 透明重定向互斥，ARM64 仅约 4.9 MiB。
   - 默认使用精简 `country-lite.mmdb`（约 400 KB），无需大型 GeoIP / ASN 数据库。
-- **网络接管与防护**：LAN 接口 IPv4 TCP/DNS 透明接管、局域网设备绕过（IPv4/MAC）、IPv6 DNS 泄漏防护、域名拦截。
+- **网络接管与防护**：LAN 接口 IPv4 TCP/DNS 透明接管、硬件直连加速（Fake-IP 精准接管，非代理直连走路由器硬件转发）、局域网设备绕过（IPv4/MAC）、IPv6 DNS 泄漏防护、域名拦截。
 - **运行监测与维护**：CPU/内存/温度监测、流量统计、脱敏日志与连通性自检、配置备份恢复、缓存清理、GitHub Release 在线校验更新与回退。
 - **安全与适配**：HTTPS 隐藏入口与登录保护；ZTE SR7410 专属功能（访问防护、Web SSH 等）由设置页总开关控制，默认关闭，通用 Linux AArch64 设备开箱可用。
 

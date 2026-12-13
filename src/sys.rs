@@ -910,15 +910,124 @@ pub async fn disable_all_mihomo_redirects_async() -> Result<(), String> {
     .await
 }
 
+pub const FAKE_IP_CIDR: &str = "198.18.0.0/16";
+
+pub fn sr7410_rps_cpu_mask(online_cpus: usize) -> String {
+    let count = online_cpus.clamp(2, 8);
+    format!("{:x}", (1u32 << count) - 1)
+}
+
+fn write_sys_value_if_changed(path: &std::path::Path, desired: &str) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    if let Ok(current) = std::fs::read_to_string(path) {
+        if current.trim() == desired {
+            return false;
+        }
+    }
+    std::fs::write(path, desired).is_ok()
+}
+
+/// Apply ZTE SR7410 kernel network optimizations (only when SR7410 exclusive mode is enabled):
+/// - RPS/RFS across all online CPU cores so NET_RX SoftIRQs do not pin CPU0 at ~120-170 Mbps
+/// - 4 MiB UDP/socket rmem_max/wmem_max for QUIC/Hysteria2 throughput
+/// - PPPoE MTU probing, TFO, backlog, and ppp0 tx_queue_len (>= 128)
+pub fn apply_sr7410_network_tuning(lan_if: &str) {
+    if !crate::platform::sr7410_enabled() {
+        return;
+    }
+    let sysctls = [
+        ("/proc/sys/net/core/rmem_max", "4194304"),
+        ("/proc/sys/net/core/wmem_max", "4194304"),
+        ("/proc/sys/net/core/netdev_max_backlog", "2048"),
+        ("/proc/sys/net/ipv4/tcp_mtu_probing", "1"),
+        ("/proc/sys/net/ipv4/tcp_fastopen", "3"),
+        ("/proc/sys/net/core/rps_sock_flow_entries", "4096"),
+    ];
+    let mut changed = 0usize;
+    for (path, value) in sysctls {
+        if write_sys_value_if_changed(std::path::Path::new(path), value) {
+            changed += 1;
+        }
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let mask = sr7410_rps_cpu_mask(cpus);
+    let mut ifaces: Vec<&str> = vec!["eth0", "eth1", "br0", "ppp0"];
+    if !lan_if.is_empty()
+        && validate_lan_interface_name(lan_if).is_ok()
+        && !ifaces.contains(&lan_if)
+    {
+        ifaces.push(lan_if);
+    }
+    for iface in ifaces {
+        let rps_path = format!("/sys/class/net/{iface}/queues/rx-0/rps_cpus");
+        let flow_path = format!("/sys/class/net/{iface}/queues/rx-0/rps_flow_cnt");
+        if write_sys_value_if_changed(std::path::Path::new(&rps_path), &mask) {
+            changed += 1;
+        }
+        if write_sys_value_if_changed(std::path::Path::new(&flow_path), "1024") {
+            changed += 1;
+        }
+    }
+    let ppp_qlen = std::path::Path::new("/sys/class/net/ppp0/tx_queue_len");
+    if let Ok(cur) = std::fs::read_to_string(ppp_qlen) {
+        if cur.trim().parse::<u32>().is_ok_and(|v| v < 128) && std::fs::write(ppp_qlen, "128").is_ok()
+        {
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        eprintln!(
+            "[sys] SR7410 network tuning applied ({changed} updates, RPS mask=0x{mask}, UDP buf=4MiB)"
+        );
+    }
+}
+
+/// Reset RPS/RFS overrides when SR7410 exclusive mode is disabled.
+pub fn reset_sr7410_network_tuning(lan_if: &str) {
+    let _ = write_sys_value_if_changed(
+        std::path::Path::new("/proc/sys/net/core/rps_sock_flow_entries"),
+        "0",
+    );
+    let mut ifaces: Vec<&str> = vec!["eth0", "eth1", "br0", "ppp0"];
+    if !lan_if.is_empty()
+        && validate_lan_interface_name(lan_if).is_ok()
+        && !ifaces.contains(&lan_if)
+    {
+        ifaces.push(lan_if);
+    }
+    for iface in ifaces {
+        let _ = write_sys_value_if_changed(
+            std::path::Path::new(&format!("/sys/class/net/{iface}/queues/rx-0/rps_cpus")),
+            "0",
+        );
+        let _ = write_sys_value_if_changed(
+            std::path::Path::new(&format!("/sys/class/net/{iface}/queues/rx-0/rps_flow_cnt")),
+            "0",
+        );
+    }
+}
+
 pub async fn enable_mihomo_redirect_with_options_async(
     lan_if: String,
     dns_port: u16,
     redir_port: u16,
     bypass_clients: Vec<String>,
     ipv6_dns_guard: bool,
+    fake_ip_only: bool,
 ) -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), move || {
-        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port, &bypass_clients, ipv6_dns_guard)
+        enable_mihomo_redirect_unlocked(
+            &lan_if,
+            dns_port,
+            redir_port,
+            &bypass_clients,
+            ipv6_dns_guard,
+            fake_ip_only,
+        )
     })
     .await
 }
@@ -931,19 +1040,21 @@ pub async fn ensure_mihomo_redirect_with_options_async(
     redir_port: u16,
     bypass_clients: Vec<String>,
     ipv6_dns_guard: bool,
+    fake_ip_only: bool,
 ) -> Result<(), String> {
     capture_mutation_async_with(capture_mutation_lock(), move || {
         validate_existing_lan_interface(&lan_if)?;
         let deadline = Instant::now() + CAPTURE_OPERATION_TIMEOUT;
         let nat = capture_rule_snapshot_with("nat", deadline, &mut iptables_output)?;
         let filter = capture_rule_snapshot_with("filter", deadline, &mut iptables_output)?;
-        if mihomo_redirect_snapshot_complete_with_bypass(
+        if mihomo_redirect_snapshot_complete_with_options(
             &nat,
             &filter,
             &lan_if,
             dns_port,
             redir_port,
             &bypass_clients,
+            fake_ip_only,
         ) {
             record_mihomo_redirect_cache(&lan_if, true);
             if ipv6_dns_guard {
@@ -953,7 +1064,14 @@ pub async fn ensure_mihomo_redirect_with_options_async(
             }
             return Ok(());
         }
-        enable_mihomo_redirect_unlocked(&lan_if, dns_port, redir_port, &bypass_clients, ipv6_dns_guard)
+        enable_mihomo_redirect_unlocked(
+            &lan_if,
+            dns_port,
+            redir_port,
+            &bypass_clients,
+            ipv6_dns_guard,
+            fake_ip_only,
+        )
     })
     .await
 }
@@ -989,16 +1107,25 @@ fn mihomo_redirect_snapshot_complete(
     dns_port: u16,
     redir_port: u16,
 ) -> bool {
-    mihomo_redirect_snapshot_complete_with_bypass(nat, filter, lan_if, dns_port, redir_port, &[])
+    mihomo_redirect_snapshot_complete_with_options(
+        nat,
+        filter,
+        lan_if,
+        dns_port,
+        redir_port,
+        &[],
+        false,
+    )
 }
 
-fn mihomo_redirect_snapshot_complete_with_bypass(
+fn mihomo_redirect_snapshot_complete_with_options(
     nat: &str,
     filter: &str,
     lan_if: &str,
     dns_port: u16,
     redir_port: u16,
     bypass_clients: &[String],
+    fake_ip_only: bool,
 ) -> bool {
     if validate_lan_interface_name(lan_if).is_err()
         || !snapshot_has_chain(nat, MIHOMO_CHAIN)
@@ -1041,25 +1168,34 @@ fn mihomo_redirect_snapshot_complete_with_bypass(
             "-A {MIHOMO_CHAIN} -p {protocol} --dport 53 -j REDIRECT --to-ports {dns_port}"
         )));
     }
-    for cidr in [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    ] {
-        expected_nat.push(expected(format!("-A {MIHOMO_CHAIN} -d {cidr} -j RETURN")));
+    if fake_ip_only {
+        expected_nat.push(expected(format!(
+            "-A {MIHOMO_CHAIN} -d {FAKE_IP_CIDR} -p tcp -j REDIRECT --to-ports {redir_port}"
+        )));
+        expected_filter.push(expected(format!(
+            "-A {MIHOMO_QUIC_CHAIN} -d {FAKE_IP_CIDR} -p udp --dport 443 -j REJECT"
+        )));
+    } else {
+        for cidr in [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ] {
+            expected_nat.push(expected(format!("-A {MIHOMO_CHAIN} -d {cidr} -j RETURN")));
+        }
+        expected_nat.push(expected(format!(
+            "-A {MIHOMO_CHAIN} -p tcp -j REDIRECT --to-ports {redir_port}"
+        )));
+        expected_filter.push(expected(format!(
+            "-A {MIHOMO_QUIC_CHAIN} -p udp --dport 443 -j REJECT"
+        )));
     }
-    expected_nat.push(expected(format!(
-        "-A {MIHOMO_CHAIN} -p tcp -j REDIRECT --to-ports {redir_port}"
-    )));
-    expected_filter.push(expected(format!(
-        "-A {MIHOMO_QUIC_CHAIN} -p udp --dport 443 -j REJECT"
-    )));
     let owned_nat: Vec<_> = nat_rules
         .iter()
         .filter(|rule| rule[1] == MIHOMO_CHAIN)
@@ -1110,7 +1246,7 @@ pub async fn is_mihomo_redirect_enabled_cached_async(lan_if: String) -> Result<b
 #[cfg(test)]
 pub fn enable_mihomo_redirect(lan_if: &str, dns_port: u16, redir_port: u16) -> Result<(), String> {
     capture_mutation_with(capture_mutation_lock(), || {
-        enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port, &[], false)
+        enable_mihomo_redirect_unlocked(lan_if, dns_port, redir_port, &[], false, false)
     })
 }
 
@@ -1120,6 +1256,7 @@ fn enable_mihomo_redirect_unlocked(
     redir_port: u16,
     bypass_clients: &[String],
     ipv6_dns_guard: bool,
+    fake_ip_only: bool,
 ) -> Result<(), String> {
     // Reject stale/missing interfaces before even reading or changing iptables.
     validate_existing_lan_interface(lan_if)?;
@@ -1182,18 +1319,35 @@ fn enable_mihomo_redirect_unlocked(
             }
         }
     }
-    ok &= run_iptables(&[
-        "-t",
-        "filter",
-        "-A",
-        MIHOMO_QUIC_CHAIN,
-        "-p",
-        "udp",
-        "--dport",
-        "443",
-        "-j",
-        "REJECT",
-    ]);
+    if fake_ip_only {
+        ok &= run_iptables(&[
+            "-t",
+            "filter",
+            "-A",
+            MIHOMO_QUIC_CHAIN,
+            "-d",
+            FAKE_IP_CIDR,
+            "-p",
+            "udp",
+            "--dport",
+            "443",
+            "-j",
+            "REJECT",
+        ]);
+    } else {
+        ok &= run_iptables(&[
+            "-t",
+            "filter",
+            "-A",
+            MIHOMO_QUIC_CHAIN,
+            "-p",
+            "udp",
+            "--dport",
+            "443",
+            "-j",
+            "REJECT",
+        ]);
+    }
     for proto in ["udp", "tcp"] {
         ok &= run_iptables(&[
             "-t",
@@ -1210,31 +1364,48 @@ fn enable_mihomo_redirect_unlocked(
             &dns,
         ]);
     }
-    for cidr in [
-        "0.0.0.0/8",
-        "10.0.0.0/8",
-        "100.64.0.0/10",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "224.0.0.0/4",
-        "240.0.0.0/4",
-    ] {
-        ok &= run_iptables(&["-t", "nat", "-A", MIHOMO_CHAIN, "-d", cidr, "-j", "RETURN"]);
+    if fake_ip_only {
+        ok &= run_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            MIHOMO_CHAIN,
+            "-d",
+            FAKE_IP_CIDR,
+            "-p",
+            "tcp",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            &redir,
+        ]);
+    } else {
+        for cidr in [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+        ] {
+            ok &= run_iptables(&["-t", "nat", "-A", MIHOMO_CHAIN, "-d", cidr, "-j", "RETURN"]);
+        }
+        ok &= run_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            MIHOMO_CHAIN,
+            "-p",
+            "tcp",
+            "-j",
+            "REDIRECT",
+            "--to-ports",
+            &redir,
+        ]);
     }
-    ok &= run_iptables(&[
-        "-t",
-        "nat",
-        "-A",
-        MIHOMO_CHAIN,
-        "-p",
-        "tcp",
-        "-j",
-        "REDIRECT",
-        "--to-ports",
-        &redir,
-    ]);
     ok &= run_iptables(&[
         "-t",
         "nat",
@@ -1429,5 +1600,32 @@ mod tests {
             "fe800000000000000000000000000001 05 40 20 80 br0\n",
             "br0"
         ));
+    }
+
+    #[test]
+    fn fake_ip_only_redirect_snapshot_matches_selective_capture() {
+        let nat = "-P PREROUTING ACCEPT\n\
+            -N MERIDIAN_NAT\n\
+            -A PREROUTING -i br0 -j MERIDIAN_NAT\n\
+            -A MERIDIAN_NAT -p udp -m udp --dport 53 -j REDIRECT --to-ports 15354\n\
+            -A MERIDIAN_NAT -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 15354\n\
+            -A MERIDIAN_NAT -d 198.18.0.0/16 -p tcp -m tcp -j REDIRECT --to-ports 12346\n";
+        let filter = "-P FORWARD ACCEPT\n\
+            -N MERIDIAN_QUIC\n\
+            -A FORWARD -i br0 ! -o br0 -j MERIDIAN_QUIC\n\
+            -A MERIDIAN_QUIC -d 198.18.0.0/16 -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable\n";
+        assert!(mihomo_redirect_snapshot_complete_with_options(
+            nat, filter, "br0", 15354, 12346, &[], true
+        ));
+        assert!(!mihomo_redirect_snapshot_complete_with_options(
+            nat, filter, "br0", 15354, 12346, &[], false
+        ));
+    }
+
+    #[test]
+    fn sr7410_rps_cpu_mask_covers_online_cores() {
+        assert_eq!(sr7410_rps_cpu_mask(1), "3");
+        assert_eq!(sr7410_rps_cpu_mask(2), "3");
+        assert_eq!(sr7410_rps_cpu_mask(4), "f");
     }
 }

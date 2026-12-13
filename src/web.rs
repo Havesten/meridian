@@ -2131,6 +2131,12 @@ async fn handle_http_request<S: AsyncWrite + Unpin>(
                     crate::platform::save_settings(state.state_path.as_deref(), next)
                         .map(|()| {
                             crate::temperature::invalidate_cache();
+                            let lan_if = mihomo.settings().lan_interface;
+                            if next.sr7410_enabled {
+                                crate::sys::apply_sr7410_network_tuning(&lan_if);
+                            } else {
+                                crate::sys::reset_sr7410_network_tuning(&lan_if);
+                            }
                             serde_json::json!({
                                 "ok": true,
                                 "sr7410_enabled": next.sr7410_enabled

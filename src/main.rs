@@ -124,6 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let web_listen: SocketAddr = parse_arg(&args, "--web-listen", "0.0.0.0:9090").parse()?;
 
     platform::init_from_state_path(state_path.as_deref());
+    sys::apply_sr7410_network_tuning(&lan_if);
     let state = Arc::new(AppState::new(saved_pw_hash, state_path));
     let mihomo = Arc::new(mihomo::MihomoManager::new(mihomo_home, lan_if.clone()));
 

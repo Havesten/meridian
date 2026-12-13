@@ -120,8 +120,8 @@
         <div class="mh-field"><label for="mh-daily-time">每日重启核心（北京时间）</label><input id="mh-daily-time" type="time"></div>
         <div class="mh-field"><label for="mh-geo-hours">GEO 更新间隔（小时）</label><input id="mh-geo-hours" type="number" min="1" max="168"></div>
       </div>
-      <div class="btn-row"><label id="legacy-core-autostart" class="chip"><input id="mh-enabled" type="checkbox">开机启动核心</label><label class="chip"><input id="mh-redirect-enabled" type="checkbox">IPv4 LAN 透明接管</label><label class="chip"><input id="mh-cn-direct" type="checkbox">中国 IP 默认直连</label><label class="chip"><input id="mh-daily-enabled" type="checkbox">每日自动重启</label><label class="chip"><input id="mh-geo-enabled" type="checkbox">自动更新 GEO</label></div>
-      <p class="muted mh-caption">LAN 接管覆盖 IPv4 TCP 与 DNS，阻止 UDP 443；不含其他 UDP 和 IPv6。客户端须将本路由器设为网关。</p>
+      <div class="btn-row"><label id="legacy-core-autostart" class="chip"><input id="mh-enabled" type="checkbox">开机启动核心</label><label class="chip"><input id="mh-redirect-enabled" type="checkbox">IPv4 LAN 透明接管</label><label class="chip"><input id="mh-hw-direct-offload" type="checkbox">硬件直连加速</label><label class="chip"><input id="mh-cn-direct" type="checkbox">中国 IP 默认直连</label><label class="chip"><input id="mh-daily-enabled" type="checkbox">每日自动重启</label><label class="chip"><input id="mh-geo-enabled" type="checkbox">自动更新 GEO</label></div>
+      <p class="muted mh-caption">LAN 接管覆盖 IPv4 TCP 与 DNS；启用「硬件直连加速」时自动使用 Fake-IP 规则模式，已知国内与直连流量绕过核心走硬件转发，其余流量走代理。</p>
       <details class="mh-details"><summary>设备绕过</summary>
         <p class="muted mh-caption">指定直连的局域网 IPv4 或 MAC 地址（每行一条），保存后生效。</p>
         <div class="btn-row" style="margin:8px 0"><button class="sec sm" data-command="loadLanClients()">扫描设备</button><button class="sm" data-command="saveMihomoSettings()">保存列表</button></div>
@@ -130,7 +130,7 @@
       </details>
       <section class="card" aria-labelledby="platform-sr7410-title">
         <div class="card-hd"><div><h3 id="platform-sr7410-title">平台扩展 · ZTE SR7410</h3><p class="muted mh-caption">默认关闭，按需启用专有接口与防护能力。</p></div><label class="switch"><input id="sr7410-mode-enabled" type="checkbox"><span></span><span class="sr-only">启用 ZTE SR7410 平台扩展</span></label></div>
-        <p id="sr7410-mode-status" class="muted mh-caption" role="status">涵盖：公网访问防护、内置 SSH 终端、厂商温度接口及 /Plugin 目录策略。</p>
+        <p id="sr7410-mode-status" class="muted mh-caption" role="status">涵盖：公网访问防护、内置 SSH 终端、厂商温度接口、双核网络调优（RPS/UDP 缓冲）及 /Plugin 目录策略。</p>
       </section>
       <details id="legacy-core-controls" class="mh-details"><summary>核心路径与维护</summary><div class="mh-dns-grid"><div class="mh-field"><label for="mh-binary">Mihomo 程序路径</label><input id="mh-binary" type="text" autocomplete="off"><p id="mh-binary-help" class="muted mh-caption">部署 Mihomo 后填写设备上的可执行文件路径。</p><a id="mh-binary-repository" class="button-link sec sm" href="https://github.com/MetaCubeX/mihomo/releases" target="_blank" rel="noopener noreferrer">查看 Mihomo 官方发布页</a></div><div class="mh-field"><label for="mh-data-dir">数据目录</label><input id="mh-data-dir" type="text"></div></div>
       <div class="btn-row"><button id="mh-core-start" class="sec sm" data-command="mihomoAction('start')">启动核心</button><button id="mh-core-restart" class="sec sm" data-command="mihomoAction('restart')">重启核心</button><button id="mh-core-stop" class="danger sm" data-command="mihomoAction('stop')">停止核心</button></div></details>

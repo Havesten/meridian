@@ -277,7 +277,12 @@ pub async fn snapshot(
     })
     .await
     .map_err(|_| (503, "系统诊断失败".into()))?;
-    let report = json!({"version":crate::project::version(),"architecture":std::env::consts::ARCH,"uptime_secs":extras.2,"processes":{"manager":process_view(first.0.as_ref(),second.0.as_ref(),elapsed),"core":process_view(first.1.as_ref(),second.1.as_ref(),elapsed)},"core":{"version":version,"compact_summary":compact,"rule_inspection":inspect},"lan":extras.1,"capture":{"configured":settings.redirect_enabled,"active":status.redirect_enabled,"scope":"IPv4 TCP、DNS；UDP/443 拒绝"},"memory":extras.0,"tls":{"configured":tls,"not_after_unix":expiry,"days_remaining":remaining},"checks":[{"name":"核心","ok":!settings.enabled||status.running,"detail":if status.running{"运行中"}else if settings.enabled{"未运行"}else{"未启用"}},{"name":"LAN 接口","ok":crate::sys::validate_existing_lan_interface(&settings.lan_interface).is_ok(),"detail":"仅检查所选接口，不自动变更"},{"name":"透明接管","ok":settings.redirect_enabled==status.redirect_enabled,"detail":if settings.redirect_enabled==status.redirect_enabled{"配置与实际状态一致"}else{"配置与实际状态不一致"}},{"name":"HTTPS","ok":tls&&remaining.is_some_and(|d|d>=0),"detail":if tls{"证书已配置"}else{"证书不可用"}}]});
+    let capture_scope = if settings.hardware_direct_offload {
+        "Fake-IP 精准接管（非代理走硬件直连）"
+    } else {
+        "IPv4 TCP、DNS；UDP/443 拒绝"
+    };
+    let report = json!({"version":crate::project::version(),"architecture":std::env::consts::ARCH,"uptime_secs":extras.2,"processes":{"manager":process_view(first.0.as_ref(),second.0.as_ref(),elapsed),"core":process_view(first.1.as_ref(),second.1.as_ref(),elapsed)},"core":{"version":version,"compact_summary":compact,"rule_inspection":inspect},"lan":extras.1,"capture":{"configured":settings.redirect_enabled,"active":status.redirect_enabled,"hardware_direct_offload":settings.hardware_direct_offload,"scope":capture_scope},"memory":extras.0,"tls":{"configured":tls,"not_after_unix":expiry,"days_remaining":remaining},"checks":[{"name":"核心","ok":!settings.enabled||status.running,"detail":if status.running{"运行中"}else if settings.enabled{"未运行"}else{"未启用"}},{"name":"LAN 接口","ok":crate::sys::validate_existing_lan_interface(&settings.lan_interface).is_ok(),"detail":"仅检查所选接口，不自动变更"},{"name":"透明接管","ok":settings.redirect_enabled==status.redirect_enabled,"detail":if settings.redirect_enabled==status.redirect_enabled{"配置与实际状态一致"}else{"配置与实际状态不一致"}},{"name":"HTTPS","ok":tls&&remaining.is_some_and(|d|d>=0),"detail":if tls{"证书已配置"}else{"证书不可用"}}]});
     let text=format!("Meridian {} 诊断报告\n采样时间（Unix）：{}\n说明：按需采样；CPU 为短时进程用量。已排除地址、订阅、访问入口、凭据、日志和本机路径。\n{}",crate::project::version(),now,serde_json::to_string_pretty(&report).unwrap());
     Ok(json!({"ok":true,"report":report,"text":text}))
 }

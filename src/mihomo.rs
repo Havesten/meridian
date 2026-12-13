@@ -104,6 +104,7 @@ pub struct MihomoSettings {
     pub ad_rules_update_interval_hours: u32,
     pub lan_bypass_clients: Vec<String>,
     pub ipv6_dns_leak_guard: bool,
+    pub hardware_direct_offload: bool,
     pub close_connections_on_switch: bool,
     pub geo_auto_update: bool,
     pub geo_update_interval_hours: u32,
@@ -144,6 +145,7 @@ impl Default for MihomoSettings {
             ad_rules_update_interval_hours: 24,
             lan_bypass_clients: Vec::new(),
             ipv6_dns_leak_guard: false,
+            hardware_direct_offload: false,
             close_connections_on_switch: false,
             geo_auto_update: true,
             geo_update_interval_hours: 168,
@@ -496,6 +498,18 @@ impl MihomoManager {
                     "RULE-SET,{AD_RULE_PROVIDER_NAME},REJECT,no-resolve"
                 )),
             );
+        if settings.hardware_direct_offload {
+            if let Some(filter) = config["dns"]["fake-ip-filter"].as_array_mut() {
+                let insert_at = filter
+                    .iter()
+                    .take_while(|v| v.as_str().is_some_and(|s| s.ends_with(",real-ip")))
+                    .count();
+                filter.insert(
+                    insert_at,
+                    Value::String(format!("RULE-SET,{AD_RULE_PROVIDER_NAME},fake-ip")),
+                );
+            }
+        }
         serde_json::to_vec_pretty(&config).map_err(|_| "生成 Mihomo 配置失败".to_string())
     }
 
@@ -650,6 +664,7 @@ impl MihomoManager {
                             settings.redir_port,
                             settings.lan_bypass_clients.clone(),
                             settings.ipv6_dns_leak_guard,
+                            settings.hardware_direct_offload,
                         )
                         .await?;
                     }
@@ -929,6 +944,7 @@ impl MihomoManager {
                     next.redir_port,
                     next.lan_bypass_clients.clone(),
                     next.ipv6_dns_leak_guard,
+                    next.hardware_direct_offload,
                 )
                 .await
                 {
@@ -950,7 +966,8 @@ impl MihomoManager {
             || old.redirect_enabled != next.redirect_enabled
             || ((old.lan_interface != next.lan_interface
                 || old.lan_bypass_clients != next.lan_bypass_clients
-                || old.ipv6_dns_leak_guard != next.ipv6_dns_leak_guard)
+                || old.ipv6_dns_leak_guard != next.ipv6_dns_leak_guard
+                || old.hardware_direct_offload != next.hardware_direct_offload)
                 && (old.redirect_enabled || next.redirect_enabled))
             || next.enabled != was_running;
         // Scheduling and disabled-source edits need persistence, but they do
@@ -1122,6 +1139,7 @@ impl MihomoManager {
                     next.redir_port,
                     next.lan_bypass_clients.clone(),
                     next.ipv6_dns_leak_guard,
+                    next.hardware_direct_offload,
                 )
                 .await?;
             }
@@ -1204,6 +1222,7 @@ impl MihomoManager {
                 settings.redir_port,
                 settings.lan_bypass_clients.clone(),
                 settings.ipv6_dns_leak_guard,
+                settings.hardware_direct_offload,
             )
             .await?;
         }
@@ -1239,6 +1258,7 @@ impl MihomoManager {
                 settings.redir_port,
                 settings.lan_bypass_clients.clone(),
                 settings.ipv6_dns_leak_guard,
+                settings.hardware_direct_offload,
             )
             .await?;
         }
@@ -1305,17 +1325,27 @@ impl MihomoManager {
             return;
         }
         if running {
-            if check_redirect && settings.redirect_enabled {
-                if let Err(error) = crate::sys::ensure_mihomo_redirect_with_options_async(
-                    settings.lan_interface,
-                    settings.dns_port,
-                    settings.redir_port,
-                    settings.lan_bypass_clients,
-                    settings.ipv6_dns_leak_guard,
-                )
-                .await
-                {
-                    self.set_error(error);
+            if check_redirect {
+                if crate::platform::sr7410_enabled() {
+                    let lan_if = settings.lan_interface.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::sys::apply_sr7410_network_tuning(&lan_if);
+                    })
+                    .await;
+                }
+                if settings.redirect_enabled {
+                    if let Err(error) = crate::sys::ensure_mihomo_redirect_with_options_async(
+                        settings.lan_interface,
+                        settings.dns_port,
+                        settings.redir_port,
+                        settings.lan_bypass_clients,
+                        settings.ipv6_dns_leak_guard,
+                        settings.hardware_direct_offload,
+                    )
+                    .await
+                    {
+                        self.set_error(error);
+                    }
                 }
             }
             return;
@@ -1684,6 +1714,7 @@ impl MihomoManager {
                     next.redir_port,
                     next.lan_bypass_clients.clone(),
                     next.ipv6_dns_leak_guard,
+                    next.hardware_direct_offload,
                 )
                 .await?;
             }
@@ -1898,6 +1929,7 @@ impl MihomoManager {
                     old.redir_port,
                     old.lan_bypass_clients.clone(),
                     old.ipv6_dns_leak_guard,
+                    old.hardware_direct_offload,
                 )
                 .await,
             );
@@ -2339,11 +2371,13 @@ fn render_config_with_quanx(
     let mut rule_providers = Map::new();
     let blocking = crate::blocking::compile(&settings.blocking)?;
     let mut rules: Vec<Value> = blocking.rules.iter().cloned().map(Value::String).collect();
+    let mut expanded_quanx_rules = Vec::new();
     if settings.quanx_enabled {
         let mut seen_expanded = std::collections::HashSet::new();
         for rule in quanx_rules {
             for expanded in expand_slim_geo_rule(rule) {
                 if seen_expanded.insert(expanded.clone()) {
+                    expanded_quanx_rules.push(expanded.clone());
                     rules.push(Value::String(expanded));
                 }
             }
@@ -2416,12 +2450,41 @@ fn render_config_with_quanx(
         }
         proxy_groups.push(rendered);
     }
-    let mut fake_ip_filter = vec![
-        "*.lan".to_string(),
-        "*.local".to_string(),
-        "localhost".to_string(),
-    ];
-    fake_ip_filter.extend(blocking.fake_ip_filter);
+    let effective_enhanced_mode = if settings.hardware_direct_offload {
+        "fake-ip"
+    } else {
+        settings.dns.enhanced_mode.as_str()
+    };
+    let mut dns_obj = json!({
+        "enable": true,
+        "listen": format!("0.0.0.0:{}", settings.dns_port),
+        "ipv6": false,
+        "enhanced-mode": effective_enhanced_mode,
+        "fake-ip-range": "198.18.0.1/16",
+        "use-hosts": true,
+        "respect-rules": settings.dns.respect_rules,
+        "default-nameserver": settings.dns.default_nameserver,
+        "proxy-server-nameserver": settings.dns.proxy_server_nameserver,
+        "nameserver": settings.dns.nameserver,
+        "fallback": settings.dns.fallback
+    });
+    if settings.hardware_direct_offload {
+        let rule_filter = build_hardware_offload_fake_ip_filter(
+            settings,
+            &blocking,
+            &expanded_quanx_rules,
+        );
+        dns_obj["fake-ip-filter-mode"] = json!("rule");
+        dns_obj["fake-ip-filter"] = json!(rule_filter);
+    } else {
+        let mut fake_ip_filter = vec![
+            "*.lan".to_string(),
+            "*.local".to_string(),
+            "localhost".to_string(),
+        ];
+        fake_ip_filter.extend(blocking.fake_ip_filter);
+        dns_obj["fake-ip-filter"] = json!(fake_ip_filter);
+    }
     let config = json!({
         "mixed-port": settings.mixed_port,
         "redir-port": settings.redir_port,
@@ -2432,6 +2495,10 @@ fn render_config_with_quanx(
         "mode": "rule",
         "log-level": "warning",
         "ipv6": false,
+        "find-process-mode": "off",
+        "tcp-concurrent": true,
+        "unified-delay": true,
+        "keep-alive-interval": 30,
         "geodata-mode": false,
         "geox-url": {
             "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country-lite.mmdb"
@@ -2439,7 +2506,7 @@ fn render_config_with_quanx(
         "geo-auto-update": settings.geo_auto_update,
         "geo-update-interval": settings.geo_update_interval_hours,
         "geodata-loader": "memconservative",
-        "profile": {"store-selected": true, "store-fake-ip": settings.dns.enhanced_mode == "fake-ip"},
+        "profile": {"store-selected": true, "store-fake-ip": effective_enhanced_mode == "fake-ip"},
         "hosts": blocking.hosts,
         "sniffer": {
             "enable": true,
@@ -2449,26 +2516,211 @@ fn render_config_with_quanx(
                 "QUIC": {"ports": [443, 8443]}
             }
         },
-        "dns": {
-            "enable": true,
-            "listen": format!("0.0.0.0:{}", settings.dns_port),
-            "ipv6": false,
-            "enhanced-mode": settings.dns.enhanced_mode,
-            "fake-ip-range": "198.18.0.1/16",
-            "fake-ip-filter": fake_ip_filter,
-            "use-hosts": true,
-            "respect-rules": settings.dns.respect_rules,
-            "default-nameserver": settings.dns.default_nameserver,
-            "proxy-server-nameserver": settings.dns.proxy_server_nameserver,
-            "nameserver": settings.dns.nameserver,
-            "fallback": settings.dns.fallback
-        },
+        "dns": dns_obj,
         "proxy-providers": Value::Object(proxy_providers),
         "rule-providers": Value::Object(rule_providers),
         "proxy-groups": proxy_groups,
         "rules": rules
     });
     serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())
+}
+
+const BUILTIN_CN_DIRECT_SUFFIXES: &[&str] = &[
+    "cn",
+    "qq.com",
+    "gtimg.com",
+    "tencent.com",
+    "myqcloud.com",
+    "qcloud.com",
+    "wechat.com",
+    "weixin.com",
+    "bilibili.com",
+    "hdslb.com",
+    "bilivideo.com",
+    "biliapi.net",
+    "biliapi.com",
+    "taobao.com",
+    "tmall.com",
+    "alicdn.com",
+    "aliyun.com",
+    "aliyuncs.com",
+    "alipay.com",
+    "alipayobjects.com",
+    "amap.com",
+    "baidu.com",
+    "bdstatic.com",
+    "baidupcs.com",
+    "bdimg.com",
+    "bcebos.com",
+    "jd.com",
+    "360buyimg.com",
+    "jdcloud.com",
+    "douyin.com",
+    "douyincdn.com",
+    "douyinpic.com",
+    "douyinvod.com",
+    "bytedance.com",
+    "byteimg.com",
+    "bytedns.net",
+    "pstatp.com",
+    "toutiao.com",
+    "snssdk.com",
+    "ixigua.com",
+    "kuaishou.com",
+    "kwimgs.com",
+    "yximgs.com",
+    "weibo.com",
+    "sina.com",
+    "163.com",
+    "126.net",
+    "netease.com",
+    "mi.com",
+    "xiaomi.com",
+    "xiaomi.net",
+    "miui.com",
+    "huawei.com",
+    "hicloud.com",
+    "dbankcdn.com",
+    "iqiyi.com",
+    "qiyipic.com",
+    "youku.com",
+    "ykimg.com",
+    "mgtv.com",
+    "zhihu.com",
+    "zhimg.com",
+    "xiaohongshu.com",
+    "xhscdn.com",
+    "meituan.com",
+    "meituan.net",
+    "dianping.com",
+    "pinduoduo.com",
+    "yangkeduo.com",
+    "pddpic.com",
+    "steamcontent.com",
+    "steamserver.net",
+    "dl.steam.clngaa.com",
+    "xz.pphimalayanrt.com",
+    "st.dl.eccdnx.com",
+    "st.dl.bscstorage.net",
+    "st.dl.pinyuncloud.com",
+    "cdn-apple.com",
+    "icloud-content.com",
+    "douyu.com",
+    "huya.com",
+    "msstatic.com",
+    "115.com",
+    "aliyundrive.com",
+    "alipan.com",
+    "xunlei.com",
+    "sandai.net",
+    "ctfile.com",
+    "dingtalk.com",
+];
+
+fn map_domain_rule_to_fake_ip_filter(rule: &str) -> Option<String> {
+    let mut parts = rule.split(',');
+    let rule_type = parts.next()?.trim();
+    let payload = parts.next()?.trim();
+    let policy = parts.next()?.trim();
+    if payload.is_empty() || policy.is_empty() {
+        return None;
+    }
+    if !matches!(
+        rule_type,
+        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "DOMAIN-WILDCARD"
+    ) {
+        return None;
+    }
+    let action = if policy.eq_ignore_ascii_case("DIRECT") {
+        "real-ip"
+    } else {
+        "fake-ip"
+    };
+    Some(format!("{rule_type},{payload},{action}"))
+}
+
+/// Build Scheme-B rule-based `dns.fake-ip-filter` for hardware direct offload:
+/// - Local / NTP / connectivity / DNS-zero domains -> `real-ip`
+/// - Blocking REJECT rules -> `fake-ip` (so blocked domains still enter core)
+/// - User QX & enabled domain/classical rule-providers -> `DIRECT` maps to `real-ip`, others to `fake-ip`
+/// - Built-in high-bandwidth CN & CDN domains (when `route_cn_direct` is on) -> `real-ip` (hardware FFE)
+/// - Unmatched fallback -> `MATCH,fake-ip` (or `MATCH,real-ip` if `default_policy` is `DIRECT`)
+fn build_hardware_offload_fake_ip_filter(
+    settings: &MihomoSettings,
+    blocking: &crate::blocking::CompiledBlocking,
+    expanded_quanx_rules: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |entry: String| {
+        if seen.insert(entry.clone()) {
+            out.push(entry);
+        }
+    };
+
+    for entry in [
+        "DOMAIN-SUFFIX,lan,real-ip",
+        "DOMAIN-SUFFIX,local,real-ip",
+        "DOMAIN,localhost,real-ip",
+        "DOMAIN-SUFFIX,home.arpa,real-ip",
+        "DOMAIN-SUFFIX,msftconnecttest.com,real-ip",
+        "DOMAIN-SUFFIX,msftncsi.com,real-ip",
+        "DOMAIN-SUFFIX,ntp.org,real-ip",
+        "DOMAIN,time.apple.com,real-ip",
+        "DOMAIN,time.windows.com,real-ip",
+        "DOMAIN,time.android.com,real-ip",
+    ] {
+        push(entry.to_string());
+    }
+
+    for entry in &blocking.fake_ip_filter {
+        let trimmed = entry.trim();
+        if let Some(suffix) = trimmed.strip_prefix('.') {
+            if !suffix.is_empty() {
+                push(format!("DOMAIN-WILDCARD,*.{suffix},real-ip"));
+            }
+        } else if !trimmed.is_empty() {
+            push(format!("DOMAIN,{trimmed},real-ip"));
+        }
+    }
+
+    for rule in &blocking.rules {
+        if let Some(mapped) = map_domain_rule_to_fake_ip_filter(rule) {
+            push(mapped);
+        }
+    }
+
+    for rule in expanded_quanx_rules {
+        if let Some(mapped) = map_domain_rule_to_fake_ip_filter(rule) {
+            push(mapped);
+        }
+    }
+
+    for provider in settings.rule_providers.iter().filter(|r| r.enabled) {
+        if !matches!(provider.behavior.as_str(), "domain" | "classical") {
+            continue;
+        }
+        let action = if provider.policy.eq_ignore_ascii_case("DIRECT") {
+            "real-ip"
+        } else {
+            "fake-ip"
+        };
+        push(format!("RULE-SET,{},{action}", provider.name));
+    }
+
+    if settings.route_cn_direct {
+        for suffix in BUILTIN_CN_DIRECT_SUFFIXES {
+            push(format!("DOMAIN-SUFFIX,{suffix},real-ip"));
+        }
+    }
+
+    let fallback_action = if settings.default_policy.eq_ignore_ascii_case("DIRECT") {
+        "real-ip"
+    } else {
+        "fake-ip"
+    };
+    push(format!("MATCH,{fallback_action}"));
+    out
 }
 
 fn validate_dns(dns: &DnsSettings) -> Result<(), String> {
@@ -4079,5 +4331,58 @@ mod tests {
         assert!(!daily_restart_due(false, "04:00", local_4am, None));
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("4:0"), None);
+    }
+
+    #[test]
+    fn hardware_direct_offload_renders_scheme_b_fake_ip_filter_and_perf_flags() {
+        let mut settings = sample();
+        settings.hardware_direct_offload = true;
+        settings.route_cn_direct = true;
+        settings.dns.enhanced_mode = "redir-host".into();
+        settings.rule_providers.push(RuleProvider {
+            enabled: true,
+            name: "cn_ip".into(),
+            url: "https://example.com/cn_ip.yaml".into(),
+            behavior: "ipcidr".into(),
+            format: "yaml".into(),
+            policy: "DIRECT".into(),
+            update_interval_hours: 24,
+        });
+        settings.rule_providers.push(RuleProvider {
+            enabled: true,
+            name: "cn_dom".into(),
+            url: "https://example.com/cn_dom.yaml".into(),
+            behavior: "domain".into(),
+            format: "yaml".into(),
+            policy: "DIRECT".into(),
+            update_interval_hours: 24,
+        });
+        let qx = vec![
+            "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
+            "DOMAIN-SUFFIX,baidu.com,DIRECT".to_string(),
+            "IP-CIDR,198.51.100.0/24,DIRECT,no-resolve".to_string(),
+        ];
+        let rendered: Value =
+            serde_json::from_slice(&render_config_with_quanx(&settings, &qx).unwrap()).unwrap();
+        assert_eq!(rendered["find-process-mode"], "off");
+        assert_eq!(rendered["tcp-concurrent"], true);
+        assert_eq!(rendered["unified-delay"], true);
+        assert_eq!(rendered["keep-alive-interval"], 30);
+        assert_eq!(rendered["dns"]["enhanced-mode"], "fake-ip");
+        assert_eq!(rendered["dns"]["fake-ip-filter-mode"], "rule");
+        assert_eq!(rendered["profile"]["store-fake-ip"], true);
+        let filter: Vec<&str> = rendered["dns"]["fake-ip-filter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(filter.contains(&"DOMAIN-SUFFIX,google.com,fake-ip"));
+        assert!(filter.contains(&"DOMAIN-SUFFIX,baidu.com,real-ip"));
+        assert!(filter.contains(&"RULE-SET,cn_dom,real-ip"));
+        assert!(!filter.iter().any(|r| r.contains("cn_ip")));
+        assert!(!filter.iter().any(|r| r.contains("IP-CIDR")));
+        assert!(filter.contains(&"DOMAIN-SUFFIX,cn,real-ip"));
+        assert_eq!(filter.last(), Some(&"MATCH,fake-ip"));
     }
 }
